@@ -66,6 +66,16 @@ export class WindowLayout {
     return this.#trees[this.#layoutClass];
   }
 
+  #visits = 0;
+  /** Counts the screens the person went to on the phone, which no dialog or menu tells of. */
+  get visits(): number {
+    return this.#visits;
+  }
+
+  noteVisit(): void {
+    this.#visits += 1;
+  }
+
   readonly #loadedTrees = new Map<TreeState, Promise<void>>();
   loadDeviceTree(): Promise<void> {
     const tree = this.tree;
@@ -271,6 +281,7 @@ export class WindowLayout {
 
   setNavSheet(open: boolean): void {
     if (this.#state.navSheet === open) return;
+    if (open) this.noteVisit();
     this.#app.setState({ ...this.#state, navSheet: open });
   }
 

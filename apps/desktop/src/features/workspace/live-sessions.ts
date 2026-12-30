@@ -25,12 +25,21 @@ function isOver({ end, seen, runsAgent }: LiveSessionView): boolean {
 export class LiveSessions {
   readonly #waiting: Map<string, LiveSessionView>;
   readonly #taken = new Set<string>();
+  readonly #unreadLoss: ReadonlySet<string>;
   /** The list could not be read: a pane asks for its session and hears whether it runs. */
   readonly #unknown: boolean;
 
-  constructor(list: readonly LiveSessionView[] | undefined) {
-    this.#unknown = list === undefined;
+  constructor(list: readonly LiveSessionView[] | undefined, complete = true) {
+    this.#unknown = list === undefined || !complete;
     this.#waiting = new Map((list ?? []).map((one) => [one.id, one]));
+    this.#unreadLoss = new Set(
+      (list ?? []).filter((one) => one.end?.lost === true && !one.seen).map((one) => one.id),
+    );
+  }
+
+  /** A loss the backend reported before its checkpoint reached the pane. */
+  hasUnreadLoss(id: string | undefined): boolean {
+    return id !== undefined && this.#unreadLoss.has(id);
   }
 
   /** A pane shows `id` already. */

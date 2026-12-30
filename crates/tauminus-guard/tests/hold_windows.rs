@@ -60,8 +60,9 @@ fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 struct Place {
     root: PathBuf,
     started: std::cell::RefCell<Vec<(u32, windows_fixture::Opened)>>,
-    /// The helper that holds: this build's, or the one `TAUMINUS_HOLDER`
-    /// names, as a measurement of a release build does.
+    /// The helper that holds, as the app installs it: a copy of this build's,
+    /// or of the one `TAUMINUS_HOLDER` names, as a measurement of a release
+    /// build does, with the shipped console host beside it.
     program: PathBuf,
 }
 
@@ -71,12 +72,33 @@ impl Place {
         let extra = r"\th-0123456789abcdef\hold\0123456789abcdef0123456789abcdef.sock".len();
         let root = windows_fixture::short_base(extra).join(format!("th-{name:016x}"));
         std::fs::create_dir(&root).unwrap();
-        Self {
+        let mut place = Self {
             root,
             started: std::cell::RefCell::default(),
             program: std::env::var_os("TAUMINUS_HOLDER")
                 .map_or_else(|| GUARD.into(), PathBuf::from),
+        };
+        place.install();
+        place
+    }
+
+    /// The folder the helper runs from.
+    fn build(&self) -> &std::path::Path {
+        self.program.parent().unwrap()
+    }
+
+    /// Copies the helper and the shipped console host into one folder.
+    fn install(&mut self) {
+        let build = self.root.join("build");
+        std::fs::create_dir(&build).unwrap();
+        let (shipped, names) = shipped_console_host();
+        for name in names {
+            let file = std::path::Path::new(&name).file_name().unwrap();
+            std::fs::copy(shipped.join(&name), build.join(file)).unwrap();
         }
+        let copy = build.join("tauminus-guard.exe");
+        std::fs::copy(&self.program, &copy).unwrap();
+        self.program = copy;
     }
 
     fn folder(&self) -> PathBuf {
@@ -1240,5 +1262,208 @@ fn the_end_of_the_output_waits_for_a_slow_app() {
         client.send(&Frame::ExitAck);
         client.closed();
         clean(&place, &held);
+    }
+}
+
+/// Set in the launch of [`a_program_that_reports`], which does nothing in an
+/// ordinary run.
+const REPORTER: &str = "TAUMINUS_HOLD_REPORTER";
+/// What a holder answers to the status query.
+const ANSWER: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+/// A listed product's: a holder keeps no other program's records (#1184).
+const RECORD: &str = "\x1b]7501;state=working:app=codex\x1b\\";
+
+/// The console host files the app ships, as their pins name them.
+fn shipped_console_host() -> (PathBuf, Vec<String>) {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../apps/desktop/src-tauri/console-host");
+    let pins = std::fs::read_to_string(folder.join("SHA256SUMS")).unwrap();
+    let names = pins
+        .lines()
+        .filter_map(|line| Some(line.split_once(" *")?.1.to_owned()))
+        .collect();
+    (folder, names)
+}
+
+impl Place {
+    /// A launch of this binary as [`a_program_that_reports`].
+    fn reporter(&self) -> Launch {
+        let own = std::env::current_exe().unwrap();
+        let mut launch = self.launch(&[
+            own.to_str().unwrap(),
+            "a_program_that_reports",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        launch.env.push((REPORTER.into(), b"1".to_vec()));
+        launch
+    }
+}
+
+/// Asks for the status protocol as an agent does, reports only once the
+/// answer came whole, as Claude Code does, and waits for a `q`.
+#[test]
+#[expect(unsafe_code, reason = "console modes have no safe binding")]
+fn a_program_that_reports() {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    if std::env::var_os(REPORTER).is_none() {
+        return;
+    }
+    // SAFETY: the standard handles of this process, and live modes.
+    unsafe {
+        let mode = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        assert_ne!(SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), mode), 0);
+        // No line input and no echo.
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        assert_ne!(SetConsoleMode(input, ENABLE_VIRTUAL_TERMINAL_INPUT), 0);
+    }
+    let (sender, typed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 256];
+        while let Ok(count @ 1..) = std::io::stdin().read(&mut chunk) {
+            if sender.send(chunk[..count].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut out = std::io::stdout();
+    out.write_all(b"\x1b]7501;?\x1b\\").unwrap();
+    out.flush().unwrap();
+    let mut got = Vec::new();
+    while !got.ends_with(b"\x1b\\") {
+        // A host that drops the answer, or part of it, sends no end.
+        let Ok(chunk) = typed.recv_timeout(Duration::from_secs(5)) else {
+            break;
+        };
+        got.extend(chunk);
+    }
+    if got.windows(ANSWER.len()).any(|part| part == ANSWER) {
+        out.write_all(RECORD.as_bytes()).unwrap();
+    }
+    out.write_all(b"ASKED;").unwrap();
+    out.flush().unwrap();
+    while let Ok(chunk) = typed.recv_timeout(SOON) {
+        if chunk.contains(&b'q') {
+            break;
+        }
+    }
+}
+
+/// The console host built into Windows drops the answer to the status query,
+/// so a program that asks first reports nothing. A holder installed as the
+/// app installs it passes the answer and the report (#1181).
+#[test]
+fn a_status_report_reaches_the_app_from_a_terminal_in_a_holder() {
+    let place = Place::new();
+    let held = place.start(&place.reporter()).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    client.until("ASKED;");
+    let seen = String::from_utf8_lossy(&client.seen).into_owned();
+    assert!(
+        client.sees(RECORD),
+        "the record did not reach the app: {seen:?}"
+    );
+    // A later app gets it from what the holder keeps.
+    drop(client);
+    let (mut client, _) = held.attach();
+    client.until("\x1b]7501;state=working");
+    client.type_in("q");
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+/// The console hosts that the process `pid` started, by their images.
+fn console_hosts(pid: u32) -> Vec<PathBuf> {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' \
+             | Where-Object Name -match '^(conhost|OpenConsole)' \
+             | ForEach-Object ExecutablePath"
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| PathBuf::from(line.trim()))
+        .collect()
+}
+
+/// The terminal is made only when an app attaches, maybe long after an update
+/// of the app or a cleanup by a newer one: the holder holds the files of its
+/// console host from before it says it is ready. The host ends with it.
+#[test]
+fn a_holder_keeps_its_console_host_from_its_start_to_its_end() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul"))
+        .unwrap();
+    let files = ["conpty.dll", "OpenConsole.exe"].map(|name| place.build().join(name));
+    for file in &files {
+        assert!(std::fs::remove_file(file).is_err(), "{file:?} was removed");
+        let written = std::fs::OpenOptions::new().write(true).open(file);
+        assert!(written.is_err(), "{file:?} can be written");
+    }
+    let (mut client, _) = held.attach();
+    client.until("up");
+    let hosts = console_hosts(held.pid);
+    let [host] = &hosts[..] else {
+        panic!("one console host: {hosts:?}");
+    };
+    assert_eq!(
+        std::fs::canonicalize(host).unwrap(),
+        std::fs::canonicalize(&files[1]).unwrap()
+    );
+    place.end(&held);
+    // Nothing of it stays to keep its folder from being cleaned up.
+    for file in &files {
+        eventually("the removal of a console host file", || {
+            std::fs::remove_file(file).ok()
+        });
+    }
+}
+
+/// Missing or changed files leave the terminal in the console host built into
+/// Windows, as the app's own terminals are then.
+#[test]
+fn a_holder_without_the_pinned_console_host_uses_the_built_in_one() {
+    for name in ["conpty.dll", "OpenConsole.exe"] {
+        for missing in [true, false] {
+            let place = Place::new();
+            let file = place.build().join(name);
+            if missing {
+                std::fs::remove_file(&file).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&file).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(&file, bytes).unwrap();
+            }
+            let held = place
+                .start(&place.cmd("echo up & set /p line= & exit 0"))
+                .unwrap();
+            let (mut client, attached) = held.attach();
+            assert_eq!(attached.failure, None);
+            client.until("up");
+            let hosts = console_hosts(held.pid);
+            assert!(
+                matches!(&hosts[..], [host] if host.ends_with("conhost.exe")),
+                "{name}, missing {missing}: {hosts:?}"
+            );
+            client.type_in("\r");
+            assert_eq!(client.exit().code, Some(0));
+            client.send(&Frame::ExitAck);
+            client.closed();
+            clean(&place, &held);
+        }
     }
 }

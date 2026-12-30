@@ -41,7 +41,7 @@ mod pty;
 #[path = "hold/pty_windows.rs"]
 mod pty;
 #[cfg_attr(
-    windows,
+    all(windows, not(test)),
     expect(
         dead_code,
         reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"

@@ -229,14 +229,17 @@ async fn an_exit_nobody_watched_waits_for_the_next_view() {
     settle().await;
     h.sessions.page_gone();
     output(&remote, b"last words").await;
-    let ended = TerminalEvent::Exited { code: Some(3) };
+    let ended = TerminalEvent::Exited {
+        code: Some(3),
+        signal: None,
+    };
     remote.events.send(ended).await.unwrap();
     settle().await;
     assert_eq!(h.sink.exits(), vec![], "nobody was there to hear it");
     let listed = h.sessions.list();
     let end = SessionEnd {
         code: Some(3),
-        lost: false,
+        ..SessionEnd::default()
     };
     assert_eq!(listed.len(), 1);
     assert_eq!((listed[0].id, listed[0].end), (id, Some(end)));
@@ -293,14 +296,17 @@ async fn ended_sessions_that_were_seen_are_kept_to_a_limit() {
         "unseen",
         SessionEnd {
             code: Some(0),
-            lost: false,
+            ..SessionEnd::default()
         },
         None,
     );
     let mut all = Vec::new();
     for _ in 0..66 {
         let (id, remote) = h.open_ok();
-        let ended = TerminalEvent::Exited { code: Some(0) };
+        let ended = TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        };
         remote.events.send(ended).await.unwrap();
         settle().await;
         all.push(id);
@@ -474,7 +480,10 @@ async fn a_view_that_asks_just_before_the_stream_ends_gets_the_end_once() {
         h.sessions.page_gone();
         settle().await;
         output(&remote, b"bye").await;
-        let ended = TerminalEvent::Exited { code: Some(1) };
+        let ended = TerminalEvent::Exited {
+            code: Some(1),
+            signal: None,
+        };
         let view = RecordingSink::default();
         let attach = h.sessions.attach_view(id, view.clone());
         let end = remote.events.send(ended);
@@ -537,7 +546,10 @@ async fn the_streams_end_reaches_its_follower_whoever_watches() {
         let end = if lost {
             TerminalEvent::Lost
         } else {
-            TerminalEvent::Exited { code: Some(0) }
+            TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            }
         };
         remote.events.send(end).await.unwrap();
         settle().await;
@@ -614,7 +626,10 @@ async fn a_loss_is_told_once_its_tab_is_closed() {
     for _ in 0..70 {
         let (other, events, _) = open(true);
         events
-            .send(TerminalEvent::Exited { code: Some(0) })
+            .send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
             .await
             .unwrap();
         flushed().await;
@@ -625,7 +640,13 @@ async fn a_loss_is_told_once_its_tab_is_closed() {
 
     // Nothing waits for these.
     for (end, outlives) in [
-        (TerminalEvent::Exited { code: Some(0) }, true),
+        (
+            TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            },
+            true,
+        ),
         (TerminalEvent::Closed, true),
         (TerminalEvent::Lost, false),
     ] {
@@ -641,6 +662,95 @@ async fn a_loss_is_told_once_its_tab_is_closed() {
     events.send(TerminalEvent::Lost).await.unwrap();
     flushed().await;
     assert_eq!(told(), 1, "it was closed before");
+}
+
+/// Only an end nobody asked for tells the follower of a failure: a status
+/// other than 0, or a signal the stream gave the number of. A clean exit, an
+/// end that says neither, and ends after a close, also of all the sessions
+/// of a host that is removed, tell nothing.
+#[tokio::test(start_paused = true)]
+async fn only_a_failure_nobody_asked_for_reaches_the_follower() {
+    use tauminus_domain::agent_status::ExitCause;
+
+    #[derive(Default)]
+    struct Failures(Mutex<Vec<ExitCause>>);
+    impl StreamFollower for Failures {
+        fn ended(&self, _: bool) {}
+        fn failed(&self, cause: ExitCause) {
+            lock(&self.0).push(cause);
+        }
+    }
+    struct Followed(Arc<Failures>);
+    impl OutputSink for Followed {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn follower(&self) -> Option<Arc<dyn StreamFollower>> {
+            Some(Arc::clone(&self.0) as _)
+        }
+    }
+    let removed = tauminus_domain::HostId::parse("removed").unwrap();
+    let exit = |code, signal| TerminalEvent::Exited { code, signal };
+    let cases = [
+        (
+            exit(Some(1), None),
+            None,
+            vec![ExitCause::Exited { code: 1 }],
+        ),
+        (
+            exit(None, Some(9)),
+            None,
+            vec![ExitCause::Signal { signal: 9 }],
+        ),
+        // A Windows status above i32::MAX keeps its bits.
+        (
+            exit(Some(0xC000_0005), None),
+            None,
+            vec![ExitCause::Exited {
+                code: 0xC000_0005_u32.cast_signed(),
+            }],
+        ),
+        (exit(Some(0), None), None, vec![]),
+        (exit(None, None), None, vec![]),
+        (exit(None, Some(15)), Some(false), vec![]),
+        (exit(None, Some(1)), Some(true), vec![]),
+    ];
+    for (end, closed, told) in cases {
+        let h = Harness::new(config());
+        let failures = Arc::new(Failures::default());
+        let (events_tx, events) = mpsc::channel(64);
+        let (input_tx, _input) = mpsc::channel(64);
+        let stream = TerminalStream {
+            input: input_tx,
+            events,
+            terminator: Box::new(Running(Foreground::Idle)),
+        };
+        let meta = SessionMeta {
+            opened_from: Some(removed.clone()),
+            ..SessionMeta::local()
+        };
+        let id = h.sessions.attach(
+            h.sessions.reserve().unwrap(),
+            stream,
+            Followed(Arc::clone(&failures)),
+            meta,
+        );
+        match closed {
+            Some(false) => h.sessions.close(id).unwrap(),
+            Some(true) => {
+                // Its pump ends once its stream does, which is sent below.
+                let sessions = Arc::clone(&h.sessions);
+                let host = removed.clone();
+                tokio::spawn(async move { sessions.close_opened_from(&host).await });
+            }
+            None => {}
+        }
+        settle().await;
+        events_tx.send(end.clone()).await.unwrap();
+        settle().await;
+        assert_eq!(*lock(&failures.0), told, "{end:?} {closed:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -746,7 +856,10 @@ async fn a_request_the_pump_never_read_is_answered_from_the_ended_session() {
     h.sessions.page_gone();
     settle().await;
     output(&remote, b"bye").await;
-    let ended = TerminalEvent::Exited { code: Some(1) };
+    let ended = TerminalEvent::Exited {
+        code: Some(1),
+        signal: None,
+    };
     remote.events.send(ended).await.unwrap();
     settle().await;
     let sink = RecordingSink::default();
@@ -772,7 +885,10 @@ async fn a_request_the_pump_never_read_is_answered_from_the_ended_session() {
 async fn an_exit_told_to_a_page_that_just_went_counts_as_unseen() {
     let h = Harness::new(config());
     let (id, remote) = h.open_ok();
-    let ended = TerminalEvent::Exited { code: Some(7) };
+    let ended = TerminalEvent::Exited {
+        code: Some(7),
+        signal: None,
+    };
     remote.events.send(ended).await.unwrap();
     h.sessions.page_gone();
     // The pump has not run since. Its view is told to go only as it ends.
@@ -792,7 +908,10 @@ async fn a_request_of_a_page_that_went_leaves_the_end_unseen() {
     h.sessions.page_gone();
     settle().await;
     let asked = h.sessions.page();
-    let ended = TerminalEvent::Exited { code: Some(7) };
+    let ended = TerminalEvent::Exited {
+        code: Some(7),
+        signal: None,
+    };
     remote.events.send(ended).await.unwrap();
     settle().await;
     h.sessions.page_gone();
@@ -1159,7 +1278,10 @@ async fn a_session_that_ended_while_away_still_has_its_rows() {
     repaint(&remote, true, &["one\r\n"], "last words").await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(3) })
+        .send(TerminalEvent::Exited {
+            code: Some(3),
+            signal: None,
+        })
         .await
         .unwrap();
     flushed().await;

@@ -441,6 +441,15 @@ impl Files {
         let _ = fs::remove_file(self.lock());
         drop(lock);
     }
+
+    /// An explicit dismissal must not report success while its record remains.
+    pub(super) fn remove_record(&self) -> io::Result<()> {
+        match fs::remove_file(self.path("json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// While this is there, the record of a program that goes on is not removed: a
@@ -625,6 +634,20 @@ mod tests {
 
     use super::*;
     use crate::testdir::TestDir;
+
+    #[test]
+    fn explicit_record_removal_reports_failure_and_can_be_retried() {
+        let dir = TestDir::new();
+        let files = Files::new(dir.path(), id(1));
+        fs::create_dir(files.path("json")).unwrap();
+        assert!(files.remove_record().is_err());
+        assert!(files.path("json").is_dir());
+        fs::remove_dir(files.path("json")).unwrap();
+        files.write_record(&record()).unwrap();
+        files.remove_record().unwrap();
+        assert!(!files.path("json").exists());
+        files.remove_record().unwrap();
+    }
 
     fn id(n: u8) -> HeldId {
         HeldId::from_bytes([n; 16])

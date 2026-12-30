@@ -189,6 +189,7 @@ macro_rules! registered_commands {
             observed_agents::observed_agents_release,
             observed_agents::observed_agents_capability,
             observed_agents::observed_agents_detector,
+            observed_agents::observed_agent_seen,
             agents::agent_cancel,
             agents::agent_answer,
             agents::agent_gate_input,
@@ -305,7 +306,7 @@ macro_rules! registered_commands {
             files::transfer_existing_entries,
             files::local_entry,
             files::local_home,
-            files::transfer_sftp_file,
+            files::transfer_sftp_file::<tauri::Wry>,
             files::transfer_resolve,
             files::transfers_status,
             files::recovery::transfer_recovery,
@@ -1000,7 +1001,7 @@ fn manage_agents<R: tauri::Runtime>(
         let probe = app
             .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
             .map_or(probe, |injected| Arc::clone(&injected));
-        observed_agents::start_observer(sessions, &hub, probe);
+        observed_agents::start_observer(sessions, &hub, probe, screens.clone());
     }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),
@@ -1040,10 +1041,59 @@ fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
     app.manage(machines);
 }
 
+/// Stages updates in the local data folder and applies one that waited for
+/// the app to start.
+fn apply_postponed_update<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    local_data_dir: &std::path::Path,
+) {
+    let update_staging = local_data_dir.join("updates");
+    let updates = app.state::<update::Updates>();
+    updates.set_staging_dir(update_staging.clone());
+    let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+}
+
+/// Where the console host lies in the app's resources, as the Windows bundle
+/// and the repository have it.
+#[cfg(windows)]
+pub(crate) const CONSOLE_HOST: &str = "console-host";
+
+/// On Windows, local terminals run in the console host shipped with the app;
+/// `tauminus_pty` logs why when the one built into Windows stays. Other systems
+/// have nothing to pick.
+fn use_console_host<R: tauri::Runtime>(app: &tauri::App<R>) {
+    #[cfg(windows)]
+    match app.path().resource_dir() {
+        Ok(resources) => {
+            let _ = tauminus_pty::use_shipped_console_host(
+                &resources.join(CONSOLE_HOST),
+                tauminus_guard::console_host::MANIFEST,
+            );
+        }
+        Err(error) => tracing::warn!(%error, "terminals use the console host built into Windows"),
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
+/// Every test of this crate that opens a terminal picks the shipped console
+/// host first, from the repository.
+#[cfg(all(test, windows))]
+pub(crate) fn use_console_host_in_tests() {
+    static PICKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    PICKED.get_or_init(|| {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CONSOLE_HOST);
+        tauminus_pty::use_shipped_console_host(&folder, tauminus_guard::console_host::MANIFEST)
+            .expect("the shipped console host is used");
+    });
+}
+
 /// Builds every adapter and use case and hands them to Tauri as state. The
 /// app and the IPC tests share it, so a command never asks for state the
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
+    #[cfg(all(test, windows))]
+    use_console_host_in_tests();
     app.manage(paths.clone());
     let Paths {
         config_dir,
@@ -1425,6 +1475,8 @@ fn raise_file_limit() -> nix::Result<()> {
 }
 
 fn init_process() {
+    #[cfg(target_os = "macos")]
+    notices::mac::watch_launch();
     init_logging();
     #[cfg(unix)]
     if let Err(error) = raise_file_limit() {
@@ -1488,10 +1540,9 @@ pub fn run() -> anyhow::Result<()> {
             // Only now: a page is what reaches the app's state, so a launch
             // refused above has none.
             open_main_window(app)?;
-            let update_staging = paths.local_data_dir.join("updates");
-            let updates = app.state::<update::Updates>();
-            updates.set_staging_dir(update_staging.clone());
-            let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+            apply_postponed_update(app, &paths.local_data_dir);
+            // Before the first terminal, which `install` makes possible.
+            use_console_host(app);
             install(app, paths);
             lifecycle::setup_tray(app);
             notices::agents::listen(app.handle())?;
@@ -1500,8 +1551,7 @@ pub fn run() -> anyhow::Result<()> {
             let notifier = app.handle().clone();
             app.state::<notices::Notices>()
                 .set_show(Box::new(move |title, body, sound| {
-                    notices::activity::native(&notifier, &title, &body, sound)
-                        .show()
+                    notices::activity::show(&notifier, &title, &body, sound, None)
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {
@@ -1550,6 +1600,7 @@ pub fn run() -> anyhow::Result<()> {
                 let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
                 // First, so an open that is still resolving registers nothing.
                 previews.page_reloaded();
+                webview.state::<lifecycle::LifecycleState>().page_reloaded();
                 webview
                     .state::<files::grants::TransferGrants>()
                     .page_reloaded();

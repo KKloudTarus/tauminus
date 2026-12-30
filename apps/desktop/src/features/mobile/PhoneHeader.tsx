@@ -4,7 +4,12 @@
 import type { ReactNode } from "react";
 import { useUiText } from "@/design/language.ts";
 import { ArrowLeft, Plus } from "@/design/icons.tsx";
-import type { AgentGroupRows } from "@/features/agents/agents-list.ts";
+import {
+  type AgentGroupRows,
+  attentionCountLabel,
+  displayStatus,
+} from "@/features/agents/agents-list.ts";
+import { attentionCount, type ObservedRun } from "@/features/agents/live-runs.ts";
 import type { MainScreen, SubScreen } from "./phone-routes.ts";
 import "./phone-header.css";
 
@@ -26,7 +31,12 @@ const parentOf = {
 } as const satisfies Record<SubScreen, MainScreen>;
 
 type ListHeaderProps =
-  | { screen: "Agents"; groups: readonly AgentGroupRows[] | undefined }
+  | {
+      screen: "Agents";
+      groups: readonly AgentGroupRows[] | undefined;
+      /** The runs found in ordinary terminals, counted with the groups' rows. */
+      observed?: readonly ObservedRun[];
+    }
   | { screen: "Hosts"; hosts: number | undefined; connected: number | undefined; onAdd: () => void }
   | { screen: "More" };
 
@@ -45,12 +55,25 @@ type HeaderProps =
       trailing?: ReactNode;
     };
 
-function AgentSummary({ groups }: { groups: readonly AgentGroupRows[] }) {
-  const attention = groups.find((group) => group.id === "attention")?.rows.length ?? 0;
-  const running = groups.find((group) => group.id === "progress")?.rows.length ?? 0;
+const NO_RUNS: readonly ObservedRun[] = [];
+
+function AgentSummary({
+  groups,
+  observed = NO_RUNS,
+}: {
+  groups: readonly AgentGroupRows[];
+  observed: readonly ObservedRun[] | undefined;
+}) {
+  const rows = groups.flatMap((group) => group.rows);
+  const attention = attentionCount(rows, observed);
+  const running =
+    (groups.find((group) => group.id === "working")?.rows.length ?? 0) +
+    observed.filter((run) => displayStatus(run.row).group === "working").length;
   return (
     <>
-      {attention > 0 && <span className="tm-phone-chip attention">{attention} need attention</span>}
+      {attention > 0 && (
+        <span className="tm-phone-chip attention">{attentionCountLabel(attention)}</span>
+      )}
       {running > 0 && <span className="tm-phone-chip running">{running} running</span>}
       <span className="tm-phone-chip">all hosts</span>
     </>
@@ -91,7 +114,7 @@ export function PhoneHeader(props: HeaderProps) {
   }
   const summary =
     props.screen === "Agents" && props.groups ? (
-      <AgentSummary groups={props.groups} />
+      <AgentSummary groups={props.groups} observed={props.observed} />
     ) : props.screen === "Hosts" && props.hosts !== undefined ? (
       `${props.hosts} ${props.hosts === 1 ? "host" : "hosts"}${props.connected === undefined ? "" : `, ${props.connected} connected`}`
     ) : undefined;

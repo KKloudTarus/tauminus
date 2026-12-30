@@ -470,6 +470,10 @@ async fn the_producer_shows_an_agent_started_in_a_local_pane() {
         &sessions,
         &hub,
         Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+        Arc::new(tauminus_agents::AgentScreens::new(
+            tauminus_agents::RuleBook::built_in(),
+            tokio::runtime::Handle::current(),
+        )),
     ));
     let root = ProbeRoot::new(1);
     probe.set(root, ForegroundRead::NoForeground);
@@ -569,9 +573,7 @@ impl tauminus_app::ports::KeptShells for Left {
         Ok((tauminus_app::ports::HeldNote::default(), size, stream))
     }
 
-    fn forgets(&self, _: tauminus_domain::SessionId) -> tauminus_app::ports::Told {
-        Box::new(|| ())
-    }
+    fn forget(&self, _: tauminus_domain::SessionId) {}
 
     fn set_looks(&self, _: &tauminus_app::held::Looks) {}
 

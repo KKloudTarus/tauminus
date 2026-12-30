@@ -21,12 +21,16 @@ export type { ObservedAgentView };
  *   change of `getRows()`, and returns the function that stops it. A
  *   listener added during a call is not called for that change.
  *
- * Nothing here controls a run: an observed row supports focus and the
- * explanation of its source only.
+ * - `seen(observationId, serial)` records that this device showed the result
+ *   numbered `serial`; only the serial on show counts.
+ *
+ * Nothing here controls a run: an observed row supports focus, the seen mark
+ * and the explanation of its source only.
  */
 export interface ObservedAgentSource {
   getRows(): readonly ObservedAgentView[];
   subscribe(listener: () => void): () => void;
+  seen?(observationId: string, serial: string): Promise<void>;
 }
 
 const NONE: readonly ObservedAgentView[] = Object.freeze([]);

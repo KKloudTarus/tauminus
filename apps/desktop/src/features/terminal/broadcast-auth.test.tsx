@@ -24,6 +24,7 @@ import type {
   WorkspacesClient,
 } from "@/ipc/index.ts";
 import { Workbench } from "@/app/workbench.ts";
+import { SIZE_APART_MS } from "./input-queue.ts";
 
 const shells: Workbench[] = [];
 afterEach(() => {
@@ -572,6 +573,8 @@ describe("broadcast at authentication prompts", () => {
     const { app, one, two } = await twoPanes(undefined, { sessions });
     await write(one, "\r\n[sudo] password for me: ");
     broadcastTab(app);
+    // The bar it shows changes the size, and input right after a size waits.
+    await new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     // xterm drains writes on timers, which are fake now: step them 1 ms at a
     // time, well inside the 500 ms hold.

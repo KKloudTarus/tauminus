@@ -31,7 +31,8 @@ import { ProjectIcon } from "@/features/hosts/ProjectIcon.tsx";
 import { TabAgentIcon } from "@/features/workspace/AgentTabStatus.tsx";
 import { orderHosts } from "@/features/hosts/reorder.ts";
 import { useOpenRow, useOpenRun } from "@/features/agents/AgentsRegion.tsx";
-import { inputCountLabel } from "@/features/agents/agents-list.ts";
+import { attentionCountLabel } from "@/features/agents/agents-list.ts";
+import { useAttentionCount } from "@/features/agents/AgentsRegion.tsx";
 import type { ProjectView } from "@/ipc/index.ts";
 
 import { AgentsFlyout } from "./AgentsFlyout.tsx";
@@ -40,9 +41,6 @@ import { flyoutEntries, railHosts, railKey, railLabel } from "./rail.ts";
 
 /** Why the Agents button is off when the shell has no agent sessions. */
 const AGENTS_UNAVAILABLE = "Agent sessions are not available";
-
-/** A subscribe that never calls back, for a shell with no Agents store. */
-const noSubscribe = (): (() => void) => () => {};
 
 const HOST = "[data-rail-host]";
 
@@ -122,11 +120,8 @@ export function Rail({ shell }: RailProps) {
   const [agentsFly, setAgentsFly] = useState<{ opener: HTMLElement } | null>(null);
   const agentsFlyRef = useRef<HTMLElement | null>(null);
   const agentsReasonId = useId();
-  const agentsSnapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
-    shell.agentSessions?.getSnapshot(),
-  );
-  const needsInput = agentsSnapshot?.needsInput ?? 0;
-  const agentsLabel = needsInput > 0 ? `Agents, ${inputCountLabel(needsInput)}` : "Agents";
+  const needsInput = useAttentionCount(shell);
+  const agentsLabel = needsInput > 0 ? `Agents, ${attentionCountLabel(needsInput)}` : "Agents";
 
   const close = useCallback((refocus: boolean) => {
     const was = opener.current;
@@ -264,6 +259,7 @@ export function Rail({ shell }: RailProps) {
       </ul>
       <button
         type="button"
+        data-to-agents=""
         className="tm-icon-btn tm-rail-btn tm-rail-agents"
         aria-label={agentsLabel}
         aria-haspopup="dialog"

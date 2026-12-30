@@ -10,6 +10,8 @@
 //!
 //! No mode prints a caller's command, working directory or frame.
 
+#[cfg(windows)]
+pub mod console_host;
 #[cfg(any(unix, windows))]
 mod hold;
 #[cfg(unix)]

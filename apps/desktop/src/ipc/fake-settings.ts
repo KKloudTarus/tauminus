@@ -53,7 +53,6 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
   notice("notify.input", true, true),
   notice("notify.completed", false, true),
   notice("notify.failed", true, true),
-  notice("notify.interrupted", true, true),
   notice("notify.transfer", !/Windows/u.test(globalThis.navigator?.userAgent ?? ""), false),
   notice("notify.connection", true, true),
   notice("notify.sound", false, false),

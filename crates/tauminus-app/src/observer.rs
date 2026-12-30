@@ -26,7 +26,17 @@
 //! Rows are ephemeral and never stored.
 //!
 //! An observation id is not a managed agent key and grants nothing: a run
-//! supports focus and the explanation of its source only (ADR 0051).
+//! supports focus, a seen mark and the explanation of its source only (ADR 0051).
+//!
+//! # Runs known by their reports alone
+//!
+//! A pane whose process cannot be read (SSH, WSL, macOS) is claimed with
+//! [`ObservationHub::claim_reports`]. Its OSC 7501 reports are the only
+//! evidence: one naming a catalog product opens a run
+//! ([`Batch::followed_report`]), the same product continues it and another
+//! replaces it. A pane is one kind for life, so such a run and a run with a
+//! verified process never replace each other. The view is told the legacy
+//! claim, and keeps the path it had.
 //!
 //! # Generations
 //!
@@ -127,16 +137,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tauminus_domain::agent_product::AgentProduct;
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult,
+    Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
+    result_unseen,
 };
-use tauminus_domain::osc_status::{StatusReport, StatusState};
+use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::ports::{
-    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
+    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RuleRef, RunGeneration,
     UnsupportedReason,
 };
 
@@ -195,6 +207,11 @@ pub struct PaneAttach {
 pub struct ObservationId(u64);
 
 impl ObservationId {
+    /// The id the view names back; a number no run has names nothing.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -207,7 +224,12 @@ pub struct RunStatus {
     pub activity: Activity,
     pub input_kind: Option<InputKind>,
     pub result: Option<TurnResult>,
+    /// Counts the turn ends that changed the status, as
+    /// [`AgentState::result_serial`].
+    pub result_serial: u64,
     pub source: Option<Source>,
+    /// The screen rule behind a [`Source::Screen`] status.
+    pub rule: Option<RuleRef>,
     /// The run is kept through a transient read failure, a failed exit
     /// registration or a disconnect, and may have ended.
     pub stale: bool,
@@ -221,7 +243,9 @@ impl RunStatus {
             activity: Activity::Unknown,
             input_kind: None,
             result: None,
+            result_serial: 0,
             source: None,
+            rule: None,
             stale: false,
         }
     }
@@ -234,7 +258,27 @@ pub struct Observation {
     pub session: SessionId,
     pub generation: RunGeneration,
     pub status: RunStatus,
+    /// The result serial this device last showed.
+    pub seen_serial: u64,
+    /// Counts the requests of the run, reported or read from its screen, so
+    /// two of one kind read apart. No view carries it.
+    pub request: u64,
+    /// The request and result serial the run showed when the restore of its
+    /// terminal from before this run of the app ended: old news, which no
+    /// notice tells. No view carries it.
+    pub restored: Option<(u64, u64)>,
     pub revision: u64,
+}
+
+impl Observation {
+    /// Whether this device has not seen the run's result.
+    pub fn unseen(&self) -> bool {
+        result_unseen(
+            self.status.result,
+            self.status.result_serial,
+            self.seen_serial,
+        )
+    }
 }
 
 /// One numbered change.
@@ -275,6 +319,10 @@ pub struct ObservationSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an item lives until its caller matches it; a box would allocate for every change"
+)]
 pub enum StreamItem {
     Change(ObservationChange),
     /// Changes were lost: take a new snapshot.
@@ -305,9 +353,9 @@ impl ObservationStream {
     }
 }
 
-/// The application port the desktop's IPC and store read (ADR 0051): read
-/// only. [`ObservationHub`] implements it; the producer (#1046) drives the
-/// hub through its own methods.
+/// The application port the desktop's IPC and store read (ADR 0051). The one
+/// thing a consumer writes is a seen mark. [`ObservationHub`] implements it;
+/// the producer (#1046) drives the hub through its own methods.
 pub trait Observations: Send + Sync + 'static {
     /// Whether runs on `host` can be observed at all. Never a row.
     fn capability(&self, host: &HostRef) -> ObserverCapability;
@@ -325,6 +373,10 @@ pub trait Observations: Send + Sync + 'static {
     fn subscribe(&self) -> ObservationStream;
 
     fn snapshot(&self) -> ObservationSnapshot;
+
+    /// This device showed the result numbered `serial` of run `id`; see
+    /// [`Batch::seen`].
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId>;
 }
 
 /// A shared hub is read the same way.
@@ -343,6 +395,10 @@ impl<T: Observations + ?Sized> Observations for std::sync::Arc<T> {
 
     fn snapshot(&self) -> ObservationSnapshot {
         (**self).snapshot()
+    }
+
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        (**self).seen(id, serial)
     }
 }
 
@@ -368,8 +424,11 @@ pub enum Rejected {
     /// The pane has no run: a report before one is found binds nothing.
     NoRun,
     /// A status report of a child record, or one whose `app` is missing or
-    /// is not the run's product.
+    /// is not the run's product, or, with no run, a catalog product.
     Unbound,
+    /// A report-only change for a pane with a probe root, or a process
+    /// change for one without.
+    OtherKind,
 }
 
 /// What a [`Batch::rebind`] left the pane with.
@@ -409,15 +468,26 @@ struct Pane {
     generation: RunGeneration,
     run: Option<Run>,
     badge: Option<CliId>,
+    /// Claimed with no process to read: its reports alone make its runs.
+    reports: bool,
 }
 
 struct Run {
     id: ObservationId,
-    process: ProcessIdentity,
+    /// `None` for a run known by its reports alone.
+    process: Option<ProcessIdentity>,
     status: RunStatus,
+    /// The result serial this device last showed; 0 until it showed one.
+    seen: u64,
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
+    /// See [`Observation::request`].
+    request: u64,
+    /// See [`Observation::restored`].
+    restored: Option<(u64, u64)>,
+    /// Stands for the last question asked; the feed keeps no text of it.
+    question: Option<AgentQuestion>,
 }
 
 impl ObservationHub {
@@ -488,18 +558,35 @@ impl ObservationHub {
             state.legacy.insert(binding.session, reason);
             return DetectorClaim::Legacy(reason);
         }
-        state.last_generation += 1;
-        let generation = RunGeneration::new(state.last_generation);
-        state.panes.insert(
-            binding.session,
-            Pane {
-                binding,
-                generation,
-                run: None,
-                badge: None,
-            },
-        );
-        DetectorClaim::Observer { generation }
+        DetectorClaim::Observer {
+            generation: state.open_pane(binding, false),
+        }
+    }
+
+    /// Claims a pane whose process cannot be read (#1184): its reports are
+    /// its only evidence. The recorded claim is [`DetectorClaim::Legacy`],
+    /// so the view keeps the path it had. `None` with the switch off, for a
+    /// managed session and for a pane claimed with a probe root.
+    pub fn claim_reports(&self, binding: PaneBinding, managed: bool) -> Option<RunGeneration> {
+        if self.mode == ObserverMode::Legacy {
+            return None;
+        }
+        let mut state = self.lock();
+        let session = binding.session;
+        if state.recorded(session).is_none() {
+            if managed {
+                state.managed.insert(session);
+                return None;
+            }
+            let reason = match state.capability(&binding.host) {
+                ObserverCapability::Unsupported(reason) => reason,
+                ObserverCapability::Supported => UnsupportedReason::Remote,
+            };
+            state.legacy.insert(session, reason);
+            return Some(state.open_pane(binding, true));
+        }
+        let pane = state.panes.get(&session).filter(|pane| pane.reports);
+        pane.map(|pane| pane.generation)
     }
 
     /// The session ended, whatever its claim: forget the claim, the pane's
@@ -579,6 +666,22 @@ impl HubState {
             }))
     }
 
+    fn open_pane(&mut self, binding: PaneBinding, reports: bool) -> RunGeneration {
+        self.last_generation += 1;
+        let generation = RunGeneration::new(self.last_generation);
+        self.panes.insert(
+            binding.session,
+            Pane {
+                binding,
+                generation,
+                run: None,
+                badge: None,
+                reports,
+            },
+        );
+        generation
+    }
+
     fn recorded(&self, session: SessionId) -> Option<DetectorClaim> {
         if self.managed.contains(&session) {
             Some(DetectorClaim::Managed)
@@ -607,6 +710,10 @@ impl Observations for ObservationHub {
             return Some(DetectorClaim::Legacy(UnsupportedReason::Disabled));
         }
         self.lock().recorded(session)
+    }
+
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        self.batch(|batch| batch.seen(id, serial))
     }
 
     fn subscribe(&self) -> ObservationStream {
@@ -672,11 +779,12 @@ impl Batch<'_> {
     ) -> Result<ObservationId, Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         if pane.badge.take().is_some() {
             self.badges.insert(session);
         }
         let id = match &mut pane.run {
-            Some(run) if run.process == process => {
+            Some(run) if run.process == Some(process) => {
                 run.status = status;
                 run.id
             }
@@ -686,9 +794,13 @@ impl Batch<'_> {
                 let id = ObservationId(state.last_observation);
                 pane.run = Some(Run {
                     id,
-                    process,
+                    process: Some(process),
                     status,
+                    seen: 0,
                     state: None,
+                    request: 0,
+                    restored: None,
+                    question: None,
                 });
                 state.runs.insert(id, session);
                 id
@@ -714,6 +826,7 @@ impl Batch<'_> {
     ) -> Result<(), Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         if pane.run.is_some() {
             return Err(Rejected::HasRun);
         }
@@ -727,14 +840,17 @@ impl Batch<'_> {
     /// the `clear` release hold as for a managed launch. `stamp` numbers the
     /// pane's reports.
     ///
+    /// The screen is read no more once the program reports itself, so what
+    /// the rules said goes with the first report. A `clear` with no report to
+    /// release is none: it changes nothing.
+    ///
     /// Only a report of the root record that names the run's product in
     /// `app` counts, and the root record's release, which Codex sends with
     /// no `app` when it exits: it can only make the activity Unknown. The
-    /// scanner never makes a report of a query. Nothing else
-    /// sets an observed run's activity: a hook needs a launch key the run
-    /// never has, and screen rules, OSC 9, OSC 777, BEL, the title, silence,
-    /// output volume, process presence and exit codes are not proven on
-    /// observed runs. A report read before the run was found, under an
+    /// scanner never makes a report of a query. Besides it only screen rules
+    /// ([`Self::screen_report`]) set an observed run's activity: a hook needs
+    /// a launch key the run never has, and OSC 9, OSC 777, BEL, output volume,
+    /// process presence and exit codes are not proven on observed runs. A report read before the run was found, under an
     /// older generation or for another process is rejected, so output of an
     /// earlier command never reaches a run. Returns whether the row changed.
     ///
@@ -752,7 +868,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        if run.process != process {
+        if run.process != Some(process) {
             return Err(Rejected::IdentityChanged);
         }
         let release = report.state == StatusState::Clear && report.app.is_none();
@@ -761,24 +877,255 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
-        let next = run
-            .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Osc7501(stamp, report.state));
-        run.state = Some(next);
-        let status = RunStatus {
-            activity: next.activity(),
-            input_kind: next.input_kind(),
-            result: next.result(),
-            source: next.source(),
-            ..run.status.clone()
-        };
-        if status == run.status {
+        let reported = run.state.and_then(|state| state.osc_report());
+        if report.state == StatusState::Clear
+            && reported.is_none_or(|last| last == StatusState::Clear)
+        {
             return Ok(false);
         }
-        run.status = status;
-        self.touched.insert(run.id);
-        Ok(true)
+        let last = run.state.map_or_else(
+            || AgentState::discovered(stamp.at),
+            AgentState::forget_screen,
+        );
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        Ok(settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        ))
+    }
+
+    /// Applies what the screen rules read of the pane's run (ADR 0051):
+    /// activity, and Unconfirmed for a turn they saw end. Returns whether the
+    /// row changed.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`], and [`Rejected::NoRun`] without
+    /// a run.
+    pub fn screen_report(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+        report: ScreenReport,
+        stamp: Stamp,
+        rule: Option<RuleRef>,
+    ) -> Result<bool, Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != Some(process) {
+            return Err(Rejected::IdentityChanged);
+        }
+        let last = run
+            .state
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Screen(stamp, report));
+        Ok(settle(run, last, next, None, rule, &mut self.touched))
+    }
+
+    /// What the run shows now came with the restore of its terminal from
+    /// before this run of the app ([`Observation::restored`]).
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::status_report`].
+    pub fn restored(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        self.mark_restored(session, generation, Some(process))
+    }
+
+    fn mark_restored(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: Option<ProcessIdentity>,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != process {
+            return Err(Rejected::IdentityChanged);
+        }
+        let shown = Some((run.request, run.status.result_serial));
+        if run.restored != shown {
+            run.restored = shown;
+            self.touched.insert(run.id);
+        }
+        Ok(())
+    }
+
+    /// Takes a report of a pane claimed with
+    /// [`ObservationHub::claim_reports`]. One whose `app` names a catalog
+    /// product opens a run; the same product continues it, another replaces
+    /// it under a new generation. A `clear` makes the run Unknown, even if
+    /// a gap hid the replacement. `painted` marks a holder's picture: a run it
+    /// opens starts with its result seen. Returns the pane's generation.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`], [`Rejected::Unbound`] for a
+    /// child record or no catalog product and [`Rejected::NoRun`] for a
+    /// `clear` of no run.
+    pub fn followed_report(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        report: &StatusReport,
+        stamp: Stamp,
+        painted: bool,
+    ) -> Result<RunGeneration, Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        if report.id.is_some() {
+            return Err(Rejected::Unbound);
+        }
+        let clear = report.state == StatusState::Clear;
+        let running = pane.run.as_ref().map(|run| run.status.cli.as_str());
+        let same = running.is_some_and(|cli| match report.app.as_deref() {
+            Some(app) => app == cli,
+            None => clear,
+        });
+        let replaces = !same && running.is_some();
+        let mut generation = generation;
+        let opens = if same {
+            None
+        } else {
+            let app = report.app.as_deref().and_then(AgentProduct::from_id);
+            let cli = app.and_then(|product| CliId::new(product.id()));
+            let cli = cli.ok_or(Rejected::Unbound)?;
+            // The records reject stray clears and name the product even on a bare clear.
+            let gap = pane
+                .run
+                .as_ref()
+                .and_then(|run| run.state)
+                .and_then(|state| state.stale_source());
+            if clear && gap != Some(Source::Osc7501) {
+                return Err(Rejected::NoRun);
+            }
+            Some(cli)
+        };
+        if replaces {
+            generation = self.advance(session, generation)?;
+        }
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let opened = opens.is_some();
+        if let Some(cli) = opens {
+            state.last_observation += 1;
+            let id = ObservationId(state.last_observation);
+            pane.run = Some(Run {
+                id,
+                process: None,
+                status: RunStatus::found(cli),
+                seen: 0,
+                state: None,
+                request: 0,
+                restored: None,
+                question: None,
+            });
+            state.runs.insert(id, session);
+        }
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        let last = run
+            .state
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        );
+        if opened {
+            if painted {
+                run.seen = run.status.result_serial;
+            }
+            self.touched.insert(run.id);
+        }
+        Ok(generation)
+    }
+
+    /// As [`Batch::status_gap`], for a run known by its reports alone.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::followed_report`].
+    pub fn followed_gap(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        run.state = run.state.map(|state| state.mark_gap(Source::Osc7501));
+        Ok(())
+    }
+
+    /// The link of a report-only pane is back: its run, if any, is current
+    /// again.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::followed_report`].
+    pub fn reports_back(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        if let Some(run) = &mut pane.run {
+            run.status.stale = false;
+            self.touched.insert(run.id);
+        }
+        Ok(())
+    }
+
+    /// This device showed the result numbered `serial` of run `id`. Only the
+    /// serial on show counts: an older or a later one changes nothing.
+    /// Returns the run's session when the mark holds.
+    pub fn seen(&mut self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        let session = *self.state.runs.get(&id)?;
+        let run = self.state.panes.get_mut(&session)?.run.as_mut()?;
+        if run.status.result_serial != serial {
+            return None;
+        }
+        if run.seen != serial {
+            run.seen = serial;
+            self.touched.insert(id);
+        }
+        Some(session)
+    }
+
+    /// Changes of the run's OSC 7501 records were lost before the next one:
+    /// a turn end after this counts as a new result.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::status_report`].
+    pub fn status_gap(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != Some(process) {
+            return Err(Rejected::IdentityChanged);
+        }
+        run.state = run.state.map(|state| state.mark_gap(Source::Osc7501));
+        Ok(())
     }
 
     /// Marks the pane's run stale: a transient read failure, a failed exit
@@ -816,7 +1163,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         match &mut pane.run {
-            Some(run) if run.process == process => {
+            Some(run) if run.process == Some(process) => {
                 run.status.stale = false;
                 self.touched.insert(run.id);
                 Ok(())
@@ -866,8 +1213,9 @@ impl Batch<'_> {
     ) -> Result<RunGeneration, Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         match &pane.run {
-            Some(run) if run.process == process => self.advance(session, generation),
+            Some(run) if run.process == Some(process) => self.advance(session, generation),
             Some(_) => Err(Rejected::IdentityChanged),
             None => self.advance(session, generation),
         }
@@ -887,8 +1235,9 @@ impl Batch<'_> {
     ///
     /// # Errors
     /// [`Rejected::UnknownSession`], [`Rejected::Managed`],
-    /// [`Rejected::SessionTaken`], [`Rejected::OtherHost`] or
-    /// [`Rejected::Unobservable`]. The attach path then claims `to` instead.
+    /// [`Rejected::SessionTaken`], [`Rejected::OtherHost`],
+    /// [`Rejected::OtherKind`] or [`Rejected::Unobservable`]. The attach path
+    /// then claims `to` instead.
     pub fn rebind(&mut self, session: SessionId, to: PaneAttach) -> Result<Rebound, Rejected> {
         let state = &mut *self.state;
         let PaneAttach {
@@ -904,12 +1253,9 @@ impl Batch<'_> {
         {
             return Err(Rejected::SessionTaken);
         }
-        let from = &state
-            .panes
-            .get(&session)
-            .ok_or(Rejected::UnknownSession)?
-            .binding;
-        if from.host != to.host {
+        let from = state.panes.get(&session).ok_or(Rejected::UnknownSession)?;
+        from.with_process()?;
+        if from.binding.host != to.host {
             return Err(Rejected::OtherHost);
         }
         if root.is_none() {
@@ -980,6 +1326,24 @@ impl Batch<'_> {
     }
 }
 
+impl Pane {
+    /// For a change that only a pane with a probe root takes.
+    fn with_process(&self) -> Result<(), Rejected> {
+        if self.reports {
+            return Err(Rejected::OtherKind);
+        }
+        Ok(())
+    }
+
+    /// For a change that only a report-only pane takes.
+    fn with_reports(&self) -> Result<(), Rejected> {
+        if self.reports {
+            return Ok(());
+        }
+        Err(Rejected::OtherKind)
+    }
+}
+
 /// The pane, when `generation` is its current one.
 fn current<'a>(
     panes: &'a mut HashMap<SessionId, Pane>,
@@ -996,6 +1360,50 @@ fn current<'a>(
     } else {
         Err(Rejected::StaleGeneration)
     }
+}
+
+/// Takes what the run's status machine says after new evidence moved it from
+/// `last` to `next`. Evidence that was taken is a new request when the run now
+/// needs input and did not before, asks for another kind or asks `question`,
+/// one not asked last. Returns whether the row changed or the run asked.
+fn settle(
+    run: &mut Run,
+    last: AgentState,
+    next: AgentState,
+    question: Option<&AgentQuestion>,
+    rule: Option<RuleRef>,
+    touched: &mut BTreeSet<ObservationId>,
+) -> bool {
+    run.state = Some(next);
+    let taken = next.confirmation_revision() != last.confirmation_revision();
+    let new_question =
+        question.filter(|&question| taken && run.question.as_ref() != Some(question));
+    let asked = taken
+        && next.activity().needs_input()
+        && (new_question.is_some()
+            || !run.status.activity.needs_input()
+            || run.status.input_kind != next.input_kind());
+    if let Some(question) = new_question {
+        run.question = Some(question.clone());
+    }
+    if asked {
+        run.request += 1;
+    }
+    let status = RunStatus {
+        activity: next.activity(),
+        input_kind: next.input_kind(),
+        result: next.result(),
+        result_serial: next.result_serial(),
+        source: next.source(),
+        rule: rule.filter(|_| next.source() == Some(Source::Screen)),
+        ..run.status.clone()
+    };
+    if status == run.status && !asked {
+        return false;
+    }
+    run.status = status;
+    touched.insert(run.id);
+    true
 }
 
 /// Numbers and sends the net change of each touched run and badge:
@@ -1027,6 +1435,9 @@ fn publish(
                     old.session == pane.binding.session
                         && old.generation == pane.generation
                         && old.status == run.status
+                        && old.seen_serial == run.seen
+                        && old.request == run.request
+                        && old.restored == run.restored
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1034,6 +1445,9 @@ fn publish(
                         session: pane.binding.session,
                         generation: pane.generation,
                         status: run.status.clone(),
+                        seen_serial: run.seen,
+                        request: run.request,
+                        restored: run.restored,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

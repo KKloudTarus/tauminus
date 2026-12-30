@@ -226,6 +226,10 @@ fn say(bytes: &[u8]) {
 /// Holds one session until it is over.
 pub(crate) fn run() -> ExitCode {
     say(&[HERE]);
+    // Before the app is told: from then on it may remove the files of an
+    // older build, and these must be held by then.
+    #[cfg(windows)]
+    super::pty::pick_console_host();
     match prepare() {
         Ok((launch, place, signals, record, core)) => {
             answer(&Launched::Ready {

@@ -557,6 +557,20 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 
 </details>
 
+### Shipped binaries
+
+The Windows installers carry two prebuilt, signed files that no lockfile lists.
+They come from the NuGet package `Microsoft.Windows.Console.ConPTY`, x64, file
+version 1.25.2609.30003, and are kept with their licence under
+`apps/desktop/src-tauri/console-host/`. `SHA256SUMS` there pins the version
+folder, the names and the hashes for the build, the app, the tests and the
+release check (#1181). The last activity date is the release of the pinned
+package on nuget.org.
+
+| Package and resolved version | Purpose | Declared SPDX licence | Maintenance | Last activity | Bytes |
+| --- | --- | --- | --- | --- | ---: |
+| `Microsoft.Windows.Console.ConPTY@1.25.260930003` | `conpty.dll` and `OpenConsole.exe`, the console host of local terminals on Windows | MIT | Listed | 2026-10-02 | 1,208,984 |
+
 ## IPC and generated bindings
 
 The webview reaches the backend only through `apps/desktop/src/ipc`. The
@@ -794,10 +808,15 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
 
 - The grid is a `char` per cell with the main and alternate screens and no
   scrollback: about 80 KiB at 50 x 200 with both screens allocated.
-- OSC 7501 reports go out at once. Of the reports in one chunk, the last
-  turn end (`done` or `error`) and the last report after it go out, in
-  output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
-  and BEL in one chunk go out as one weak report.
+- OSC 7501 changes go out in output order, every one of them (ADR 0037):
+  at most eight wait to be read, and past that the first eight, a gap and
+  the latest state are kept. Changes the full queue held back across several
+  batches keep the same bound. OSC 9, OSC 777 and BEL in one chunk go out as
+  one weak report.
+- Dropped output marks the screen source stale. Only the screen read again
+  ends that mark, by a rule's match or by a whole redraw that matches none,
+  so a later OSC 7501 or hook report cannot open sending over a prompt the
+  lost output drew.
 - A named root OSC 7501 `blocked` report with `kind=question` and display
   text may include the optional Tauminus extension `tauminuskeys`. Its
   comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
@@ -971,6 +990,7 @@ overlap.
 The workspace allows 16 panes per tab (`MAX_PANES_PER_TAB`) with no
 workspace-wide pane count check. A pane closes
 when its shell exits with code 0. Any other exit leaves the message visible.
+The pane of an agent stays after any exit, with its last screen.
 
 The backend keeps tabs, pane trees and layout on this device in `state.db`
 ([ADR 0042](adr/0042-device-state.md)). The Workspaces use case

@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default first
 	 *  (spec 7.2-R2). Windows also offers native shells absent from preflight.
@@ -86,14 +86,15 @@ export const commands = {
 	 *  session that ended. The view before gets nothing more. An id with no
 	 *  session fails as `not_found`, or as `unavailable` while it is not known
 	 *  which of its `kind` run, and never starts one. `kind` is `null` when the
-	 *  tab does not say it.
+	 *  tab does not say it. `project` is the project a local terminal was opened
+	 *  in, as for `session_open`.
 	 */
-	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit })),
+	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>, project: string | null) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit, project })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
-	 *  them and find those no tab knows. Fails when that is not known.
+	 *  them and find those no tab knows, without inferring absence from a partial list.
 	 */
-	sessionList: () => typedError<LiveSessionView[], CommandError>(__TAURI_INVOKE("session_list")),
+	sessionList: () => typedError<SessionListingView, CommandError>(__TAURI_INVOKE("session_list")),
 	/**
 	 *  What the last terminal on `host` showed of it, `null` before the first in
 	 *  this run of the app.
@@ -125,7 +126,7 @@ export const commands = {
 	 *  session's first view is 1; `session_attach` numbers the later ones.
 	 */
 	sessionAcknowledge: (id: SessionHandle, view: number, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, view, bytes })),
-	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
+	sessionClose: (id: SessionHandle, preserveRecovery: boolean | null) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id, preserveRecovery })),
 	/**  Whether a local shell has foreground work and which known agent, if any, to mark. */
 	sessionForeground: (id: SessionHandle) => typedError<ForegroundView, CommandError>(__TAURI_INVOKE("session_foreground", { id })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
@@ -313,7 +314,7 @@ export const commands = {
 	 *  Opens a foreground agent on its own PTY. Its process belongs to this
 	 *  stream; no detached terminal or persistent runtime identity is created.
 	 */
-	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
+	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
 	/**
 	 *  Streams the Agents list of every host: every row, then each change.
 	 *  A lost link marks rows stale and never removes one.
@@ -336,6 +337,11 @@ export const commands = {
 	 *  it ends.
 	 */
 	observedAgentsDetector: (session: SessionHandle) => __TAURI_INVOKE<{ detector: "observer" } | { detector: "legacy"; reason: UnsupportedReasonView } | { detector: "managed" } | null>("observed_agents_detector", { session }),
+	/**
+	 *  This device showed the result numbered `serial` of an observed run. A
+	 *  serial no longer on show, or a run that ended, changes nothing.
+	 */
+	observedAgentSeen: (observationId: string, serial: string) => typedError<null, CommandError>(__TAURI_INVOKE("observed_agent_seen", { observationId, serial })),
 	/**
 	 *  Sends the agent CLI's cancel key to the session: the user asked to stop
 	 *  the turn.
@@ -373,13 +379,16 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
-	/**  The live agent pane currently selected on this device, if any. */
+	/**
+	 *  What this device has selected: the pane's agent by its key, or else the
+	 *  pane's session, where a run found in it would show.
+	 */
 	agentNoticePane: (key: {
 	/**  The saved host; `null` for this computer. */
 	hostId: string | null,
 	instance: string,
 	runtimeId: string,
-} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+} | null, session: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key, session })),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -506,13 +515,13 @@ export const commands = {
 	 *  is asked: Telnet has no host key, and a login, if any, is the
 	 *  remote shell's own prompt.
 	 */
-	telnetConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit })),
+	telnetConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("telnet_connect", { id, size, onOutput, onExit })),
 	/**
 	 *  Signs in to a saved Mosh host, starts `mosh-server` there, and streams
 	 *  the local `mosh-client` to the view. Questions the sign-in raises
 	 *  arrive on `on_prompt`, as for an SSH connect.
 	 */
-	moshConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt })),
+	moshConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("mosh_connect", { id, size, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts recording a pane's session from now on. Works with the vault
 	 *  locked once the recordings key exists; the very first recording needs
@@ -587,7 +596,7 @@ export const commands = {
 	 *  Opens a serial port in a pane. Output arrives on `on_output`, and
 	 *  `on_exit` fires when the port closes or is unplugged.
 	 */
-	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
+	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
 	/**
 	 *  Reads `~/.ssh/config` and shows what importing each alias would do.
 	 *  Nothing is saved.
@@ -707,7 +716,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit_Deserialize>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1174,7 +1183,7 @@ export type AgentAnswersView = {
 	keys: ([string, string])[],
 };
 
-export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
+export type AgentAttentionView = "needsInput" | "failed" | "completed";
 
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
@@ -1195,7 +1204,7 @@ export type AgentEvidenceView = {
 	observedMs: number | null,
 	text: string,
 	rule: string | null,
-	version: number | null,
+	version: string | null,
 };
 
 export type AgentExplanationView = {
@@ -1355,7 +1364,7 @@ export type AgentRowView_Deserialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,
@@ -1400,7 +1409,7 @@ export type AgentRowView_Serialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,
@@ -1475,8 +1484,14 @@ export type AttachedSessionView = {
 	/**  How it had ended already; `null` while it runs. */
 	end: SessionEndView | null,
 	shell: ShellStateView,
+	/**  A durable recovery warning must be shown before its record is dismissed. */
+	recovery: boolean,
 	/**  The input epoch the page before had reached. */
 	inputEpoch: number,
+	/**  The saved host it runs on; `null` for this computer. */
+	hostId: string | null,
+	/**  Whether it runs an agent, also once that ended and `agent` is `null`. */
+	runsAgent: boolean,
 	agent: LiveAgentView | null,
 };
 
@@ -3099,6 +3114,8 @@ export type LifecycleEvent =
 { kind: "quitRequested" } | 
 /**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**  The user clicked the native notification for a run found in a terminal. */
+{ kind: "observedNoticeOpened"; observationId: string; generation: number } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
@@ -3362,8 +3379,8 @@ export type ObservedAgentSnapshotView = {
 };
 
 /**
- *  One agent run found in an ordinary terminal pane. It supports focus and
- *  the explanation of its source only.
+ *  One agent run found in an ordinary terminal pane. It supports focus, the
+ *  seen mark and the explanation of its source only.
  */
 export type ObservedAgentView = {
 	/**  Opaque; stays the same while the same process runs in the pane. */
@@ -3378,8 +3395,14 @@ export type ObservedAgentView = {
 	inputKind: InputKindView | null,
 	/**  How the last turn ended; `null` is not known, never success. */
 	result: TurnResultView | null,
+	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
+	resultSerial: string,
+	/**  A result, other than a cancel, this device has not shown. */
+	unseen: boolean,
 	/**  The source of the latest evidence for the activity. */
 	source: EvidenceSourceView | null,
+	/**  The screen rule behind the activity, when the screen gave it. */
+	rule: ObservedRuleView | null,
 	/**  Kept through a transient failure or a disconnect; it may have ended. */
 	stale: boolean,
 	/**  Counts this observation's upserts, from 1. */
@@ -3394,6 +3417,13 @@ export type ObservedAgentView = {
 export type ObservedBadgeView = {
 	sessionId: SessionHandle,
 	cliId: string,
+};
+
+/**  A screen rule by name, never any text of the screen. */
+export type ObservedRuleView = {
+	id: string,
+	/**  The version of its rule set. */
+	version: string,
 };
 
 /**  Whether a backend can observe runs; never part of a row. */
@@ -3994,7 +4024,10 @@ export type SessionEndView = {
 };
 
 /**  Sent once when a session ends. */
-export type SessionExit = {
+export type SessionExit = SessionExit_Serialize | SessionExit_Deserialize;
+
+/**  Sent once when a session ends. */
+export type SessionExit_Deserialize = {
 	/**  `null` when the process ended without an exit status, e.g. by signal. */
 	exitCode: number | null,
 	/**
@@ -4002,6 +4035,31 @@ export type SessionExit = {
 	 *  again starts a new shell.
 	 */
 	lost: boolean,
+	/**  The connected holder left a durable warning requiring display proof. */
+	recovery?: string | null,
+	/**
+	 *  Total bytes of output sent to this view before the exit, without the
+	 *  checkpoint it began with.
+	 */
+	outputBytes: number,
+	/**
+	 *  Checkpoints sent to this view before the exit. A large one reaches
+	 *  the page after a smaller message on the exit's own channel.
+	 */
+	checkpoints: number,
+};
+
+/**  Sent once when a session ends. */
+export type SessionExit_Serialize = {
+	/**  `null` when the process ended without an exit status, e.g. by signal. */
+	exitCode: number | null,
+	/**
+	 *  The connection went away before the remote side ended; connecting
+	 *  again starts a new shell.
+	 */
+	lost: boolean,
+	/**  The connected holder left a durable warning requiring display proof. */
+	recovery?: string | null,
 	/**
 	 *  Total bytes of output sent to this view before the exit, without the
 	 *  checkpoint it began with.
@@ -4021,6 +4079,13 @@ export type SessionExit = {
 export type SessionHandle = string;
 
 export type SessionKindView = "local" | "ssh" | "telnet" | "serial" | "mosh";
+
+/**  Known sessions remain useful even when discovery could not list them all. */
+export type SessionListingView = {
+	sessions: LiveSessionView[],
+	/**  Only a complete list proves that an absent session is gone. */
+	complete: boolean,
+};
 
 /**  What a setting accepts. */
 export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };

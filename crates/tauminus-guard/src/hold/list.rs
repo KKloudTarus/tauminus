@@ -196,8 +196,11 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     };
     let known = record.exit.map_or(record.lost, |exit| Some(exit.at));
     let known = known.unwrap_or(now);
+    // A same-boot lost program may still run. Only display confirmation or
+    // an explicit close may dismiss its unread warning, regardless of age.
+    let may_still_run = record.exit.is_none() && place::same_boot(&record.boot, boot);
     // One whose program goes on is refused.
-    if now.saturating_sub(known) > OLD && forget(files, false).is_ok() {
+    if !may_still_run && now.saturating_sub(known) > OLD && forget(files, false).is_ok() {
         return None;
     }
     let state = if record.exit.is_some() {
@@ -530,6 +533,10 @@ fn forget(files: &Files, told: bool) -> io::Result<()> {
         }
     };
     let Some(refused) = refused else {
+        if let Err(error) = files.remove_record() {
+            files.remove_lock(lock);
+            return Err(error);
+        }
         files.remove(lock, false);
         return Ok(());
     };

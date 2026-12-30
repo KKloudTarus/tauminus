@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use crate::held::{DialError, Dialled, Duplex, HolderDial};
-use crate::ports::{BoxFuture, KeptSession, KeptState, Orphan, SocketError, SshConnection};
+use crate::ports::{BoxFuture, KeptSession, KeptState, SocketError, SshConnection};
 
 /// How long the helper may take for one thing.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -190,6 +190,34 @@ impl HostHolders {
         Ok((done, said))
     }
 
+    /// The same, and says when the record may still be there. A host that
+    /// could know of the session, which listened at `socket`, and does not has
+    /// none.
+    async fn forget_confirmed(
+        &self,
+        id: HeldId,
+        socket: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        if socket.is_none() && folder.is_none() {
+            return Err("this session's folder is not known".into());
+        }
+        // Earlier 0.0.7 helpers can report success after a failed deletion.
+        if !self.succeeds(&format!("hold-forget {TOLD} {id}")).await? {
+            self.succeeds(&format!("hold-forget {id}")).await?;
+        }
+        let list = self.listed().await?;
+        let present = list.place.as_ref().is_some_and(|(_, missing)| !missing);
+        if present
+            && list.covers_with(socket, folder)
+            && list.covers_folder(folder)
+            && list.find(id).is_none()
+        {
+            return Ok(());
+        }
+        Err("the warning of this session is still kept on its host".into())
+    }
+
     /// Ends the session's program, and its holder with it. An error when the
     /// helper did not say what came of it.
     async fn stop(&self, id: HeldId) -> Result<Stopped, String> {
@@ -208,12 +236,36 @@ impl HostHolders {
             .map_err(|_| "the helper did not answer".to_owned())?
     }
 
+    /// Whether the helper did what `words` ask.
+    async fn succeeds(&self, words: &str) -> Result<bool, String> {
+        Ok(self.did(words).await?.0)
+    }
+
     /// The way to one holder. `socket` is where it listens, when known.
     pub fn dial(&self, id: HeldId, socket: Option<String>) -> Arc<HostDial> {
+        self.dial_in(id, socket, None)
+    }
+
+    /// The same, with the folder discovery found the session in before.
+    pub fn dial_in(
+        &self,
+        id: HeldId,
+        socket: Option<String>,
+        folder: Option<String>,
+    ) -> Arc<HostDial> {
+        let folder = folder.or_else(|| {
+            socket
+                .as_deref()
+                .and_then(|path| path.rsplit_once('/'))
+                .map(|(folder, _)| folder.to_owned())
+        });
         Arc::new(HostDial {
             holders: self.clone(),
             id,
             socket: Mutex::new(socket),
+            folder: Mutex::new(folder),
+            identified: Mutex::new(None),
+            program: Mutex::new(None),
             joined: AtomicBool::new(false),
             explained: AtomicBool::new(false),
         })
@@ -237,10 +289,22 @@ pub struct HostDial {
     holders: HostHolders,
     id: HeldId,
     socket: Mutex<Option<String>>,
+    /// Discovery can identify the folder before a socket is saved locally.
+    folder: Mutex<Option<String>>,
+    /// The folder a list that contained this session named.
+    identified: Mutex<Option<String>>,
+    /// What discovery identified before a later lookup became inconclusive.
+    program: Mutex<Option<KnownProgram>>,
     /// The server connects to no sockets, so the helper stands in between.
     joined: AtomicBool,
     /// See [`HolderDial::explained`].
     explained: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum KnownProgram {
+    Running(u32),
+    Over,
 }
 
 impl std::fmt::Debug for HostDial {
@@ -259,6 +323,21 @@ impl HostDial {
     fn known(&self) -> Option<String> {
         let socket = self.socket.lock();
         socket.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn folder(&self) -> Option<String> {
+        self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The folder a list that contained this session named, if any.
+    fn identified_folder(&self) -> Option<String> {
+        self.identified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// `None` when the server did not connect to it.
@@ -284,7 +363,17 @@ impl HostDial {
         let list = self.holders.listed().await.map_err(down)?;
         // Without a socket nobody can tell whether it was this folder.
         let whole = !list.more && known.is_some();
-        let here = list.look_up(self.id, known.as_deref()).map_err(down)?;
+        let covers = list.covers_with(known.as_deref(), self.folder().as_deref())
+            && list.covers_folder(self.folder().as_deref());
+        let folder = list
+            .place
+            .as_ref()
+            .filter(|(_, missing)| !missing)
+            .map(|(folder, _)| folder.clone());
+        let here = list.find(self.id);
+        if here.is_none() && !covers {
+            return Err(down("the host does not have this session's folder".into()));
+        }
         let explained = match here.as_ref().map(|here| &here.session.state) {
             None => whole,
             Some(KeptState::Ended { .. } | KeptState::Lost { restarted: true }) => true,
@@ -294,6 +383,24 @@ impl HostDial {
         let Some(here) = here else {
             return Err(DialError::Gone);
         };
+        if let Some(folder) = folder {
+            *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+            *self
+                .identified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(folder);
+        }
+        match here.session.state {
+            KeptState::Orphaned { pid: Some(pid) } => {
+                *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(KnownProgram::Running(pid));
+            }
+            KeptState::Ended { .. } | KeptState::Lost { .. } => {
+                *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(KnownProgram::Over);
+            }
+            _ => {}
+        }
         let moved = here.socket.is_some() && here.socket != known;
         if moved {
             // Also of one that is gone: what is left of it is asked for next.
@@ -301,7 +408,10 @@ impl HostDial {
         }
         match here.session.state {
             KeptState::Here | KeptState::Unreachable => {}
-            KeptState::Ended { .. } | KeptState::Lost { .. } | KeptState::Orphaned { .. } => {
+            KeptState::Ended { .. }
+            | KeptState::Lost { .. }
+            | KeptState::Unreadable
+            | KeptState::Orphaned { .. } => {
                 return Err(DialError::Gone);
             }
         }
@@ -360,11 +470,57 @@ impl HolderDial for HostDial {
         self.explained.load(Ordering::Relaxed)
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let list = self.holders.listed().await?;
-            list.orphan(self.id, self.known().as_deref())
+            let known = self.known();
+            let folder = self.folder();
+            (self.holders)
+                .forget_confirmed(self.id, known.as_deref(), folder.as_deref())
+                .await
         })
+    }
+
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+        Box::pin(async move {
+            let there = self.holders.listed().await?;
+            let whole = there.covers_with(self.known().as_deref(), self.folder().as_deref())
+                && there.covers_folder(self.folder().as_deref());
+            let place = there
+                .place
+                .as_ref()
+                .filter(|(_, missing)| !missing)
+                .map(|(folder, _)| folder.clone());
+            let state = there.find(self.id).map(|one| one.session.state);
+            if state.is_some()
+                && let Some(folder) = place
+            {
+                *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+                *self
+                    .identified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(folder);
+            }
+            let found = match state {
+                Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
+                Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
+                Some(_) => Err("the host cannot confirm whether the previous program ended".into()),
+                None if !whole => Err("the host's list may leave this session out".into()),
+                None => Ok(None),
+            };
+            if let Ok(pid) = found {
+                *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(pid.map_or(KnownProgram::Over, KnownProgram::Running));
+            }
+            found
+        })
+    }
+
+    fn known_orphan(&self) -> Result<Option<u32>, String> {
+        match *self.program.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(KnownProgram::Running(pid)) => Ok(Some(pid)),
+            Some(KnownProgram::Over) => Ok(None),
+            None => Err("no conclusive host discovery result was kept".into()),
+        }
     }
 }
 
@@ -396,6 +552,8 @@ async fn read_list(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Listing, S
 /// What a host says of its sessions.
 #[derive(Default)]
 struct Listing {
+    /// It leaves some out.
+    more: bool,
     /// Where it looked, and whether that is there. An older helper does not
     /// say.
     place: Option<(String, bool)>,
@@ -403,20 +561,18 @@ struct Listing {
     /// that a session is lost also when they could not tell.
     lost_is_over: bool,
     all: Vec<Listed>,
-    /// It leaves some out.
-    more: bool,
 }
 
 impl Listing {
     /// See [`orphan`]. The session listened at `socket`.
-    fn orphan(self, id: HeldId, socket: Option<&str>) -> Result<Option<Orphan>, String> {
-        let more = self.more;
+    fn orphan(self, id: HeldId, socket: Option<&str>) -> Result<Option<u32>, String> {
+        let whole = self.covers(socket);
         match self.look_up(id, socket)?.map(|one| one.session.state) {
-            // It leaves out only sessions without a holder.
-            None if more => Ok(Some(Orphan { pid: None })),
-            Some(KeptState::Unreachable) => Err("its holder does not answer".into()),
-            Some(KeptState::Orphaned { pid }) => Ok(Some(Orphan { pid })),
-            _ => Ok(None),
+            Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
+            Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
+            Some(_) => Err("the host cannot confirm whether the previous program ended".into()),
+            None if !whole => Err("the host's list may leave this session out".into()),
+            None => Ok(None),
         }
     }
 
@@ -435,7 +591,7 @@ impl Listing {
 
     /// Whether a session that listened at `socket` would be in it.
     fn covers(&self, socket: Option<&str>) -> bool {
-        if self.place.as_ref().is_some_and(|(_, missing)| *missing) {
+        if self.more || self.place.as_ref().is_some_and(|(_, missing)| *missing) {
             return false;
         }
         let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
@@ -443,6 +599,24 @@ impl Listing {
         };
         let parent = socket.rsplit_once('/').map(|(parent, _)| parent);
         !missing && parent == Some(folder.trim_end_matches('/'))
+    }
+
+    /// A folder a list identified replaces the parent of `socket` as evidence.
+    fn covers_with(&self, socket: Option<&str>, folder: Option<&str>) -> bool {
+        if folder.is_some() {
+            self.covers_folder(folder)
+        } else {
+            self.covers(socket)
+        }
+    }
+
+    fn covers_folder(&self, expected: Option<&str>) -> bool {
+        expected.is_none_or(|expected| {
+            !self.more
+                && self.place.as_ref().is_some_and(|(folder, missing)| {
+                    !missing && folder.trim_end_matches('/') == expected.trim_end_matches('/')
+                })
+        })
     }
 
     fn find(self, id: HeldId) -> Option<Listed> {
@@ -464,13 +638,13 @@ struct Listed {
     reason = "the fields of the helper's JSON lines"
 )]
 struct Line {
+    #[serde(default)]
+    more: bool,
     folder: Option<String>,
     #[serde(default)]
     missing: bool,
     #[serde(default)]
     lost_is_over: bool,
-    #[serde(default)]
-    more: bool,
     id: Option<String>,
     state: Option<String>,
     #[serde(default)]
@@ -502,7 +676,7 @@ pub fn kept_sessions(text: &str) -> Vec<KeptSession> {
 ///
 /// # Errors
 /// The reason, when its holder may still run.
-pub fn orphan(text: &str, id: HeldId) -> Result<Option<Orphan>, String> {
+pub fn orphan(text: &str, id: HeldId) -> Result<Option<u32>, String> {
     listed(text).orphan(id, None)
 }
 
@@ -515,6 +689,12 @@ pub fn nothing_runs(said: &str) -> bool {
 
 fn says(said: &str, what: &str) -> bool {
     said.lines().any(|line| line.trim_end() == what)
+}
+
+/// Reads local discovery without treating a bounded partial list as absence.
+pub fn kept_session_listing(text: &str) -> (Vec<KeptSession>, bool) {
+    let list = listed(text);
+    (begun(list.all), !list.more)
 }
 
 /// Without those whose program never ran: the app that started them died.
@@ -536,6 +716,7 @@ impl Listing {
         let Ok(line) = serde_json::from_str::<Line>(text) else {
             return;
         };
+        self.more |= line.more;
         if let Some(folder) = line.folder {
             self.place = Some((folder, line.missing));
             self.lost_is_over = line.lost_is_over;
@@ -546,6 +727,7 @@ impl Listing {
         else {
             return;
         };
+        let readable = line.record.is_some();
         let pid = line.record.as_ref().and_then(|record| record.pid);
         let exit = line.record.and_then(|record| record.exit);
         let code = exit.and_then(|exit| exit.code).map(i32::cast_unsigned);
@@ -554,7 +736,11 @@ impl Listing {
             "ended" => KeptState::Ended { code },
             "orphaned" => KeptState::Orphaned { pid },
             // Its record may be broken, or its program another user's.
-            "lost" if !self.lost_is_over && !line.restarted => KeptState::Orphaned { pid: None },
+            "lost" if self.place.is_some() && !self.lost_is_over && !line.restarted => {
+                KeptState::Orphaned { pid: None }
+            }
+            // The helper could not read what it ran, so that may still run.
+            "lost" if !readable && !line.restarted => KeptState::Unreadable,
             "lost" => KeptState::Lost {
                 restarted: line.restarted,
             },
@@ -574,6 +760,310 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tauminus_domain::TerminalSize;
+
+    struct ScriptedHost {
+        replies: Mutex<std::collections::VecDeque<(&'static str, String)>>,
+    }
+
+    impl SshConnection for ScriptedHost {
+        fn open_pipe<'a>(
+            &'a self,
+            command: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn Duplex>, crate::ports::ConnectError>> {
+            let (expected, text) = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an expected command");
+            assert!(command.contains(expected), "{command}");
+            Box::pin(async move {
+                let (reader, mut writer) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    writer.write_all(text.as_bytes()).await.unwrap();
+                });
+                Ok(Box::new(reader) as Box<dyn Duplex>)
+            })
+        }
+
+        fn open_shell<'a>(
+            &'a self,
+            _: TerminalSize,
+            _: &'a tauminus_domain::SessionOptions,
+        ) -> BoxFuture<'a, Result<crate::ports::TerminalStream, crate::ports::ConnectError>>
+        {
+            Box::pin(async { unreachable!("no shell is opened") })
+        }
+
+        fn start_forward<'a>(
+            &'a self,
+            _: &'a tauminus_domain::Forward,
+        ) -> BoxFuture<'a, Result<crate::ports::ForwardHandle, crate::ports::TunnelError>> {
+            Box::pin(async { unreachable!("no forward is opened") })
+        }
+
+        fn open_sftp(
+            &self,
+        ) -> BoxFuture<'_, Result<Arc<dyn crate::ports::SftpPort>, crate::ports::ConnectError>>
+        {
+            Box::pin(async { unreachable!("no file is opened") })
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn closed(&self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct ScriptedWay(Arc<ScriptedHost>);
+
+    impl HostWay for ScriptedWay {
+        fn link(&self) -> BoxFuture<'_, Result<Arc<dyn SshConnection>, String>> {
+            Box::pin(async { Ok(self.0.clone() as Arc<dyn SshConnection>) })
+        }
+        fn helper(&self) -> BoxFuture<'_, Result<Reached, String>> {
+            Box::pin(async {
+                Ok(Reached {
+                    connection: self.link().await?,
+                    helper: "/guard".into(),
+                })
+            })
+        }
+        fn nonce(&self) -> io::Result<Nonce> {
+            Err(io::Error::other("unused nonce"))
+        }
+    }
+
+    pub(super) fn scripted(replies: Vec<(&'static str, String)>) -> HostHolders {
+        HostHolders::new(Arc::new(ScriptedWay(Arc::new(ScriptedHost {
+            replies: Mutex::new(replies.into()),
+        }))))
+    }
+
+    pub(super) fn whole(text: &str) -> String {
+        format!("{text}\n{WHOLE}\n")
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_host_lookup_does_not_report_that_a_known_program_ended() {
+        let id = HeldId::from_bytes(4711_u128.to_be_bytes());
+        let mut replies = vec![(
+            "hold-list",
+            whole(&format!(
+                r#"{{"id":"{id}","state":"orphaned","record":{{"pid":4711}}}}"#
+            )),
+        )];
+        for state in ["lost", "orphaned", "unreachable", "running"] {
+            replies.push((
+                "hold-list",
+                whole(&format!(
+                    r#"{{"id":"{id}","state":"{state}","restarted":false}}"#
+                )),
+            ));
+        }
+        replies.push((
+            "hold-list",
+            whole(&format!(
+                r#"{{"id":"{id}","state":"ended","record":{{"exit":{{"code":0}}}}}}"#
+            )),
+        ));
+        for row in [
+            r#""restarted":true"#,
+            // The helper read what the holder ran, and found it gone.
+            r#""restarted":false,"record":{"pid":4711}"#,
+        ] {
+            replies.push((
+                "hold-list",
+                whole(&format!(r#"{{"id":"{id}","state":"lost",{row}}}"#)),
+            ));
+        }
+        let dial = scripted(replies).dial(id, None);
+        assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+        for _ in 0..4 {
+            assert!(
+                dial.orphan().await.is_err(),
+                "the previous PID is still meaningful"
+            );
+        }
+        for _ in 0..3 {
+            assert_eq!(dial.orphan().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_forget_success_needs_a_complete_list_of_the_same_folder() {
+        let id = HeldId::from_bytes(4711_u128.to_be_bytes());
+        let folder = r#"{"folder":"/h","missing":false}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        for remaining in [
+            present,
+            format!("{folder}\n{{\"more\":true}}"),
+            r#"{"folder":"/elsewhere","missing":false}"#.into(),
+            String::new(),
+        ] {
+            let holders = scripted(vec![
+                ("hold-forget", whole("")),
+                ("hold-list", whole(&remaining)),
+                ("hold-forget", whole("")),
+                ("hold-list", whole(folder)),
+            ]);
+            let socket = format!("/h/{id}.sock");
+            assert!(
+                holders
+                    .forget_confirmed(id, Some(&socket), None)
+                    .await
+                    .is_err(),
+                "{remaining}"
+            );
+            holders
+                .forget_confirmed(id, Some(&socket), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_remembers_its_folder_before_returning_a_lost_holder() {
+        let id = HeldId::from_bytes(4711_u128.to_be_bytes());
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let known = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        for partial in [false, true] {
+            let discovery = if partial {
+                format!("{known}\n{{\"more\":true}}")
+            } else {
+                known.clone()
+            };
+            for socket in [None, Some(format!("/saved/{id}.sock"))] {
+                for absent in [
+                    r#"{"folder":"/saved","missing":true}"#,
+                    r#"{"folder":"/elsewhere","missing":false}"#,
+                    r#"{"folder":"/saved","more":true}"#,
+                    "",
+                ] {
+                    for first in [false, true] {
+                        let rows = if first {
+                            [absent, &known]
+                        } else {
+                            [&known, absent]
+                        };
+                        let dial = scripted(vec![
+                            ("hold-list", whole(&discovery)),
+                            ("hold-list", whole(rows[0])),
+                            ("hold-list", whole(rows[1])),
+                            ("hold-list", whole(folder)),
+                        ])
+                        .dial(id, socket.clone());
+                        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+                        for (at, row) in rows.into_iter().enumerate() {
+                            let found = dial.orphan().await;
+                            if row == absent {
+                                assert!(found.is_err(), "socket {socket:?}, lookup {at}: {absent}");
+                            } else {
+                                assert_eq!(found.unwrap(), Some(4711));
+                            }
+                            assert_eq!(dial.known_orphan().unwrap(), Some(4711));
+                        }
+                        assert_eq!(dial.orphan().await.unwrap(), None);
+                    }
+                    let dial = scripted(vec![
+                        ("hold-list", whole(&discovery)),
+                        ("hold-forget", whole("")),
+                        ("hold-list", whole(absent)),
+                        ("hold-forget", whole("")),
+                        ("hold-list", whole(folder)),
+                    ])
+                    .dial(id, socket.clone());
+                    assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+                    assert!(
+                        dial.clear_confirmed().await.is_err(),
+                        "socket {socket:?}: {absent}"
+                    );
+                    dial.clear_confirmed().await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_keeps_the_known_host_pid_through_both_inconclusive_checks() {
+        let id = HeldId::from_bytes(4711_u128.to_be_bytes());
+        let known = format!(r#"{{"id":"{id}","state":"orphaned","record":{{"pid":4711}}}}"#);
+        let unreadable = format!(r#"{{"id":"{id}","state":"lost","restarted":false}}"#);
+        let exited = format!(r#"{{"id":"{id}","state":"ended","record":{{"exit":{{"code":0}}}}}}"#);
+        let rebooted = format!(r#"{{"id":"{id}","state":"lost","restarted":true}}"#);
+        for (discovered, retained) in [(&known, true), (&exited, false), (&rebooted, false)] {
+            for first_unknown in [false, true] {
+                if !retained && !first_unknown {
+                    continue;
+                }
+                let mut replies = vec![
+                    ("hold-list", whole(discovered)),
+                    (
+                        "hold-list",
+                        whole(if first_unknown { &unreadable } else { &known }),
+                    ),
+                ];
+                if retained {
+                    replies.push(("hold-list", whole(&unreadable)));
+                }
+                replies.push(("hold-forget", whole("")));
+                let holders = scripted(replies);
+                let dial: Arc<dyn HolderDial> = holders.dial(id, Some(format!("/h/{id}.sock")));
+                let mut stream = crate::held::attach_later(
+                    dial,
+                    crate::held::HeldSession {
+                        id,
+                        secret: tauminus_domain::hold::Secret::from_bytes([3; 32]),
+                        size: None,
+                        client: [4; 16],
+                        profile: None,
+                    },
+                );
+                let mut words = Vec::new();
+                timeout(Duration::from_secs(5), async {
+                    while let Some(event) = stream.events.recv().await {
+                        match event {
+                            crate::ports::TerminalEvent::Repaint(crate::ports::Repaint::Bytes(
+                                bytes,
+                            )) => words.extend(bytes),
+                            crate::ports::TerminalEvent::Lost => break,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let words = String::from_utf8(words).unwrap();
+                assert_eq!(
+                    words.contains("4711"),
+                    retained,
+                    "discovery: {discovered}, first unknown: {first_unknown}: {words}"
+                );
+                assert_eq!(stream.terminator.recovery().is_some(), retained);
+            }
+        }
+    }
+
+    #[test]
+    fn a_truncated_helper_list_keeps_its_entries_but_cannot_establish_absence() {
+        let row =
+            r#"{"id":"00000000000000000000000000000001","state":"orphaned","record":{"pid":4711}}"#;
+        let (sessions, complete) = kept_session_listing(row);
+        assert!(complete);
+        assert_eq!(sessions.len(), 1);
+        let text = format!("{row}\n{{\"more\":true}}");
+        let (sessions, complete) = kept_session_listing(&text);
+        assert!(!complete);
+        assert_eq!(sessions.len(), 1);
+        assert!(!listed(&text).covers(None));
+    }
 
     #[test]
     fn a_program_nobody_can_name_is_not_taken_for_none() {
@@ -583,21 +1073,29 @@ mod tests {
                 r#"{{"holder":7,"started":1,"boot":"b","version":"0.0.7","full_access":false{pid}}}"#
             );
             let line = format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#);
-            let first = orphan(&line, id.parse().unwrap());
+            let old_place = r#"{"folder":"/h","missing":false}"#;
+            let first = orphan(
+                &format!(
+                    "{old_place}
+{line}"
+                ),
+                id.parse().unwrap(),
+            );
             let place = r#"{"folder":"/h","missing":false,"lost_is_over":true}"#;
             let now = orphan(&format!("{place}\n{line}"), id.parse().unwrap());
             [first, now]
         };
-        let program = |pid| Ok(Some(Orphan { pid }));
         let both = |one: Result<_, String>| [one.clone(), one];
-        assert_eq!(of("orphaned", r#","pid":42"#), both(program(Some(42))));
-        assert_eq!(of("orphaned", ""), both(program(None)));
+        assert_eq!(of("orphaned", r#","pid":42"#), both(Ok(Some(42))));
+        assert!(of("orphaned", "").iter().all(Result::is_err));
         // The first helpers say this also when they could not tell.
-        assert_eq!(of("lost", r#","pid":42"#), [program(None), Ok(None)]);
+        let old = of("lost", r#","pid":42"#);
+        assert!(old[0].is_err());
+        assert_eq!(old[1], Ok(None));
         assert_eq!(of("ended", r#","pid":42"#), both(Ok(None)));
         let missing = |text| orphan(text, id.parse().unwrap());
         assert_eq!(missing(""), Ok(None));
-        assert_eq!(missing(r#"{"more":true}"#), program(None));
+        assert!(missing(r#"{"more":true}"#).is_err());
         let unreachable = of("unreachable", r#","pid":42"#);
         assert!(unreachable.iter().all(Result::is_err));
     }
@@ -626,7 +1124,7 @@ mod tests {
             assert_eq!(left.ok(), there.then_some(None), "{what}");
             assert!(with().look_up(id, Some(&socket)).unwrap().is_some());
             let left = with().orphan(id, Some(&socket));
-            assert_eq!(left, Ok(Some(Orphan { pid: None })), "{what}");
+            assert!(left.is_err(), "{what}");
         }
     }
 

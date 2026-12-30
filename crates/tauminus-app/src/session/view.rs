@@ -8,16 +8,17 @@
 //! more.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
+use tauminus_domain::agent_status::ExitCause;
 use tauminus_domain::{FlowControl, SessionId, SessionMeta, TerminalSize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::{OutputSink, Told};
+use crate::ports::{KeptShells, OutputSink, SessionRecovery, Told};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -39,11 +40,31 @@ pub(super) struct Acks {
 pub struct SessionEnd {
     /// The exit status, when the stream reported one.
     pub code: Option<u32>,
+    /// The signal that ended the program, when the stream knew its number.
+    /// Only the stream's follower hears it: the pane shows `code`.
+    pub signal: Option<i32>,
     /// The connection went; what ran may still run on its host.
     pub lost: bool,
 }
 
 impl SessionEnd {
+    /// How the program failed by itself: a status other than 0, or a signal
+    /// whose number the stream gave. `None` for a clean exit, a lost link and
+    /// an end that says neither, which may be an unknown one.
+    pub(super) fn failure(self) -> Option<ExitCause> {
+        if self.lost {
+            return None;
+        }
+        match (self.code, self.signal) {
+            (Some(0), _) | (None, None) => None,
+            // The same bits the platform gave, not a made-up number.
+            (Some(code), _) => Some(ExitCause::Exited {
+                code: code.cast_signed(),
+            }),
+            (None, Some(signal)) => Some(ExitCause::Signal { signal }),
+        }
+    }
+
     pub(super) fn report(self, sink: &dyn OutputSink) {
         if self.lost {
             sink.send_lost();
@@ -64,6 +85,8 @@ pub struct AttachedView {
     pub at: u64,
     /// Set when the stream had ended already.
     pub end: Option<SessionEnd>,
+    /// A durable recovery warning needs an explicit display acknowledgement.
+    pub recovery: bool,
     pub shell: ShellState,
     pub meta: SessionMeta,
 }
@@ -109,6 +132,9 @@ impl ViewRequest {
 
 /// A session whose stream ended.
 struct Ended {
+    record: Option<RecoveryRecord>,
+    /// The generated recovery warning, kept after the record is dismissed.
+    warning: Option<String>,
     screen: ScreenHistory,
     at: u64,
     meta: SessionMeta,
@@ -122,12 +148,41 @@ struct Ended {
 
 /// Keeps all unseen exits, those that something waits to be closed for, and
 /// the latest others until closed.
+#[derive(Clone)]
+struct RecoveryRecord {
+    cleanup: Arc<dyn SessionRecovery>,
+    runtime: tokio::runtime::Handle,
+    delivered: Option<(u32, u64)>,
+}
+
+struct KeptRecovery {
+    kept: Arc<dyn KeptShells>,
+    words: String,
+}
+
+impl SessionRecovery for KeptRecovery {
+    fn warning(&self) -> Option<&str> {
+        Some(&self.words)
+    }
+
+    fn dismiss(&self, id: SessionId) -> crate::ports::BoxFuture<'_, Result<(), String>> {
+        let kept = Arc::clone(&self.kept);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || kept.forget_confirmed(id))
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
+}
+
+/// Keeps all unseen exits and the latest seen ones until closed.
 pub(super) struct EndedSessions {
     kept: HashMap<SessionId, Ended>,
     max_seen: usize,
     order: u64,
     /// The page now loaded, as [`SessionManager::page`] counts them.
     page: u64,
+    next_recovery_view: u32,
 }
 
 impl std::fmt::Debug for EndedSessions {
@@ -145,6 +200,7 @@ impl EndedSessions {
             max_seen,
             order: 0,
             page: 0,
+            next_recovery_view: FIRST_VIEW,
         }
     }
 
@@ -161,6 +217,8 @@ impl EndedSessions {
         self.kept.insert(
             id,
             Ended {
+                record: None,
+                warning: None,
                 screen,
                 at,
                 meta,
@@ -197,13 +255,26 @@ impl EndedSessions {
     }
 
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
-        let Some(ended) = self.kept.remove(&id) else {
+        let Some(mut ended) = self.kept.remove(&id) else {
             return false;
         };
+        release_record(id, ended.record.take());
         if let Some(untold) = ended.untold {
             untold();
         }
         true
+    }
+
+    /// An automatic close found this session, but cannot dismiss its warning.
+    pub(super) fn close_preserving_recovery(&mut self, id: SessionId) -> bool {
+        if self
+            .kept
+            .get(&id)
+            .is_some_and(|ended| ended.record.is_some())
+        {
+            return true;
+        }
+        self.forget(id)
     }
 
     /// Gives `view` the last screen of `id` and how it ended. A page that
@@ -215,28 +286,156 @@ impl EndedSessions {
         }
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
-        let snapshot = ended.screen.snapshot_with_above(true).ok();
-        // Too much for the model to draw. How it ended still counts.
-        let drawn = snapshot.is_none_or(|screen| view.sink.send_screen(ended.at, screen));
+        let drawn = match ended.screen.snapshot_with_above(true) {
+            Ok(snapshot) => view.sink.send_screen(ended.at, snapshot),
+            // Ordinary exits still count when the model cannot draw. A durable
+            // recovery message must reach a view before its record can go.
+            Err(_) => ended.record.is_none(),
+        };
         if !drawn {
             return Err(SessionError::ViewReplaced);
         }
-        ended.end.report(&*view.sink);
+        if let Some(warning) = ended.warning.as_deref() {
+            view.sink.send_recovery_lost(warning);
+        } else {
+            ended.end.report(&*view.sink);
+        }
+        let number = if let Some(record) = &mut ended.record {
+            self.next_recovery_view = self
+                .next_recovery_view
+                .checked_add(1)
+                .ok_or(SessionError::ViewReplaced)?;
+            record.delivered = Some((self.next_recovery_view, self.page));
+            self.next_recovery_view
+        } else {
+            ended.seen = true;
+            view.number
+        };
         let attached = AttachedView {
-            view: view.number,
+            view: number,
             size: ended.screen.size(),
             at: ended.at,
             end: Some(ended.end),
+            recovery: ended.record.is_some(),
             shell,
             meta: ended.meta.clone(),
         };
-        ended.seen = true;
         self.trim();
         Ok(attached)
+    }
+
+    pub(super) fn retain_recovery(
+        &mut self,
+        id: SessionId,
+        cleanup: Arc<dyn SessionRecovery>,
+        view: Option<u32>,
+    ) {
+        self.next_recovery_view = self.next_recovery_view.max(view.unwrap_or(FIRST_VIEW));
+        let warning = cleanup.warning().map(str::to_owned);
+        if let Some(ended) = self.kept.get_mut(&id) {
+            ended.seen = false;
+            if warning.is_some() {
+                ended.warning = warning;
+            }
+            ended.record = Some(RecoveryRecord {
+                cleanup,
+                runtime: tokio::runtime::Handle::current(),
+                delivered: view.map(|view| (view, self.page)),
+            });
+        }
+    }
+
+    pub(super) fn acknowledges(&self, id: SessionId) -> bool {
+        self.kept.contains_key(&id)
+    }
+
+    fn recovery(&self, id: SessionId, view: Option<u32>) -> Option<RecoveryRecord> {
+        let record = self.kept.get(&id)?.record.as_ref()?;
+        view.is_none_or(|view| record.delivered == Some((view, self.page)))
+            .then(|| record.clone())
+    }
+
+    fn dismissed(&mut self, id: SessionId, record: &RecoveryRecord, shown: bool) {
+        if let Some(ended) = self.kept.get_mut(&id)
+            && ended
+                .record
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.cleanup, &record.cleanup))
+        {
+            ended.record = None;
+            ended.seen |= shown;
+        }
+        if shown {
+            self.trim();
+        }
+    }
+}
+
+fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
+    if let Some(RecoveryRecord {
+        cleanup, runtime, ..
+    }) = record
+    {
+        runtime.spawn(async move {
+            let _ = cleanup.dismiss(id).await;
+        });
     }
 }
 
 impl SessionManager {
+    /// A visible pane confirms its recovery checkpoint. A failed durable
+    /// dismissal leaves the record unread, so the caller can retry.
+    pub async fn confirm_display(&self, id: SessionId, view: u32) -> Result<(), SessionError> {
+        if !lock(&self.ended).acknowledges(id) {
+            return self.acknowledge(id, view, 0);
+        }
+        self.dismiss_recovery(id, Some(view)).await
+    }
+
+    pub(super) async fn dismiss_recovery(
+        &self,
+        id: SessionId,
+        view: Option<u32>,
+    ) -> Result<(), SessionError> {
+        let record = lock(&self.ended).recovery(id, view);
+        if let Some(record) = record {
+            record
+                .cleanup
+                .dismiss(id)
+                .await
+                .map_err(SessionError::RecoveryRecord)?;
+            lock(&self.ended).dismissed(id, &record, view.is_some());
+        }
+        Ok(())
+    }
+
+    /// Retains durable recovery evidence until a view receives it or closes.
+    pub(crate) fn keep_ended_record(
+        &self,
+        slot: super::SessionSlot,
+        meta: SessionMeta,
+        words: &str,
+        end: SessionEnd,
+        record: Option<Arc<dyn KeptShells>>,
+    ) {
+        let (id, size) = slot.into_parts();
+        let mut screen = ScreenHistory::new(size);
+        screen.output(words.as_bytes());
+        let mut ended = lock(&self.ended);
+        ended.keep(id, screen, 0, meta, end, false);
+        let entry = ended.kept.get_mut(&id).expect("just inserted");
+        entry.record = record.map(|kept| RecoveryRecord {
+            cleanup: Arc::new(KeptRecovery {
+                kept,
+                words: words.to_owned(),
+            }),
+            runtime: tokio::runtime::Handle::current(),
+            delivered: None,
+        });
+        if entry.record.is_some() {
+            entry.warning = Some(words.to_owned());
+        }
+    }
     /// Shows session `id` in a new view: `sink` gets a checkpoint, then every
     /// byte after it, then the end. The view before it gets nothing from then
     /// on, so of two that attach in a row the last one stays. A session that
@@ -448,6 +647,7 @@ impl Pump {
             size,
             at: self.delivered,
             end: None,
+            recovery: false,
             shell,
             meta: self.meta.clone(),
         })

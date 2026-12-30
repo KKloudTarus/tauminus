@@ -17,7 +17,7 @@ pub(crate) struct AgentEvidenceView {
     observed_ms: f64,
     text: String,
     rule: Option<String>,
-    version: Option<u32>,
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
@@ -75,7 +75,9 @@ fn describe(report: Evidence) -> String {
         | Evidence::Osc7501(_, StatusState::Error) => "Turn failed",
         Evidence::Hook(_, HookReport::Cancelled) => "Turn cancelled by the user",
         Evidence::Hook(_, HookReport::SessionEnded) => "Session ended",
-        Evidence::Osc7501(_, StatusState::Clear) => "Status withdrawn",
+        Evidence::Osc7501(_, StatusState::Clear) | Evidence::Screen(_, ScreenReport::Withdrawn) => {
+            "Status withdrawn"
+        }
         Evidence::Screen(_, ScreenReport::TurnEnded) => "Turn ended",
         Evidence::Weak(_) => "Terminal bell or notification",
         Evidence::Process(_, ProcessReport::Running) => "Process is running",
@@ -94,9 +96,9 @@ impl AgentEvidenceView {
         Self {
             source: report.source().into(),
             observed_ms,
-            text: rule.map_or_else(|| describe(report), |r| r.evidence.clone()),
+            text: describe(report),
             rule: rule.map(|r| r.rule.clone()),
-            version: rule.map(|r| r.version),
+            version: rule.map(|r| r.version.clone()),
         }
     }
 }

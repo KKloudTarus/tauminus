@@ -1,73 +1,134 @@
+# SPDX-FileCopyrightText: Herdr contributors
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
-# SPDX-License-Identifier: GPL-3.0-or-later
-#
-# Screen rules for Codex, written against codex-cli 0.173.0 at 200 x 50. The
-# screens they were checked on are in tests/fixtures/codex. Patterns run in
-# multi-line mode.
+# SPDX-License-Identifier: Apache-2.0
+# From herdr at fc0f99a5, src/detect/manifests/codex.toml. Changed: see UPSTREAM.md.
 
-format = 1
-agent = "codex"
-version = 1
+id = "codex"
+version = "2026.10.11.1"
+min_engine_version = 3
+updated_at = "2026-10-11T00:00:00Z"
 
-# The command approval dialog: the question, the choices, the footer.
-# The same text quoted in the transcript has the composer (its prompt line
-# over the model and folder line) or the shortcuts hint below it. The
-# dialog's own first choice also starts with the prompt sign, but the line
-# under it holds no " · ".
-[[rule]]
-name = "command-approval"
-region = "rows"
-rows = 16
-pattern = '^ *Would you like to [^\n]*\?(?:\n.*){1,12}\n *Press enter to confirm or esc to cancel'
-unless = ['\? for shortcuts', '^› [^\n]*\n  [^\n]* · ']
-priority = 30
-activity = "needs-input"
-kind = "permission"
+[[rules]]
+id = "osc_title_blocked"
+state = "blocked"
+priority = 1100
+region = "osc_title"
+visible_blocker = true
+regex = ['^\[ [!.] \] Action Required(?: \||$)']
 
-# The title says an action is required but the dialog is not on the rows
-# read, so the kind is unknown. Below the dialog rule so the two never tie.
-# Codex puts the words after a blinking "[ ! ]" or "[ . ]" at the start of
-# the title; the task summary after it may hold the same words.
-[[rule]]
-name = "action-required-title"
-region = "title"
-pattern = '^\[ [!.] \] Action Required(?: \||$)'
-priority = 25
-activity = "needs-input"
+[[rules]]
+id = "osc_title_working"
+state = "working"
+priority = 1050
+region = "osc_title"
+visible_working = true
+regex = ['(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)']
 
-# A turn in progress: the status row offers to interrupt it.
-[[rule]]
-name = "working"
-region = "rows"
-rows = 12
-pattern = '^. Working \(.*esc to interrupt\)'
-priority = 20
-activity = "working"
+[[rules]]
+id = "transcript_viewer"
+state = "unknown"
+priority = 1000
+region = "after_last_prompt_marker"
+skip_state_update = true
+contains = ["↑/↓ to scroll", "pgup/pgdn to", "home/end to jump", "q to quit"]
+any = [
+  { contains = ["esc to edit prev"] },
+  { contains = ["esc/← to edit prev"] },
+]
 
-# The title starts with a spinner while a turn runs.
-[[rule]]
-name = "spinner-title"
-region = "title"
-pattern = '^[⠀-⣿] '
-priority = 20
-activity = "working"
+[[rules]]
+id = "trust_directory"
+state = "blocked"
+priority = 950
+region = "top_non_empty_lines(20)"
+visible_blocker = true
+line_regex = ['(?i)^\s*(?:[›❯>]\s*(?:\d+\.|trust\b|yes\b|no\b)|(?:press )?enter (?:to )?continue\b)']
+all = [
+  { any = [
+    { regex = ['\A> You are in [^\r\n]+(?:\r?\n|$)'] },
+    { contains = ["Folder access"] },
+  ] },
+  { any = [
+    { regex = ['(?s)Do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory\?'] },
+    { all = [
+      { contains = ["Trust this folder?", "Codex can read, edit, and run files here"] },
+      { any = [
+        { contains = ["Trust and continue"] },
+        { contains = ["enter continue"] },
+      ] },
+    ] },
+  ] },
+]
 
-[[rule]]
-name = "shortcuts-hint"
-region = "rows"
-rows = 4
-pattern = '\? for shortcuts'
-unless = ['esc to interrupt']
-priority = 10
-activity = "idle"
+[[rules]]
+id = "startup_update"
+state = "blocked"
+priority = 950
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+# Keep the legacy dialog; the shared picker (0.159+) has a different heading
+# and footer. Choices can scroll out of a short viewport, but both gates must
+# remain visible. The passive update history notice has neither picker footer.
+any = [
+  { all = [
+    { contains = ["Update available!", "Update now"] },
+    { regex = ['Skip\s+until\s+next\s+version', 'Press enter to continue\s*\z'] },
+  ] },
+  { all = [
+    { regex = ['(?m)^\s*Update\s+available\s+·'] },
+    { regex = ['enter\s+continue\s+·\s+esc\s+skip\s*\z'] },
+  ] },
+]
 
-# The composer with text in it hides the hint: the composer row, then the
-# model and directory row under it.
-[[rule]]
-name = "composer"
-region = "rows"
-rows = 4
-pattern = '^› .*\n  \S[^\n]* · [^\n]*$'
-unless = ['esc to interrupt']
-priority = 10
-activity = "idle"
+[[rules]]
+id = "live_strong_blocker"
+state = "blocked"
+priority = 900
+region = "after_last_prompt_marker"
+visible_blocker = true
+any = [
+  { line_regex = ['(?i)^\s*press enter to confirm or esc to cancel\s*$'] },
+  { line_regex = ['(?i)(?:^|[·•])\s*enter to submit (?:answer|all)\s*(?:[·•]|$)'] },
+  { contains = ["allow command?"], line_regex = ['(?i)(?:^\s*[❯>]\s*\S|\[y/n\]|\(y\))'] },
+  { contains = ["All Results", "Filesystem Only", "Plugins"], line_regex = ['^\s*[❯>]\s*\S'] },
+]
+
+[[rules]]
+id = "weak_blocker"
+state = "blocked"
+priority = 600
+region = "whole_recent_without_current_prompt_marker"
+# Sparkles can replace the space after ›. A later response marker makes that prompt stale.
+not = [{ regex = ['(?m)^›[⠁⠂⠄⠈⠐⠠⡀⢀][^\n]*(?:\n(?:[^•■✗✓\n][^\n]*)?)*\z'] }]
+any = [
+  { contains = ["[y/n]"] },
+  { contains = ["yes (y)"] },
+  { contains = ["do you want to"], line_regex = ['(?i)^\s*[❯>]\s*(?:\d+\.\s*)?(?:yes|no)\b'] },
+  { contains = ["would you like to"], line_regex = ['(?i)^\s*[❯>]\s*(?:\d+\.\s*)?(?:yes|no)\b'] },
+]
+
+[[rules]]
+id = "screen_working_fallback"
+state = "working"
+priority = 500
+region = "before_current_prompt_marker"
+visible_working = true
+# Support animated and reduced-motion status, including dynamic activity labels.
+# The interrupt hint can be remapped, unbound, or hidden, and queued inputs can
+# sit below the status. Require the live timer suffix with no later response.
+any = [{ contains = [" to interrupt)"] }, { contains = ["s)"] }]
+regex = ['(?m)^(?:[•◦][ \t]+)?[^\s›•◦■✗✓─][^\r\n]* \((?:[0-9]+[hm] )*[0-9]+s(?: • [^\r\n]+? to interrupt)?\)(?: · [^\r\n]*)?(?:\r?\n(?:[^•◦›■✗✓─\r\n][^\r\n]*|•[ \t]+(?:Queued\s+follow-up\s+inputs|Messages\s+to\s+be\s+submitted\s+after\s+next\s+tool\s+call(?:\s+\(press\s+[^\r\n]+?\s+to\s+interrupt\s+and\s+send\s+immediately\))?|Messages\s+to\s+be\s+submitted\s+at\s+end\s+of\s+turn)|›[⠁⠂⠄⠈⠐⠠⡀⢀][^\r\n]*)?)*\s*\z']
+# A failed reconnect keeps its final elapsed timer but is no longer working.
+not = [{ line_regex = ['^(?:[•◦][ \t]+)?Reconnect failed — check the endpoint, then relaunch \([0-9hms ]+\)$'] }]
+
+[[rules]]
+id = "osc_title_idle"
+state = "idle"
+priority = 100
+region = "osc_title"
+visible_idle = true
+regex = ['\S']
+not = [
+  { regex = ['(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)'] },
+  { regex = ['^\[ [!.] \] Action Required(?: \||$)'] },
+]

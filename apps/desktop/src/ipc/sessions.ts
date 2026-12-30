@@ -140,6 +140,8 @@ export type SessionSpec =
    */
   | { kind: "unavailable"; label: string; message: string; saved: PaneLaunchSpec };
 
+export type PlainAgentSpec = Extract<SessionSpec, { kind: "plain-agent" }>;
+
 /** Asks the user during a connect. Must settle: answer `cancel` rather than hang. */
 /**
  * Answers a question an SSH connect raised. `withdrawn` aborts when the
@@ -211,6 +213,8 @@ export interface AttachedState {
   readonly shell: ShellStateView;
   /** The input epoch the view before had reached. */
   readonly inputEpoch: number;
+  readonly end?: { exitCode: number | null; lost: boolean } | null;
+  readonly recovery?: boolean;
 }
 
 export interface SessionEvents {
@@ -225,7 +229,7 @@ export interface SessionEvents {
    * Called once when the session ends. `lost` says the connection went
    * away first: the remote shell may still be there to connect to again.
    */
-  onExit(exitCode: number | null, lost?: boolean, outputBytes?: number): void;
+  onExit(exitCode: number | null, lost?: boolean, outputBytes?: number, recovery?: string): void;
   /** This desktop's host-verified right to write and resize this session. */
   onGrid?: (size: GridSize) => void;
   onScreenGap?: () => void;
@@ -251,8 +255,15 @@ export interface SessionEvents {
   signal?: AbortSignal;
 }
 
+interface SessionCloseOptions {
+  /** Layout replacement must not acknowledge a durable recovery warning. */
+  preserveRecovery?: boolean;
+}
+
 export interface TerminalSession {
   readonly agentKey?: AgentKeyView;
+  /** The saved host of the agent it runs or ran, `null` for this computer. Known without a key too. */
+  readonly agentHost?: string | null;
   readonly conversation?: ConversationSpec;
   /** Names the session for as long as it lives, on every page. Never used again. */
   readonly id: string;
@@ -295,7 +306,9 @@ export interface TerminalSession {
   resize(size: GridSize): Promise<void>;
   /** Reports output bytes the terminal has parsed, so the backend can resume. */
   acknowledge(bytes: number): Promise<void>;
-  close(): Promise<void>;
+  /** Confirms that an ended session's checkpoint reached a visible terminal. */
+  shown?(): Promise<void>;
+  close(options?: SessionCloseOptions): Promise<void>;
   /** Local foreground activity and an optional recognized agent identifier. */
   foreground?(): Promise<ForegroundView>;
   /**
@@ -338,15 +351,19 @@ export interface SessionClient {
    * checkpoint of its screen, then its output from there. The view before
    * hears nothing more. Fails with `not_found` when there is no such
    * session, and with `unavailable` while nobody can tell which of its `kind`
-   * run. Never starts one.
+   * run. Never starts one. `project` is where a local terminal was opened,
+   * so a run found in it after a restart is told under it.
    */
   attach?(
     id: string,
     events: SessionEvents,
     kind: SessionKindView | null,
+    project?: string | null,
   ): Promise<TerminalSession>;
   /** The sessions `attach` takes. */
   list?(): Promise<LiveSessionView[]>;
+  /** Known sessions, with whether absence from the list proves a session is gone. */
+  discovery?(): Promise<{ sessions: LiveSessionView[]; complete: boolean }>;
   /** Whether terminals on a host go on without the app, `null` while that is not known. */
   hostTerminals?(host: string): Promise<HostTerminalsView | null>;
   /** The helper releases that keep the terminals of a host, `null` for This computer. */
@@ -354,7 +371,7 @@ export interface SessionClient {
   /** Has the older of them go on with this app's release while their programs run. */
   keptRenew?(host: string | null): Promise<KeptRenewedView>;
   /** Ends a session no view shows. */
-  end?(id: string): Promise<void>;
+  end?(id: string, options?: SessionCloseOptions): Promise<void>;
   /** The shells a terminal on This computer may start, the default first. */
   localShells?(): Promise<LocalShellView[]>;
 }
@@ -363,7 +380,7 @@ type CommandResult<T> = Promise<
   { status: "ok"; data: T } | { status: "error"; error: CommandError }
 >;
 
-type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "conversation">;
+type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "agentHost" | "conversation">;
 
 type OutputFrame =
   | ArrayBuffer
@@ -442,6 +459,7 @@ async function withHostOpen<T>(
 interface SessionStream {
   readonly channels: readonly [Channel<OutputFrame>, Channel<SessionExit>];
   readonly ended: () => boolean;
+  confirmRecovery(session: TerminalSession, view: number): void;
   /** Hands on what was held, in order, and everything after it at once. */
   release(): void;
   /** Hands on nothing, now or later. */
@@ -463,9 +481,19 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
   let checkpoints = 0;
   /** An exit that came before a checkpoint sent ahead of it. */
   let owed: SessionExit | undefined;
+  let recovery = false;
+  let confirmRecovery: (() => void) | undefined;
   const report = (event: SessionExit) => {
     owed = checkpoints < event.checkpoints ? event : undefined;
-    if (!owed) events.onExit(event.exitCode, event.lost, event.outputBytes);
+    if (!owed) {
+      if (typeof event.recovery === "string" && event.recovery.length > 0) {
+        recovery = true;
+        confirmRecovery?.();
+        events.onExit(event.exitCode, event.lost, event.outputBytes, event.recovery);
+      } else {
+        events.onExit(event.exitCode, event.lost, event.outputBytes);
+      }
+    }
   };
   let index = 0;
   const show = (frame: OutputFrame) => {
@@ -496,6 +524,12 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
   return {
     channels: [output, exit],
     ended: () => ended,
+    confirmRecovery: (session, view) => {
+      confirmRecovery = () => {
+        session.shown = () => done(commands.sessionAcknowledge(session.id, view, 0));
+      };
+      if (recovery) confirmRecovery();
+    },
     release: () => {
       const kept = waiting ?? [];
       waiting = undefined;
@@ -537,7 +571,12 @@ function conversationOf(key: AgentKeyView, cli: string, id: string): Conversatio
 }
 
 /** What the view `view` of the session does through the backend. */
-function sessionOf(opened: OpenedSession, view: number, fills: boolean): TerminalSession {
+function sessionOf(
+  opened: OpenedSession,
+  view: number,
+  fills: boolean,
+  recovery = false,
+): TerminalSession {
   const { id } = opened;
   return {
     ...opened,
@@ -562,7 +601,8 @@ function sessionOf(opened: OpenedSession, view: number, fills: boolean): Termina
     writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
     resize: (next) => done(commands.sessionResize(id, next)),
     acknowledge: (bytes) => done(commands.sessionAcknowledge(id, view, bytes)),
-    close: () => done(commands.sessionClose(id)),
+    ...(recovery ? { shown: () => done(commands.sessionAcknowledge(id, view, 0)) } : {}),
+    close: (options) => done(commands.sessionClose(id, options?.preserveRecovery ?? null)),
     foreground: () => unwrap(commands.sessionForeground(id)),
     ...(fills
       ? {
@@ -636,26 +676,32 @@ export const tauriSessions: SessionClient = {
     const opened = await unwrap(opening);
     const session = typeof opened === "string" ? { id: opened } : opened;
     if (events.signal?.aborted && (spec.kind === "plain-agent" || spec.kind === "host")) {
-      await commands.sessionClose(session.id).catch(openCleanupFailed);
-      throw openCancelled();
+      // The open committed before cancellation. Its owner needs the handle
+      // for checked cleanup and another attempt when the host refuses.
+      stream.drop();
+      return sessionOf(session, FIRST_VIEW, true);
     }
     try {
       await watchControl(session.id, events, stream);
     } catch (error) {
-      await commands.sessionClose(session.id).catch(openCleanupFailed);
+      await commands.sessionClose(session.id, null).catch(openCleanupFailed);
       throw error;
     }
-    return {
+    const handle = {
       // A local PTY has no saved host login to offer.
       ...sessionOf(session, FIRST_VIEW, spec.kind !== "local"),
       ...(benchmark ? { benchmarkChannel: stream.channels[0].id } : {}),
     };
+    stream.confirmRecovery(handle, FIRST_VIEW);
+    return handle;
   },
-  async attach(id, events, kind) {
+  async attach(id, events, kind, project) {
     const stream = sessionStream(events, false, true);
     let attached: AttachedSessionView;
     try {
-      attached = await unwrap(commands.sessionAttach(id, kind, ...stream.channels));
+      attached = await unwrap(
+        commands.sessionAttach(id, kind, ...stream.channels, project ?? null),
+      );
       // The checkpoint can come before the reply that says what it is of.
       events.onGrid?.(attached.size);
       events.onAttached?.({
@@ -663,6 +709,8 @@ export const tauriSessions: SessionClient = {
         at: attached.at,
         shell: attached.shell,
         inputEpoch: attached.inputEpoch,
+        end: attached.end,
+        recovery: attached.recovery,
       });
     } catch (error) {
       stream.drop();
@@ -673,29 +721,43 @@ export const tauriSessions: SessionClient = {
     // tab that shows it may end it.
     await watchControl(id, events, stream);
     const { agent } = attached;
-    return sessionOf(
+    const handle = sessionOf(
       {
         id,
         ...(agent ? { agentKey: agent.key } : {}),
+        ...(attached.runsAgent ? { agentHost: attached.hostId } : {}),
         ...(agent?.conversation && agent.cli
           ? { conversation: conversationOf(agent.key, agent.cli, agent.conversation) }
           : {}),
       },
       attached.view,
       attached.kind !== "local",
+      attached.recovery,
     );
+    stream.confirmRecovery(handle, attached.view);
+    return handle;
   },
-  list: () => unwrap(commands.sessionList()),
+  async list() {
+    const listed = await unwrap(commands.sessionList());
+    if (!listed.complete)
+      throw new SessionCommandError({
+        code: "unavailable",
+        message: "The terminals that go on without the app could not all be listed.",
+      });
+    return listed.sessions;
+  },
+  discovery: () => unwrap(commands.sessionList()),
   hostTerminals: (host) => commands.hostTerminalsOutlive(host),
   keptReleases: (host) => unwrap(commands.keptReleases(host)),
   keptRenew: (host) => unwrap(commands.keptRenew(host)),
-  end: (id) => done(commands.sessionClose(id)),
+  end: (id, options) => done(commands.sessionClose(id, options?.preserveRecovery ?? null)),
   localShells: () => unwrap(commands.localShells()),
 };
 
 /**
  * Agent runs the passive observer found in ordinary terminals (ADR 0051).
- * Read only: an observed run reaches no managed action, control or grant.
+ * An observed run reaches no managed action, control or grant; the one write
+ * is a seen mark.
  */
 export interface ObservedSessionsClient {
   /**
@@ -710,6 +772,8 @@ export interface ObservedSessionsClient {
   capability(hostId: string | null): Promise<ObserverCapabilityView>;
   /** Which detector owns a session's pane; `null` before it attaches or after it ends. */
   detector(sessionId: string): Promise<PaneDetectorView | null>;
+  /** This device showed the result numbered `serial` of an observed run. */
+  seen(observationId: string, serial: string): Promise<void>;
 }
 
 export const tauriObservedSessions: ObservedSessionsClient = {
@@ -722,4 +786,7 @@ export const tauriObservedSessions: ObservedSessionsClient = {
   release: (subscription) => commands.observedAgentsRelease(subscription),
   capability: (hostId) => unwrap(commands.observedAgentsCapability(hostId)),
   detector: (sessionId) => commands.observedAgentsDetector(sessionId),
+  seen: async (observationId, serial) => {
+    await unwrap(commands.observedAgentSeen(observationId, serial));
+  },
 };

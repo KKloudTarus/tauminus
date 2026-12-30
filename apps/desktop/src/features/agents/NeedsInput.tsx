@@ -7,6 +7,7 @@ import { createPortal, flushSync } from "react-dom";
 import type { Workbench } from "@/app/workbench.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
+import { handKeyboard } from "@/design/focus.ts";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/Flyout.tsx";
@@ -15,44 +16,82 @@ import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts"
 
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
-import { reportedInputLabel } from "./agents-store.ts";
-import { agentSessionName, labelsOf, useOpenRow } from "./AgentsRegion.tsx";
+import { reportedAttentionLabel } from "./agents-store.ts";
+import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import {
+  agentSessionName,
+  labelsOf,
+  useAttentionCount,
+  useOpenRow,
+  useOpenRun,
+} from "./AgentsRegion.tsx";
+import {
+  attentionRows,
   cliName,
-  inputRows,
-  isInProgress,
+  displayStatus,
   questionTime,
   statusLabel,
   type ListedAgent,
 } from "./agents-list.ts";
+import { needsUser, refOf } from "./live-runs.ts";
+import { observedRunName } from "./ObservedAgentRow.tsx";
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
+export function NeedsInputButton({
+  shell,
+  phone = false,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  phone?: boolean;
+  /** Puts away the navigation over the terminals. */
+  onShowWorkspace: (mayFocus: () => boolean) => void;
+}) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   const loaded = useSyncExternalStore(
     shell.agentSessions?.subscribe ?? noSubscribe,
     () => shell.agentSessions?.getSnapshot().loaded,
   );
-  const openNotice = useOpenRow(shell, () => {
+  const failed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().error !== undefined,
+  );
+  const openNotice = useOpenRow(shell, (noneNewer) => {
     const tab = shell.workspace.activeTab;
-    shell.savedWorkspaces.closeStart(false);
+    onShowWorkspace(noneNewer);
     if (tab) shell.tabs.revealTab(tab.id);
-    shell.focusShownPane();
   });
   useEffect(() => {
     if (!target || !loaded) return;
-    const row = shell.agentSessions
+    const { agentActivity } = shell;
+    const listed = shell.agentSessions
       ?.backendRows()
-      .find((item) => agentKeyId(item.key) === agentKeyId(target));
-    if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    else if (shell.agentActivity.takeNotificationTarget(target))
+      .some((item) => agentKeyId(item.key) === agentKeyId(target));
+    // The pane of an agent that has ended keeps its last screen.
+    const known = listed || agentActivity.agentPane(target) !== undefined;
+    // A list that failed says nothing about other agents: the notice waits for Retry.
+    if (!known && failed) return;
+    if (known) {
+      openNotice(
+        { key: target },
+        () => agentActivity.takeNotificationTarget(target),
+        agentActivity.noneSinceNotice,
+      );
+    } else if (agentActivity.takeNotificationTarget(target, true)) {
+      shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
-  }, [loaded, openNotice, shell, target]);
+    }
+  }, [failed, loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
+  );
+  const count = useAttentionCount(shell);
+  const { runs } = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
   );
   return (
     <>
@@ -67,9 +106,9 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
         >
           <AsksInput
             aria-hidden
-            className={snapshot?.needsInput ? "size-3 text-status-attention" : "size-3"}
+            className={count > 0 ? "size-3 text-status-attention" : "size-3"}
           />
-          {reportedInputLabel(snapshot)}
+          {reportedAttentionLabel(snapshot, runs)}
         </button>
       )}
       {open && button && <NeedsInputPopover shell={shell} opener={button} />}
@@ -90,12 +129,19 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
       shell.windowLayout.showTree();
     });
   };
-  const open = useOpenRow(shell, () => {
+  const opened = () => {
     const tab = shell.workspace.activeTab;
     showHosts();
     if (tab) shell.tabs.revealTab(tab.id);
     if (!shell.getState().navSheet) shell.focusShownPane();
-  });
+  };
+  const open = useOpenRow(shell, opened);
+  const openRun = useOpenRun(shell, opened);
+  const { runs } = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
+  );
+  const found = runs.filter((run) => needsUser(run.row));
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
@@ -105,12 +151,13 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
   const plainNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
   const links = useSyncExternalStore(shell.subscribe, () => shell.getState().hostLinks);
   const labels = labelsOf(hosts, projects);
-  const rows = inputRows(snapshot?.rows ?? []);
+  const rows = attentionRows(snapshot?.rows ?? []);
   const { tabs, activeTabId } = useSyncExternalStore(
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  const running = (snapshot?.rows ?? []).filter((row) => !row.cancelling && isInProgress(row));
+  const running = (snapshot?.rows ?? []).filter((row) => displayStatus(row).group === "working");
+  const runningFound = runs.filter((run) => displayStatus(run.row).group === "working");
   const describe = (row: ListedAgent) => {
     const session = agentSessionName(row, plainNames);
     const host = labels.host(row.key.hostId);
@@ -127,19 +174,14 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
   return (
     <AttentionPanel opener={opener} close={close}>
       <h2 className="tm-flyout-head py-2 font-semibold">
-        Needs input{" "}
-        {snapshot?.loaded && snapshot.error === undefined && (
-          <span className="text-muted">{rows.length}</span>
-        )}
+        {snapshot?.loaded && snapshot.error === undefined
+          ? reportedAttentionLabel(snapshot, runs)
+          : "Needs input"}
       </h2>
       <div className="tm-flyout-body">
-        {rows.length === 0 && (
+        {rows.length + found.length === 0 && (!snapshot?.loaded || snapshot.error) && (
           <p className="px-2 py-2 text-muted">
-            {snapshot?.error
-              ? visibleText(snapshot.error)
-              : snapshot && !snapshot.loaded
-                ? "Loading agent sessions…"
-                : reportedInputLabel(snapshot)}
+            {snapshot?.error ? visibleText(snapshot.error) : "Loading agent sessions…"}
           </p>
         )}
         <ul>
@@ -184,12 +226,38 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
                       })}
                     </time>
                   )}
+                  <AgentStatusIcon status={{ kind: "row", row }} />
                 </button>
               </li>
             );
           })}
+          {found.map((run) => (
+            <li key={run.row.observationId}>
+              <button
+                type="button"
+                data-flyout-row
+                className="tm-flyout-row gap-2 py-1.5 text-left"
+                onClick={() => openRun({ kind: "observed", ref: refOf(run.row) })}
+              >
+                <AgentIcon
+                  agent={cliName(run.row.cliId)}
+                  className="shrink-0"
+                  fallback={<AgentMark aria-hidden className="size-4 shrink-0" />}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">
+                    {cliName(run.row.cliId)} · {visibleText(observedRunName(shell, run))}
+                  </span>
+                  <span className="block truncate text-xs text-muted">
+                    {statusLabel(run.row)} · found in terminal
+                  </span>
+                </span>
+                <AgentStatusIcon status={{ kind: "observed", row: run.row }} />
+              </button>
+            </li>
+          ))}
         </ul>
-        {running.length > 0 && (
+        {running.length + runningFound.length > 0 && (
           <section aria-label="Running sessions" className="mt-1 border-t border-line p-2">
             <h3 className="font-semibold">Running sessions</h3>
             <ul>
@@ -200,15 +268,35 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
                     <button
                       type="button"
                       data-flyout-row
-                      className="tm-flyout-row text-left"
+                      className="tm-flyout-row gap-2 text-left"
                       onClick={() => open(row)}
                     >
-                      {cliName(row.cli)} · {visibleText(target.session)} · {statusLabel(row)}
-                      {row.stale && " (last known)"} · {visibleText(target.place)}
+                      <span className="min-w-0 flex-1 truncate">
+                        {cliName(row.cli)} · {visibleText(target.session)} · {statusLabel(row)}
+                        {row.stale && " (last known)"} · {visibleText(target.place)}
+                      </span>
+                      <AgentStatusIcon status={{ kind: "row", row }} />
                     </button>
                   </li>
                 );
               })}
+              {runningFound.map((run) => (
+                <li key={run.row.observationId}>
+                  <button
+                    type="button"
+                    data-flyout-row
+                    className="tm-flyout-row gap-2 text-left"
+                    onClick={() => openRun({ kind: "observed", ref: refOf(run.row) })}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {cliName(run.row.cliId)} · {visibleText(observedRunName(shell, run))} ·{" "}
+                      {statusLabel(run.row)}
+                      {run.row.stale && " (last known)"} · found in terminal
+                    </span>
+                    <AgentStatusIcon status={{ kind: "observed", row: run.row }} />
+                  </button>
+                </li>
+              ))}
             </ul>
           </section>
         )}
@@ -324,7 +412,8 @@ function AttentionPanel({
         !focused.current.isConnected &&
         document.activeElement === document.body
       ) {
-        (root.querySelector<HTMLElement>("[data-flyout-row]") ?? root).focus();
+        const row = root.querySelector<HTMLElement>("[data-flyout-row]") ?? root;
+        handKeyboard(() => row.focus(), focused.current);
       }
     });
     observer.observe(root, { childList: true, subtree: true });

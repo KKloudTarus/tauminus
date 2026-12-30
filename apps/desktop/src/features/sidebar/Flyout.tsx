@@ -14,7 +14,7 @@ import { createPortal } from "react-dom";
 
 import { IconButton } from "@/design/Button.tsx";
 import { PanelLeft } from "@/design/icons.tsx";
-import { composing, trapTab } from "@/design/focus.ts";
+import { composing, trapTab, useDismissal } from "@/design/focus.ts";
 import { menuRestoredFocus } from "@/design/Menu.tsx";
 import { EDGE, clampToWindow } from "@/design/position.ts";
 
@@ -130,6 +130,9 @@ export function useFlyout(
       root?.removeEventListener("focusout", left);
     };
   }, [menuId, opener, ref]);
+
+  // The keyboard may be in the menu of a row, which is not in the flyout.
+  useDismissal(() => onClose(false));
 
   // Keys go to the dialog's own listener: Escape, Tab kept inside, and
   // Up, Down, Home and End through the rows.

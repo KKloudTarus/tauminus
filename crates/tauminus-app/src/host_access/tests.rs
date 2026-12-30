@@ -334,7 +334,10 @@ impl ControlChannel for FakeChannel {
                     .try_send(TerminalEvent::Output(text.as_bytes().to_vec()))
                     .unwrap();
                 events_tx
-                    .try_send(TerminalEvent::Exited { code: Some(code) })
+                    .try_send(TerminalEvent::Exited {
+                        code: Some(code),
+                        signal: None,
+                    })
                     .unwrap();
             }
             Some(reply @ (Reply::Hang | Reply::WithholdClose(_))) => {
