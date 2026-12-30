@@ -14,10 +14,10 @@ use std::time::Duration;
 #[cfg(windows)]
 use process_job::Child;
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
-    FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
-    MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
-    PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
+    ExecRequest, FolderProblem, FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec,
+    HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit,
+    PathPin, PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
 };
 use tauminus_app::search_path;
 use tauminus_domain::{HostPath, HostRef, OsFamily};
@@ -226,28 +226,58 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
-    fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+    fn idle_checkout<'a>(
+        &'a self,
+        admin: &'a str,
+        settings: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
         let admin = PathBuf::from(admin);
+        let settings = settings.map(str::to_owned);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || idle_checkout(&admin, None))
+            tokio::task::spawn_blocking(move || idle_checkout(&admin, None, settings.as_deref()))
                 .await
                 .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
                 .map_err(not_removed)
         })
     }
 
-    fn remove_emptied_checkout<'a>(
+    fn checkout_files<'a>(
         &'a self,
         folder: &'a str,
-        (admin, aside): (&'a str, &'a str),
-        pins: &'a [PathPin],
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
         let folder = PathBuf::from(folder);
-        let (admin, aside) = (PathBuf::from(admin), PathBuf::from(aside));
-        let pins = pins.to_vec();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || removal::files(&folder, &listed))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+                .map_err(not_removed)
+        })
+    }
+
+    fn remove_checkout<'a>(
+        &'a self,
+        removal: CheckoutRemoval<'a>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let CheckoutRemoval {
+            folder,
+            admin,
+            aside,
+            ..
+        } = removal;
+        let [folder, admin, aside] = [folder, admin, aside].map(PathBuf::from);
+        let files = removal.files.clone();
+        let settings = removal.settings.map(str::to_owned);
+        let pins = removal.pins.to_vec();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                remove_emptied_checkout(&folder, (&admin, &aside), &pins)
+                remove_checkout(
+                    &folder,
+                    (&admin, &aside),
+                    &files,
+                    settings.as_deref(),
+                    &pins,
+                )
             })
             .await
             .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
@@ -346,7 +376,11 @@ impl Drop for CheckoutIndexLock {
 }
 
 /// `held`: the lock file in `admin` that is ours.
-fn idle_checkout(admin: &Path, held: Option<&str>) -> std::io::Result<bool> {
+fn idle_checkout(
+    admin: &Path,
+    held: Option<&str>,
+    settings: Option<&str>,
+) -> std::io::Result<bool> {
     let mut folders = vec![admin.to_owned()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder)? {
@@ -367,6 +401,10 @@ fn idle_checkout(admin: &Path, held: Option<&str>) -> std::io::Result<bool> {
                     "logs" | "refs" if kind.is_dir() => folders.push(entry.path()),
                     "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "index" | "commondir" | "gitdir"
                         if kind.is_file() => {}
+                    "config.worktree"
+                        if kind.is_file()
+                            && settings
+                                == Some(sha256_hex(&std::fs::read(entry.path())?).as_str()) => {}
                     _ if !kind.is_dir()
                         && (name.starts_with("sharedindex.")
                             || name.starts_with("fsmonitor--daemon")) => {}
@@ -405,7 +443,15 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     ] {
         std::fs::write(admin.join(file), "").unwrap();
     }
-    assert!(idle_checkout(admin, None).unwrap());
+    assert!(idle_checkout(admin, None, None).unwrap());
+    let settings = admin.join("config.worktree");
+    std::fs::write(&settings, "as made").unwrap();
+    let made = sha256_hex(b"as made");
+    assert!(idle_checkout(admin, None, Some(&made)).unwrap());
+    assert!(!idle_checkout(admin, None, None).unwrap());
+    std::fs::write(&settings, "changed").unwrap();
+    assert!(!idle_checkout(admin, None, Some(&made)).unwrap());
+    std::fs::remove_file(settings).unwrap();
     for file in [
         "logs/other",
         "refs/worktree/deep/note",
@@ -419,18 +465,20 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     ] {
         let path = admin.join(file);
         std::fs::write(&path, "keep").unwrap();
-        assert!(!idle_checkout(admin, None).unwrap(), "{file}");
+        assert!(!idle_checkout(admin, None, None).unwrap(), "{file}");
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(path).unwrap();
     }
     std::fs::create_dir(admin.join("rebase-merge")).unwrap();
-    assert!(!idle_checkout(admin, None).unwrap());
+    assert!(!idle_checkout(admin, None, None).unwrap());
 }
 
 // Only the link is deleted. Folders go by plain `rmdir`, which keeps one that holds a file.
-fn remove_emptied_checkout(
+fn remove_checkout(
     folder: &Path,
     (admin, aside): (&Path, &Path),
+    files: &[(Vec<u8>, String)],
+    settings: Option<&str>,
     pins: &[PathPin],
 ) -> Result<bool, ExecError> {
     let link = folder.join(".git");
@@ -448,6 +496,10 @@ fn remove_emptied_checkout(
         return Err(changed());
     }
     verify_pins(pins)?;
+    let held = folder.join(aside.file_name().ok_or_else(changed)?);
+    if !removal::remove_files(folder, files, &held).map_err(not_removed)? {
+        return Ok(false);
+    }
     for entry in std::fs::read_dir(folder).map_err(not_removed)? {
         let entry = entry.map_err(not_removed)?;
         // A link to a folder is not a folder here, so it is not followed.
@@ -472,9 +524,8 @@ fn remove_emptied_checkout(
         _ => false,
     });
     let removed = match verify_pins(&moved) {
-        Ok(()) => {
-            remove_unrecorded(folder, &link, &saved.bytes, (admin, aside)).map_err(not_removed)
-        }
+        Ok(()) => remove_unrecorded(folder, &link, &saved.bytes, (admin, aside), settings)
+            .map_err(not_removed),
         Err(error) => Err(error),
     };
     if matches!(removed, Ok(true)) {
@@ -498,10 +549,11 @@ fn remove_unrecorded(
     link: &Path,
     saved: &[u8],
     (admin, aside): (&Path, &Path),
+    settings: Option<&str>,
 ) -> std::io::Result<bool> {
     use std::io::Write as _;
 
-    if !idle_checkout(aside, Some(INDEX_LOCK))? {
+    if !idle_checkout(aside, Some(INDEX_LOCK), settings)? {
         return Ok(false);
     }
     std::fs::remove_file(link)?;
@@ -1547,6 +1599,7 @@ impl ProcessGroup {
     reason = "Windows process and filesystem handles require kernel32"
 )]
 mod process_job;
+mod removal;
 
 /// Drain both pipes concurrently. After stdout and the child finish, give
 /// stderr the same bounded window to finish if a descendant still holds it.

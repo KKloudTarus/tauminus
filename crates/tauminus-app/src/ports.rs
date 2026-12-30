@@ -4198,6 +4198,22 @@ impl ExecError {
 pub type LocalSetupDispatch =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<StoreLock, ExecError>> + Send>;
 
+/// Files as (path relative to the checkout, digest of kind, mode and content).
+pub type CheckoutFiles = Vec<(Vec<u8>, String)>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CheckoutRemoval<'a> {
+    pub folder: &'a str,
+    /// The checkout's Git directory.
+    pub admin: &'a str,
+    /// The name the Git directory gets, beside `admin`.
+    pub aside: &'a str,
+    pub files: &'a CheckoutFiles,
+    /// As in [`BoundHostExec::idle_checkout`].
+    pub settings: Option<&'a str>,
+    pub pins: &'a [PathPin],
+}
+
 /// An execution lease pinned to the same machine or SSH connection.
 pub trait BoundHostExec: Send + Sync + 'static {
     /// Identifies one authenticated SSH connection across bindings in this app process.
@@ -4285,19 +4301,36 @@ pub trait BoundHostExec: Send + Sync + 'static {
     }
 
     /// Whether the checkout's Git directory holds only what an idle checkout has: no lock,
-    /// no operation in progress and nothing unknown.
-    fn idle_checkout<'a>(&'a self, _admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+    /// no operation in progress and nothing unknown. `settings` is the SHA-256 of the
+    /// `config.worktree` it was made with.
+    fn idle_checkout<'a>(
+        &'a self,
+        _admin: &'a str,
+        _settings: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(false) })
     }
 
-    /// Removes `folder` with its `.git` link and empty folders, and leaves its Git directory
-    /// `admin` under the name `aside`, where no other command writes. `false` when the folder
-    /// holds any other file or `admin` an operation: they, the link and `admin` stay.
-    fn remove_emptied_checkout<'a>(
+    /// The state of each file in `listed`, the output of `git ls-files -z` in `folder`.
+    fn checkout_files<'a>(
         &'a self,
         _folder: &'a str,
-        _admin_aside: (&'a str, &'a str),
-        _pins: &'a [PathPin],
+        _listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "guarded checkout removal unavailable".into(),
+            ))
+        })
+    }
+
+    /// Removes a checkout with its unchanged files, `.git` link and empty folders, and leaves
+    /// its Git directory under another name, where no other command writes. `false` when a
+    /// file changed, the folder holds any other file or the Git directory an operation: they,
+    /// the link and the Git directory stay. Files already deleted are the caller's to restore.
+    fn remove_checkout<'a>(
+        &'a self,
+        _removal: CheckoutRemoval<'a>,
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async {
             Err(ExecError::Unresolved(

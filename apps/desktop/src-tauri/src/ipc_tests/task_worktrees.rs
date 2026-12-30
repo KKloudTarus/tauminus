@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, HostExec, PathPin,
-    PinnedFile, ProjectStore, StoreLock,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
+    ExecRequest, HostExec, PinnedFile, ProjectStore, StoreLock,
 };
 use tauminus_app::{AgentWorktree, AgentWorktreeEnd, HostBook, Projects, TaskWorktreeError};
 use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
@@ -2592,8 +2592,20 @@ impl BoundHostExec for FaultyCheckout {
         self.inner.check_locked_index(request, lock)
     }
 
-    fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.idle_checkout(admin)
+    fn idle_checkout<'a>(
+        &'a self,
+        admin: &'a str,
+        settings: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.idle_checkout(admin, settings)
+    }
+
+    fn checkout_files<'a>(
+        &'a self,
+        folder: &'a str,
+        listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
+        self.inner.checkout_files(folder, listed)
     }
 
     fn run_git_branch_merge(
@@ -2616,13 +2628,11 @@ impl BoundHostExec for FaultyCheckout {
         }
     }
 
-    fn remove_emptied_checkout<'a>(
+    fn remove_checkout<'a>(
         &'a self,
-        folder: &'a str,
-        folders: (&'a str, &'a str),
-        pins: &'a [PathPin],
+        removal: CheckoutRemoval<'a>,
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.remove_emptied_checkout(folder, folders, pins)
+        self.inner.remove_checkout(removal)
     }
 
     fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
@@ -2673,7 +2683,7 @@ fn has_words(request: &ExecRequest, words: &[&str]) -> bool {
     request.argv.windows(words.len()).any(|at| at == words)
 }
 
-const EMPTYING: [&str; 3] = ["read-tree", "-m", "-u"];
+const COMPARING: [&str; 1] = ["read-tree"];
 
 fn folder_of(request: &ExecRequest) -> std::path::PathBuf {
     let mut words = request.argv.iter().skip_while(|word| *word != "-C");
@@ -3329,7 +3339,7 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
         &["--verify", "HEAD^{commit}"],
         &["ls-files", "-v"],
         &["status"],
-        &EMPTYING,
+        &COMPARING,
         &["worktree", "remove"],
     ];
     for (index, words) in checks.into_iter().enumerate() {
@@ -3392,7 +3402,7 @@ fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
     let f = AgentFixture::new("agent-worktree-late");
     let made = f.create("switch");
     f.break_git(|request| {
-        if has_words(request, &EMPTYING) {
+        if has_words(request, &COMPARING) {
             git_now(&folder_of(request), &["switch", "-c", "late"]);
         }
         None
@@ -3402,7 +3412,7 @@ fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
 
     let made = f.create("file");
     f.break_git(|request| {
-        if has_words(request, &EMPTYING) {
+        if has_words(request, &COMPARING) {
             std::fs::write(folder_of(request).join("late.txt"), b"late").unwrap();
         }
         None
@@ -3474,7 +3484,7 @@ fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
     let made = f.create("cart");
     // An open index on Windows can make the final write fail after the files are gone.
     f.break_git(|request| {
-        has_words(request, &EMPTYING).then(|| {
+        has_words(request, &COMPARING).then(|| {
             std::fs::remove_file(folder_of(request).join("tracked.txt")).unwrap();
             Ok(ExecOutput {
                 code: Some(128),
@@ -3577,7 +3587,7 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
 
     let late = f.create("late");
     f.break_git(|request| {
-        if has_words(request, &EMPTYING) {
+        if has_words(request, &COMPARING) {
             let checkout = folder_of(request);
             git_now(&checkout, &["commit", "--allow-empty", "-m", "late"]);
         }

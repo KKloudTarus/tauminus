@@ -117,12 +117,12 @@ pub(super) async fn register(
     if output.code == Some(0) {
         if start != "HEAD" {
             made_at(bound, tree, start, origin).await?;
-            // Git can include settings only where this branch is checked out.
-            if !matches!(
-                has_settings(bound, &tree.path, &tree.branch, origin).await,
-                Ok(false)
-            ) {
-                let why = format!("Check the Git section branch.{}.", tree.branch);
+            let why = match included_settings(bound, tree, origin).await {
+                Ok(false) => None,
+                Ok(true) => Some(format!("Check the Git section branch.{}.", tree.branch)),
+                Err(_) => Some("The new checkout changed while it was checked.".to_owned()),
+            };
+            if let Some(why) = why {
                 return Err(interrupted(tree, ExecError::Unresolved(why)));
             }
         }
@@ -135,6 +135,21 @@ pub(super) async fn register(
         Err(source) => source,
     };
     Err(interrupted(tree, source))
+}
+
+/// Git can include settings only where this branch is checked out, so HEAD must not move
+/// before they are read.
+async fn included_settings(
+    bound: &dyn BoundHostExec,
+    tree: &TaskWorktree,
+    origin: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let admin = super::git_directory(bound, &tree.path, "--absolute-git-dir", origin)
+        .await?
+        .ok_or(TaskWorktreeError::Selection)?;
+    let mut pins = origin.to_vec();
+    super::pin_selected_head(bound, &tree.path, &admin, &tree.branch, &mut pins).await?;
+    has_settings(bound, &tree.path, &tree.branch, &pins).await
 }
 
 async fn has_settings(
@@ -164,6 +179,15 @@ pub(super) async fn optional_read(
     if super::missing_setting(&output) {
         return Some(String::new());
     }
+    if !super::complete_read(&output) {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 async fn made_at(

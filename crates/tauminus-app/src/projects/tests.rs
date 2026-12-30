@@ -1794,6 +1794,8 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         let found = !policy.iter().any(|end| path.ends_with(end));
         let branch = if path.ends_with("/worktrees/clean/HEAD") {
             self.checkout().1
+        } else if let Some(name) = path.strip_prefix("/srv/api/.git/worktrees/") {
+            format!("task/{}", name.trim_end_matches("/HEAD"))
         } else {
             "main".to_owned()
         };
@@ -1825,7 +1827,11 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         })
     }
 
-    fn idle_checkout<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+    fn idle_checkout<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -1838,11 +1844,17 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         self.run_cancellable(request, None)
     }
 
-    fn remove_emptied_checkout<'a>(
+    fn checkout_files<'a>(
         &'a self,
         _: &'a str,
-        _: (&'a str, &'a str),
-        _: &'a [crate::ports::PathPin],
+        _: Vec<u8>,
+    ) -> BoxFuture<'a, Result<crate::ports::CheckoutFiles, ExecError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn remove_checkout<'a>(
+        &'a self,
+        _: crate::ports::CheckoutRemoval<'a>,
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(true) })
     }
@@ -1933,6 +1945,10 @@ impl crate::ports::BoundHostExec for WorktreeGit {
             ok(1, "")
         } else if last.ends_with("^{commit}") {
             ok(0, &format!("{COMMIT}\n"))
+        } else if let Some(name) = folder.strip_prefix("/srv/api-task-")
+            && last == "--absolute-git-dir"
+        {
+            ok(0, &format!("/srv/api/.git/worktrees/{name}\n"))
         } else if has("--absolute-git-dir") {
             ok(0, "/srv/api\n/srv/api/.git\n/srv/api/.git\n")
         } else if has("--git-common-dir") {

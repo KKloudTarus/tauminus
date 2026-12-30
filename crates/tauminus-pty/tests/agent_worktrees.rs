@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
-    FolderScan, GitIndexFingerprint, HostExec, HostFolders, HostStore, LocalSetupDispatch, PathPin,
-    PinnedFile, ProjectStore, StoreError, StoreLock, StoreVersion,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
+    ExecRequest, FolderProblem, FolderScan, GitIndexFingerprint, HostExec, HostFolders, HostStore,
+    LocalSetupDispatch, PathPin, PinnedFile, ProjectStore, StoreError, StoreLock, StoreVersion,
 };
 use tauminus_app::{AgentWorktree, AgentWorktreeEnd, HostBook, Projects, TaskWorktreeError};
 use tauminus_domain::{
@@ -135,7 +135,7 @@ impl HostFolders for AnyFolder {
 
 type Hook = Arc<dyn Fn(&ExecRequest) + Send + Sync>;
 
-const EMPTIED: &str = "remove-emptied-checkout";
+const REMOVING: &str = "remove-checkout";
 const LOCKED: &str = "lock-index";
 
 struct Watched {
@@ -272,18 +272,31 @@ impl BoundHostExec for WatchedBound {
         })
     }
 
-    fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.idle_checkout(admin)
+    fn idle_checkout<'a>(
+        &'a self,
+        admin: &'a str,
+        settings: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.idle_checkout(admin, settings)
     }
 
-    fn remove_emptied_checkout<'a>(
+    fn checkout_files<'a>(
         &'a self,
         folder: &'a str,
-        folders: (&'a str, &'a str),
-        pins: &'a [PathPin],
+        listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
+        self.inner.checkout_files(folder, listed)
+    }
+
+    fn remove_checkout<'a>(
+        &'a self,
+        removal: CheckoutRemoval<'a>,
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        (self.hook)(&ExecRequest::new(vec![EMPTIED.into(), folder.into()]));
-        self.inner.remove_emptied_checkout(folder, folders, pins)
+        (self.hook)(&ExecRequest::new(vec![
+            REMOVING.into(),
+            removal.folder.into(),
+        ]));
+        self.inner.remove_checkout(removal)
     }
 
     fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
@@ -761,7 +774,7 @@ async fn an_ignored_file_written_at_any_step_of_the_removal_survives() {
         ("tracked-files", |request| has(request, "read-tree")),
         ("lock", |request| has(request, LOCKED)),
         ("index", |request| has(request, "index-checked")),
-        ("folder", |request| has(request, EMPTIED)),
+        ("folder", |request| has(request, REMOVING)),
     ];
     for (name, step) in steps {
         let hidden = Mutex::new(PathBuf::new());
@@ -951,7 +964,7 @@ fn link_folder(target: &Path, link: &Path) {
 }
 
 #[tokio::test]
-async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
+async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("checkout");
     let deeper = folder.join("empty").join("deeper");
@@ -964,8 +977,20 @@ async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
     std::fs::write(admin.join("HEAD"), "head").unwrap();
     std::fs::write(admin.join("index.lock"), "").unwrap();
     let record = (admin.to_str().unwrap(), aside.to_str().unwrap());
+    let files = CheckoutFiles::new();
     let host = LocalHost::new().bind(&HostRef::Local, false).await.unwrap();
     let path = folder.to_str().unwrap();
+    let remove = async |pins: &[PathPin]| {
+        host.remove_checkout(CheckoutRemoval {
+            folder: path,
+            admin: record.0,
+            aside: record.1,
+            files: &files,
+            settings: None,
+            pins,
+        })
+        .await
+    };
     let identity = host.dir_identity(path).await.unwrap().unwrap();
     let another = host
         .dir_identity(target.to_str().unwrap())
@@ -994,26 +1019,18 @@ async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
             },
         ]
     };
-    let refused = host
-        .remove_emptied_checkout(path, record, &pins(another).await)
-        .await;
+    let refused = remove(&pins(another).await).await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(whole() && deeper.is_dir());
     let previous = pins(identity).await;
     std::fs::write(folder.join(".git"), "replacement").unwrap();
-    assert!(
-        host.remove_emptied_checkout(path, record, &previous)
-            .await
-            .is_err()
-    );
+    assert!(remove(&previous).await.is_err());
     assert_eq!(std::fs::read(folder.join(".git")).unwrap(), b"replacement");
     std::fs::write(folder.join(".git"), "gitdir: elsewhere\n").unwrap();
 
     let file = deeper.join("late");
     std::fs::write(&file, "late").unwrap();
-    let held = host
-        .remove_emptied_checkout(path, record, &pins(identity).await)
-        .await;
+    let held = remove(&pins(identity).await).await;
     assert!(!held.unwrap());
     assert!(whole() && file.is_file());
     std::fs::remove_file(&file).unwrap();
@@ -1021,9 +1038,7 @@ async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
     std::fs::create_dir_all(target.join("inside")).unwrap();
     let link = folder.join("link");
     link_folder(&target, &link);
-    let held = host
-        .remove_emptied_checkout(path, record, &pins(identity).await)
-        .await;
+    let held = remove(&pins(identity).await).await;
     assert!(!held.unwrap());
     assert!(whole() && target.join("inside").is_dir());
     assert!(admin.join("index.lock").is_file() && !aside.exists());
@@ -1032,11 +1047,7 @@ async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
     #[cfg(windows)]
     std::fs::remove_dir(&link).unwrap();
 
-    assert!(
-        host.remove_emptied_checkout(path, record, &pins(identity).await)
-            .await
-            .unwrap()
-    );
+    assert!(remove(&pins(identity).await).await.unwrap());
     assert!(!folder.exists());
 }
 
@@ -1057,22 +1068,23 @@ async fn fixture_with_history(hook: impl Fn(&ExecRequest) + Send + Sync + 'stati
 }
 
 #[tokio::test]
-async fn a_change_staged_after_the_files_are_taken_out_keeps_the_checkout() {
+async fn a_change_staged_after_the_files_are_compared_keeps_the_checkout() {
     let state = Arc::new(AtomicUsize::new(0));
     let folder = Arc::new(Mutex::new(PathBuf::new()));
     let hook = {
         let (state, folder) = (Arc::clone(&state), Arc::clone(&folder));
         move |request: &ExecRequest| {
-            if has(request, "read-tree") && has(request, "-u") {
+            if has(request, "read-tree") {
                 if state
                     .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
                     *folder.lock().unwrap() = folder_of(request);
                 }
-            } else if state
-                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+            } else if has(request, LOCKED)
+                && state
+                    .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
             {
                 let checkout = folder.lock().unwrap().clone();
                 std::fs::write(checkout.join("file.txt"), "edit\n").unwrap();
@@ -1106,7 +1118,7 @@ async fn nothing_can_be_staged_while_the_checkout_is_removed() {
     let hook = {
         let (armed, refused) = (Arc::clone(&armed), Arc::clone(&refused));
         move |request: &ExecRequest| {
-            if has(request, EMPTIED) && armed.swap(false, Ordering::SeqCst) {
+            if has(request, REMOVING) && armed.swap(false, Ordering::SeqCst) {
                 let checkout = PathBuf::from(&request.argv[1]);
                 std::fs::write(checkout.join("late.txt"), "late\n").unwrap();
                 let add = git_status(&checkout, &["add", "late.txt"]);
@@ -1306,6 +1318,24 @@ async fn b1228_a_private_branch_renamed_away_before_its_check_is_reported_where_
         "{branch}: {}",
         String::from_utf8_lossy(&check.stderr)
     );
+
+    git(&f.repo, &["branch", "task/unrelated", "main"]).await;
+    for name in ["task/stolen", "elsewhere"] {
+        if name != branch {
+            git(&f.repo, &["branch", "-m", &branch, name]).await;
+        }
+        let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("{name}: {rows:?}");
+        };
+        assert_eq!(row.branch, name);
+        assert!(row.identity.is_none());
+        let note = row.recovery.as_deref().unwrap();
+        assert!(note.contains(name) && note.contains(&made.base), "{note}");
+    }
+    git(&f.repo, &["branch", "-D", "elsewhere"]).await;
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert_eq!(rows, []);
 }
 
 #[tokio::test]
@@ -1355,7 +1385,7 @@ async fn b1228_a_private_branch_checked_out_before_its_deletion_is_kept() {
 
 #[tokio::test]
 async fn an_edited_notes_merge_can_be_committed_in_the_kept_checkout() {
-    for step in ["before", "index-checked", EMPTIED] {
+    for step in ["before", "index-checked", REMOVING] {
         notes_merge_is_kept(step).await;
     }
 }
@@ -1601,7 +1631,7 @@ async fn git_cannot_remove_a_recreated_sibling_when_it_drops_the_record() {
     let emptied = Arc::new(Mutex::new(PathBuf::new()));
     let observed = Arc::clone(&emptied);
     let f = fixture(move |request| {
-        if has(request, EMPTIED) {
+        if has(request, REMOVING) {
             *observed.lock().unwrap() = PathBuf::from(&request.argv[1]);
         }
         if has(request, "worktree") && has(request, "remove") {
@@ -1850,7 +1880,7 @@ async fn b1228_a_removal_that_keeps_the_checkout_gives_back_the_index_lock() {
     let hook = {
         let armed = Arc::clone(&armed);
         move |request: &ExecRequest| {
-            if has(request, EMPTIED) && armed.swap(false, Ordering::SeqCst) {
+            if has(request, REMOVING) && armed.swap(false, Ordering::SeqCst) {
                 std::fs::write(Path::new(&request.argv[1]).join(".env"), "secret\n").unwrap();
             }
         }
@@ -1936,7 +1966,7 @@ async fn a_branch_renamed_during_the_removal_is_listed_with_its_folder() {
 #[tokio::test]
 async fn a_folder_left_without_its_link_is_reported_with_its_branch() {
     let f = fixture(|request| {
-        if has(request, EMPTIED) {
+        if has(request, REMOVING) {
             let folder = Path::new(&request.argv[1]);
             std::fs::write(folder.join(".env"), "late").unwrap();
             std::fs::remove_file(folder.join(".git")).unwrap();
@@ -2010,4 +2040,177 @@ async fn upstream_settings_only_the_new_branch_includes_stop_an_agent() {
         .create_agent_worktree(&f.folder, Some("other"), "1a2b3c4d")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_saved_while_the_files_are_deleted_survives() {
+    let saved = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+    let f = {
+        let saved = Arc::clone(&saved);
+        fixture(move |request| {
+            if has(request, REMOVING) {
+                let folder = PathBuf::from(&request.argv[1]);
+                *saved.lock().unwrap() = Some(std::thread::spawn(move || {
+                    while folder.join(".gitignore").exists() {
+                        std::hint::spin_loop();
+                    }
+                    let last = folder.join("many/1999");
+                    std::fs::write(&last, "saved by the agent").unwrap();
+                }));
+            }
+        })
+        .await
+    };
+    std::fs::create_dir(f.repo.join("many")).unwrap();
+    for index in 0..2000 {
+        std::fs::write(f.repo.join(format!("many/{index:04}")), "base").unwrap();
+    }
+    git(&f.repo, &["add", "."]).await;
+    git(&f.repo, &["commit", "-qm", "many"]).await;
+    let made = f.create("edit").await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let writer = saved.lock().unwrap().take().unwrap();
+    writer.join().unwrap();
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Dirty), "{why}");
+    let kept = Path::new(path.as_str());
+    let last = std::fs::read_to_string(kept.join("many/1999")).unwrap();
+    assert_eq!(last, "saved by the agent");
+    assert_eq!(
+        git(kept, &["status", "--porcelain", "--ignored"]).await,
+        "M many/1999"
+    );
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].path, path);
+}
+
+#[tokio::test]
+async fn an_edit_with_the_old_size_and_time_keeps_the_checkout() {
+    let f = fixture(|_| {}).await;
+    git(&f.repo, &["config", "core.trustctime", "false"]).await;
+    let made = f.create("quiet").await;
+    let file = Path::new(made.tree.path.as_str()).join("file.txt");
+    let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+    // Git reads a file again when its index is not newer than the file.
+    let old = time - std::time::Duration::from_secs(3600);
+    let touch = |time| {
+        let file = std::fs::File::options().write(true).open(&file).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    touch(old);
+    let checkout = Path::new(made.tree.path.as_str());
+    git(checkout, &["update-index", "--refresh"]).await;
+    // Git can have written the line with a carriage return.
+    let edit = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("one", "two");
+    std::fs::write(&file, &edit).unwrap();
+    touch(old);
+    assert_eq!(git(checkout, &["status", "--porcelain"]).await, "");
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Dirty), "{why}");
+    let kept = Path::new(path.as_str()).join("file.txt");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), edit);
+}
+
+#[tokio::test]
+async fn only_worktree_settings_the_agent_changed_keep_the_checkout() {
+    let f = fixture(|_| {}).await;
+    git(&f.repo, &["config", "extensions.worktreeConfig", "true"]).await;
+    git(&f.repo, &["config", "--worktree", "core.autocrlf", "false"]).await;
+    let made = f.create("same").await;
+    assert!(made.settings.is_some());
+    let end = f.projects.finish_agent_worktree(&made).await;
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+
+    let made = f.create("changed").await;
+    let checkout = Path::new(made.tree.path.as_str());
+    git(checkout, &["config", "--worktree", "user.name", "agent"]).await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Operation), "{why}");
+    let kept = Path::new(path.as_str());
+    let name = git(kept, &["config", "--worktree", "user.name"]).await;
+    assert_eq!(name, "agent");
+}
+
+#[tokio::test]
+async fn an_ordinary_task_of_a_dotted_repository_is_listed_once() {
+    let f = fixture(|_| {}).await;
+    let dotted = f.scratch.join(".repo");
+    let to = dotted.to_str().unwrap();
+    git(&f.scratch, &["clone", "-q", "repo", to]).await;
+    let added = f
+        .projects
+        .add(HostRef::Local, to, None, ProjectOrigin::Manual)
+        .await
+        .unwrap();
+    let made = f
+        .projects
+        .create_task_worktree(&added.project.id, to, "cart-removing-0123456789abcdef")
+        .await
+        .unwrap();
+
+    let rows = f.projects.task_worktrees(&added.project.id).await.unwrap();
+
+    let [row] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(row.path, made.path);
+    assert!(row.identity.is_some() && row.recovery.is_none());
+}
+
+#[tokio::test]
+async fn a_checkout_switched_as_its_settings_are_read_is_not_reported_made() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let armed = Arc::clone(&armed);
+        move |request: &ExecRequest| {
+            if has(request, "--get-regexp") {
+                let folder = folder_of(request);
+                if folder.ends_with("repo-task-cart") && armed.swap(false, Ordering::SeqCst) {
+                    std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+                    git_sync(&folder, &["switch", "-q", "side"]);
+                }
+            }
+        }
+    };
+    let f = fixture_with_history(hook).await;
+    git(&f.repo, &["branch", "side", "HEAD~1"]).await;
+    std::fs::write(
+        f.repo.join(".git/cart.config"),
+        "[branch \"task/cart\"]\n\tremote = .\n\tmerge = refs/heads/main\n",
+    )
+    .unwrap();
+    let key = "includeIf.onbranch:task/cart.path";
+    git(&f.repo, &["config", key, "cart.config"]).await;
+    let base = git(&f.repo, &["rev-parse", "HEAD"]).await;
+    armed.store(true, Ordering::SeqCst);
+
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await;
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    let Err(TaskWorktreeError::Interrupted { branch, path, .. }) = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(branch, "task/cart");
+    assert_eq!(git(&f.repo, &["rev-parse", "task/cart"]).await, base);
+    let kept = Path::new(&path);
+    assert!(registered(&f.repo, kept).await);
+    assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
 }
