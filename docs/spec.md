@@ -584,6 +584,16 @@ host and shows none that it did not open.
 
 ### 7.2 New tab (the launcher)
 
+On Windows, New tab also offers installed user WSL distributions, labelled
+`<distribution> (WSL)`. Listing reads the user's registration without starting
+WSL. Helper distributions (`docker-desktop`, `docker-desktop-data`,
+`rancher-desktop`, `rancher-desktop-data` and `podman-machine-*`) and unfinished
+installations are hidden. No installed user distribution means no WSL choice.
+WSL never becomes the default shell. The chosen name is verified again at
+launch and passed as one argument. Like other explicit shell choices it is
+for this session only; restoring a saved tab uses the default shell. A kept
+WSL shell retains its report-only mode when the app attaches after restart.
+
 - The 36 by 32 px launcher opens a quick menu. Desktop project launches
   identify the host and project through the menu and action hints. Keep the
   explicit location for task checkouts, standalone hosts and phone launches.
