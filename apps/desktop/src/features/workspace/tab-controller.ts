@@ -21,8 +21,10 @@ import {
   type Direction,
   type LayoutChoice,
   type PaneId,
+  type Side,
   layoutReason,
   minSpan,
+  neighbor,
   paneIds,
   splitPane as splitLayout,
 } from "@/features/workspace/layout.ts";
@@ -129,9 +131,10 @@ export class TabController {
   /**
    * Selects a project from the host tree: shows the tab it showed last, else
    * its first tab, else marks it picked. A project's tabs are the ones the
-   * tree lists under it. O(P) for P panes.
+   * tree lists under it. `chosen` is false for a return that is part of another
+   * choice. O(P) for P panes.
    */
-  selectProject(project: ProjectView): void {
+  selectProject(project: ProjectView, { chosen = true }: { chosen?: boolean } = {}): void {
     const { tabs } = this.#app.workspace.getSnapshot();
     const mine = tabs.filter((t) => {
       const place = this.tabPlace(t);
@@ -139,8 +142,13 @@ export class TabController {
     });
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
+    // Choosing a project with no tab shown returns to its file without a terminal choice.
+    // Choosing one while a terminal is shown brings its terminal in front of its open files.
+    const active = this.#app.workspace.activeTab !== undefined;
     if (tab) {
-      this.#show(tab.id);
+      if (chosen && active && this.openFiles(project.id).length > 0)
+        this.showTab(tab.id, undefined, { chosen: true });
+      else this.#show(tab.id, undefined, { chosen: chosen && active });
       return;
     }
     this.#app.savedWorkspaces.supersede();
@@ -157,24 +165,55 @@ export class TabController {
    * way, and so does a file open over the terminal, also when the tab was
    * active already and the workspace sees no change. A preview or a diff
    * covers the file by itself, so the file is in front again once that is
-   * closed. `mayFocus` false leaves the keyboard where it is.
+   * closed. `mayFocus` false leaves the keyboard where it is. `chosen` is false
+   * where another choice brought the person here.
    */
-  showTab(tabId: string, mayFocus?: () => boolean): void {
-    const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
-    const project = tab && this.tabPlace(tab).project;
-    if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
-    else if (project) this.setFileBehind(project, true);
-    this.#show(tabId, mayFocus);
+  showTab(
+    tabId: string,
+    mayFocus?: () => boolean,
+    { chosen = true }: { chosen?: boolean } = {},
+  ): void {
+    if (chosen) {
+      const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
+      if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
+    }
+    this.#show(tabId, mayFocus, { chosen, behind: chosen });
   }
 
-  #show(tabId: string, mayFocus?: () => boolean): void {
+  #show(
+    tabId: string,
+    mayFocus?: () => boolean,
+    { chosen = true, behind = false }: { chosen?: boolean; behind?: boolean } = {},
+  ): void {
     this.#app.savedWorkspaces.supersede();
-    this.#app.workspace.activateTab(tabId);
+    this.#app.workspace.activateTab(tabId, { chosen });
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
-    this.#app.focusActivePane(mayFocus);
+    if (behind) this.#completeChoice(mayFocus);
+    else this.#app.focusActivePane(mayFocus);
+  }
+
+  /** Shows a tab and one of its panes as an explicit choice, then phases the keyboard in after it. */
+  showTabPane(tabId: string, paneId: PaneId, mayFocus?: () => boolean): void {
+    this.showTab(tabId, mayFocus);
+    if (this.#app.workspace.activeTab?.id !== tabId) return;
+    this.#app.finishPick(() => this.focusPane(paneId, { chosen: false, focusTerminal: true }));
+  }
+
+  /** Moves the active tab a step in its group, as an explicit choice. */
+  cycleTab(delta: number): void {
+    this.#app.workspace.cycleTab(delta);
+    if (this.#app.workspace.activeTab) this.#completeChoice();
+  }
+
+  /** Returns a retained terminal to a tab, as an explicit choice. */
+  returnRetained(paneId: PaneId): void {
+    this.#app.workspace.returnRetained(paneId);
+    const tab = this.#app.workspace.activeTab;
+    if (!tab || !paneIds(tab.root).includes(paneId)) return;
+    this.#completeChoice();
   }
 
   openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {
@@ -183,6 +222,18 @@ export class TabController {
       this.#app.savedWorkspaces.closeStart(false);
       this.showTab(id);
     }
+  }
+
+  /**
+   * Sends the shown tab's open file behind it, also when the tab was selected
+   * already. A diff or preview tab covers the file by itself, so it leaves the
+   * file state as it is.
+   */
+  sendFileBehind(tabId: string): void {
+    const tab = this.#app.workspace.activeTab;
+    if (tab?.id !== tabId || tab.kind === "diff" || tab.kind === "preview") return;
+    const { project } = this.tabPlace(tab);
+    if (project !== null) this.setFileBehind(project, true);
   }
 
   showTabFromPalette(tabId: string): void {
@@ -818,11 +869,61 @@ export class TabController {
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
       this.#app.setState({ ...this.#state, maximized: undefined });
-    return this.opened(this.#app.workspace.split(direction, sibling));
+    const opened = this.#app.workspace.split(direction, sibling);
+    if (opened.ok) this.#completeChoice();
+    return this.#app.say(opened);
+  }
+
+  /**
+   * Moves focus to the neighbouring pane. A desktop choice of a pane sends
+   * the open file behind it before asking for the keyboard.
+   */
+  focusNeighbor(side: Side): void {
+    if (this.#app.windowLayout.isPhone) {
+      this.#app.workspace.focusNeighbor(side);
+      return;
+    }
+    const tab = this.#app.workspace.activeTab;
+    if (!tab) return;
+    const next = neighbor(tab.root, tab.focused, side);
+    if (!next) return;
+    this.#app.workspace.focusPane(next, { focusTerminal: false });
+    this.#completeChoice();
+  }
+
+  /** Chooses a pane by a direct gesture: explicit desktop choices complete through the shared rule. */
+  focusPane(
+    paneId: PaneId,
+    { focusTerminal = true, chosen = true }: { focusTerminal?: boolean; chosen?: boolean } = {},
+  ): void {
+    const known = this.#app.workspace
+      .getSnapshot()
+      .tabs.some((tab) => paneIds(tab.root).includes(paneId));
+    if (!known) return;
+    if (!chosen) {
+      this.#app.workspace.focusPane(paneId, { focusTerminal, chosen: false });
+      return;
+    }
+    if (this.#app.windowLayout.isPhone) {
+      this.#app.workspace.focusPane(paneId, { focusTerminal, chosen: true });
+      return;
+    }
+    this.#app.workspace.focusPane(paneId, { focusTerminal: false, chosen: true });
+    if (focusTerminal) this.#completeChoice();
+    else {
+      const tab = this.#app.workspace.activeTab;
+      if (tab) this.sendFileBehind(tab.id);
+    }
+  }
+
+  #completeChoice(mayFocus?: () => boolean): void {
+    const tab = this.#app.workspace.activeTab;
+    if (!this.#app.windowLayout.isPhone && tab) this.sendFileBehind(tab.id);
+    this.#app.focusActivePane(mayFocus);
   }
 
   opened(opened: Opened): Opened {
-    if (opened.ok) this.#app.focusActivePane();
+    if (opened.ok) this.#completeChoice();
     return this.#app.say(opened);
   }
 

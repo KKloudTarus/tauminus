@@ -119,8 +119,39 @@ let clock = 0;
 
 /** What the app gave the keyboard to last as the rest of a pick, when, and from what. */
 let handed:
-  | { readonly element: WeakRef<Element>; readonly at: number; readonly from?: WeakRef<Element> }
+  | {
+      readonly element: WeakRef<Element>;
+      readonly at: number;
+      readonly visits: number;
+      readonly from?: WeakRef<Element>;
+      left: boolean;
+    }
   | undefined;
+
+let watcher: MutationObserver | undefined;
+
+/** Records a removal, even if a remount already brought the handed element back. */
+function noteHandedRemoval(records: MutationRecord[]): void {
+  const element = handed?.element.deref();
+  if (!handed || !element) return;
+  handed.left ||= records.some(({ removedNodes }) =>
+    Array.from(removedNodes).some((node) => node.contains(element)),
+  );
+}
+
+/** Whether the handed element left the page since, even if a remount brought it back. */
+function handedLeft(): boolean {
+  noteHandedRemoval(watcher?.takeRecords() ?? []);
+  return !handed || handed.left || gone(handed.element.deref());
+}
+
+/** Notes a removal of the handed element, as StrictMode detaches and reattaches it. */
+function watchHanded(element: Element): void {
+  watcher ??= new MutationObserver(noteHandedRemoval);
+  watcher.disconnect();
+  for (let node = element.parentNode; node; node = node.parentNode)
+    watcher.observe(node, { childList: true });
+}
 
 /**
  * Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the
@@ -130,12 +161,16 @@ export function handKeyboard(move: () => void, from?: Element): void {
   const before = typeof document === "undefined" ? null : document.activeElement;
   move();
   const after = typeof document === "undefined" ? null : document.activeElement;
-  if (after && after !== before && after !== document.body)
+  if (after && after !== before && after !== document.body) {
     handed = {
       element: new WeakRef(after),
       at: (clock += 1),
+      visits,
+      left: false,
       ...(from && { from: new WeakRef(from) }),
     };
+    watchHanded(after);
+  }
 }
 
 /** Counts the moves of the keyboard from one element to another, however they came. */
@@ -184,6 +219,18 @@ export function stillAtPick(): () => boolean {
     if (now === there && visits === visitsThen) return true;
     const fromPick = !handed?.from || handed.from.deref() === there;
     if (handed && handed.at > at && handed.element.deref() === now && fromPick) return true;
+    // A restored shell can receive the app's initial focus and disappear as
+    // the requested agent mounts. That fallback completes the same pick only
+    // if focus visited nowhere else after the automatic handoff.
+    if (
+      handed &&
+      handed.at > at &&
+      fromPick &&
+      visits === handed.visits &&
+      handedLeft() &&
+      focusFellBack()
+    )
+      return true;
     return gone(there) && focusFellBack();
   };
 }

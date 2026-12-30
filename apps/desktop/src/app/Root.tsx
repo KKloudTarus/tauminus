@@ -303,9 +303,8 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     [project, editor, inspector, shell, activeTabId],
   );
   // On phones the project editor lives in More > Files. A diff can still open its file here.
-  // On the desktop a picked terminal tab sends the file behind it, until its file tab is picked.
-  const behind =
-    !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
+  // A picked terminal tab sends the file behind it, until its file tab is picked.
+  const behind = activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
     shell.tabs.setFileOverView(viewKey);
@@ -336,6 +335,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
+          store.cancelTabOpen(projectId, path);
           shell.tabs.fileTab(projectId, path, "drop");
           return;
         }
@@ -345,12 +345,21 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
       },
     };
   };
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return workspace.onTerminalChoice((projectId) => editor.cancelTabOpen(projectId));
+  }, [workspace, editor]);
   const projectId = project?.id;
   // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {
-    if (projectId && editor && !phone && !behind) return () => editor.cancelTabOpen(projectId);
+    if (projectId && editor) return () => editor.cancelTabOpen(projectId);
     return undefined;
-  }, [projectId, editor, phone, behind]);
+  }, [projectId, editor]);
+  // A window that becomes a phone's shows the file only under More.
+  useLayoutEffect(() => {
+    if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
+    return undefined;
+  }, [projectId, editor, phone]);
   const openPath = fileDoc?.path;
   const keepIt =
     fileDoc !== undefined && (fileDoc.keepTab || fileDoc.dirty || fileDoc.savedAt !== undefined);
@@ -375,24 +384,6 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
       }
     }
   }, [projectId, openPath, shell, phone, activeTabId, openFromTab]);
-  // Selecting a session in the same project, including its first terminal,
-  // sends the open file behind the tabs. A diff or preview tab covers
-  // the file by itself, so going there and back leaves the file in front, as
-  // the tab that was selected. Each project keeps whether its file was in front.
-  const shownTab = useRef({ id: activeTabId, project: projectId, view: viewKey });
-  useEffect(() => {
-    const before = shownTab.current;
-    shownTab.current = { id: activeTabId, project: projectId, view: viewKey };
-    if (
-      before.id !== activeTabId &&
-      activeTabId !== undefined &&
-      before.project === projectId &&
-      before.view === undefined &&
-      viewKey === undefined &&
-      projectId
-    )
-      shell.tabs.setFileBehind(projectId, true);
-  }, [activeTabId, projectId, viewKey, shell, shownTab]);
   const diffProject = active?.diff
     ? projects.projects.find((p) => p.id === active.project)
     : undefined;
@@ -905,11 +896,17 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
                             // The corner buttons act on their own pane, focused first.
                             onMaximize: (paneId: string) => {
                               if (maximized !== active.id)
-                                workspace.focusPane(paneId, { focusTerminal: false });
+                                workspace.focusPane(paneId, {
+                                  focusTerminal: false,
+                                  chosen: false,
+                                });
                               shell.tabs.toggleMaximize(active.id);
                             },
                             onClosePane: (paneId: string) => {
-                              workspace.focusPane(paneId, { focusTerminal: false });
+                              workspace.focusPane(paneId, {
+                                focusTerminal: false,
+                                chosen: false,
+                              });
                               shell.tabs.requestClosePane();
                             },
                           })}

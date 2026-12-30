@@ -1565,7 +1565,11 @@ impl SessionManager {
             control.closed.notify_one();
             return Ok(());
         }
-        if lock(&self.ended).forget(id) {
+        let mut ended = lock(&self.ended);
+        if ended.close_recovery(id) {
+            return Err(view::pending_recovery());
+        }
+        if ended.forget(id) {
             Ok(())
         } else {
             Err(SessionError::NotFound(id))
@@ -2142,6 +2146,9 @@ impl Close {
                 );
                 if let Some(cleanup) = recovery.clone() {
                     ended.retain_recovery(id, cleanup, pump.view.as_ref().map(|view| view.number));
+                    if pump.closing && !pump.control.preserve_recovery.load(Ordering::Acquire) {
+                        ended.close_recovery(id);
+                    }
                 }
                 if end.lost && pump.terminator.outlives() {
                     let terminator = Arc::clone(&pump.terminator);

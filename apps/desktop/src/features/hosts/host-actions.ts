@@ -507,7 +507,7 @@ export class HostActions {
       .getSnapshot()
       .projects.find((p) => p.host === null && p.id === HOME_PROJECT);
     this.#app.setState({ ...this.#state, pickedProject: undefined, pickedHost: undefined });
-    if (home) this.#app.tabs.selectProject(home);
+    if (home) this.#app.tabs.selectProject(home, { chosen: false });
   }
 
   /** The editor that `addHost` opened closed. */

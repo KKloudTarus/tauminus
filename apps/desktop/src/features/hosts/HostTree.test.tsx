@@ -510,8 +510,9 @@ describe("HostTree", () => {
     const missed: string[] = [];
     const { tree } = await show({ onRevealMissed: (id) => missed.push(id) });
     tree.reveal("nowhere", undefined, "t404");
-    expect(missed).toEqual(["t404"]);
+    await vi.waitFor(() => expect(missed).toEqual(["t404"]));
     tree.reveal(null, "home", "t1");
+    await new Promise(requestAnimationFrame);
     expect(missed).toEqual(["t404"]);
   });
 

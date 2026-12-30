@@ -650,7 +650,7 @@ export function HostsPanel({
                   onChangePath={() => setProjectDialog({ kind: "path", project })}
                   onRemove={() => setRemoving({ project, host: host.label })}
                   onShow={(view) => {
-                    shell.tabs.selectProject(project);
+                    shell.tabs.selectProject(project, { chosen: false });
                     shell.inspectorRequests.show(project.id, view);
                     onDone();
                   }}

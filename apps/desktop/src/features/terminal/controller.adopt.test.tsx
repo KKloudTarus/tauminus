@@ -23,7 +23,7 @@ import type { AttachedState, ScreenAbove, ShellMarkView, ShellStateView } from "
 import { isLive } from "../workspace/close-tab.ts";
 import { HOME_TERMINAL, Workspace } from "../workspace/workspace.ts";
 import { type AutomaticAdmission, AutomaticInput } from "./auto-input.ts";
-import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
+import { DEFAULT_TERMINAL_CONFIG, fixedFeed, fontStack } from "./config.ts";
 import { TerminalController } from "./controller.ts";
 import { SIZE_APART_MS } from "./input-queue.ts";
 import type { RecordedCommand } from "./recorder.ts";
@@ -2451,12 +2451,28 @@ describe("a terminal that shows a session already running", () => {
         <TerminalView controller={controller} className="h-full w-full" />
       </div>
     );
+    const family = fontStack(DEFAULT_TERMINAL_CONFIG.font).split(",")[0];
+    await Promise.all([
+      document.fonts.load(
+        `${DEFAULT_TERMINAL_CONFIG.weight} ${DEFAULT_TERMINAL_CONFIG.size}px ${family}`,
+      ),
+      document.fonts.load(
+        `${DEFAULT_TERMINAL_CONFIG.boldWeight} ${DEFAULT_TERMINAL_CONFIG.size}px ${family}`,
+      ),
+    ]);
     const view = await render(pane(400));
+    await document.fonts.ready;
     await painted(controller);
     await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    await toldAgain();
+    const settled = { cols: controller.terminal.cols, rows: controller.terminal.rows };
+    await toldAgain();
+    expect({ cols: controller.terminal.cols, rows: controller.terminal.rows }).toEqual(settled);
     const size = sessions.session.resize.mock.lastCall![0];
     sessions.events.onGrid?.(size);
-    await expect.poll(() => controller.terminal.rows).toBe(size.rows);
+    await expect
+      .poll(() => ({ cols: controller.terminal.cols, rows: controller.terminal.rows }))
+      .toEqual(size);
     sessions.session.resize.mockClear();
     sessions.events.onAway?.(true);
     await expect.element(view.getByTestId("cached-terminal")).toBeVisible();

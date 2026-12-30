@@ -9,8 +9,38 @@ import { render } from "vitest-browser-react";
 import { Dialog } from "./Dialog.tsx";
 import { Sheet } from "./Sheet.tsx";
 import { resetTheme, setTheme } from "./test-support.tsx";
+import { handKeyboard, stillAtPick, useFieldFocus } from "./focus.ts";
 
 afterEach(resetTheme);
+
+function Handoff({ present }: { present: boolean }) {
+  useFieldFocus();
+  return (
+    <>
+      {present && (
+        <>
+          <button type="button">Pick</button>
+          <input aria-label="Handed input" />
+        </>
+      )}
+      <div style={{ width: 100, height: 100 }}>Blank space</div>
+    </>
+  );
+}
+
+it.each([false, true])(
+  "a removed handoff respects a later blank-space click (%s)",
+  async (clicked) => {
+    const view = await render(<Handoff present />);
+    view.getByRole("button", { name: "Pick" }).element().focus();
+    const current = stillAtPick();
+    handKeyboard(() => view.getByRole("textbox", { name: "Handed input" }).element().focus());
+    await view.rerender(<Handoff present={false} />);
+    if (clicked) await userEvent.click(view.getByText("Blank space"));
+    expect(document.activeElement).toBe(document.body);
+    expect(current()).toBe(!clicked);
+  },
+);
 
 function Search({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState("");
