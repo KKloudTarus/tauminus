@@ -163,9 +163,9 @@ impl HostExec for Watched {
             let generation = (*host != HostRef::Local).then_some(1);
             let hook = Arc::clone(&self.hook);
             Ok(Arc::new(WatchedBound {
+                generation,
                 inner,
                 hook,
-                generation,
             }) as Arc<dyn BoundHostExec>)
         })
     }
