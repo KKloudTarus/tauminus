@@ -1705,6 +1705,7 @@ mod tests {
 
     struct ScriptedHost {
         replies: Mutex<std::collections::VecDeque<(&'static str, String)>>,
+        stall: Mutex<Option<&'static str>>,
         gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         asked: Option<Arc<tokio::sync::Notify>>,
     }
@@ -1713,6 +1714,7 @@ mod tests {
         fn new(replies: Vec<(&'static str, String)>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
+                stall: Mutex::default(),
                 gate: Mutex::default(),
                 asked: None,
             }
@@ -1725,6 +1727,7 @@ mod tests {
         ) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
+                stall: Mutex::default(),
                 gate: Mutex::new(Some(gate)),
                 asked: Some(asked),
             }
@@ -1743,13 +1746,28 @@ mod tests {
                 .pop_front()
                 .expect("an expected command");
             assert!(command.contains(expected), "{command}");
+            if expected == "hold-forget " {
+                assert!(!command.contains(super::super::TOLD), "{command}");
+            }
             if let Some(asked) = &self.asked {
                 asked.notify_one();
             }
             let gate = self.gate.lock().unwrap().take();
+            let stalled = {
+                let mut stall = self.stall.lock().unwrap();
+                if *stall == Some(expected) {
+                    stall.take();
+                    true
+                } else {
+                    false
+                }
+            };
             Box::pin(async move {
                 let (reader, mut writer) = tokio::io::duplex(4096);
                 tokio::spawn(async move {
+                    if stalled {
+                        std::future::pending::<()>().await;
+                    }
                     if let Some(gate) = gate {
                         gate.notified().await;
                     }
@@ -1860,6 +1878,112 @@ mod tests {
             value["automatic"] = serde_json::Value::Bool(true);
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    async fn a_silent_dismissal_keeps_its_row_until_a_confirmed_retry(legacy: bool) {
+        let id = HeldId::from_bytes([29; 16]);
+        let rows = Arc::new(Rows::default());
+        rows.save(&saved_row(id, false, false)).unwrap();
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        let mut replies = vec![
+            ("hold-list", whole(&present)),
+            ("hold-list", whole(&present)),
+            ("hold-list", whole(&present)),
+        ];
+        if legacy {
+            replies.push(("hold-forget --told", super::super::FAILED.into()));
+        }
+        let silent = if legacy {
+            "hold-forget "
+        } else {
+            "hold-forget --told"
+        };
+        replies.push((silent, whole("")));
+        for remaining in [present.as_str(), folder] {
+            if legacy {
+                replies.push(("hold-forget --told", super::super::FAILED.into()));
+                replies.push(("hold-forget ", whole("")));
+            } else {
+                replies.push(("hold-forget --told", whole("")));
+            }
+            replies.push(("hold-list", whole(remaining)));
+        }
+        let host = Arc::new(ScriptedHost::new(replies));
+        *host.stall.lock().unwrap() = Some(silent);
+        let shells = shells_with_host(rows.clone(), host.clone());
+        let sessions = SessionManager::new(crate::SessionConfig::default());
+        assert!(shells.restore(&sessions, None).await);
+        let shown = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sessions
+                    .list()
+                    .iter()
+                    .any(|one| one.id == shown && one.end.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the restored orphan has a warning");
+        let attached = sessions
+            .attach_view(shown, Arc::new(Views::default()))
+            .await
+            .unwrap();
+        assert!(attached.recovery);
+        let saved = rows.load().unwrap();
+        assert_eq!(saved.len(), 1);
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            sessions.confirm_display(shown, attached.view),
+        )
+        .await
+        .expect("a silent helper must return a retryable error");
+        assert_eq!(started.elapsed(), super::super::ANSWER);
+        assert!(
+            matches!(result, Err(SessionError::RecoveryRecord(why)) if why.contains("did not answer"))
+        );
+        assert_eq!(rows.load().unwrap(), saved);
+        assert_eq!(shells.known().len(), 1);
+        assert!(
+            sessions
+                .confirm_display(shown, attached.view)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rows.load().unwrap(),
+            saved,
+            "command success alone is not absence"
+        );
+        sessions
+            .confirm_display(shown, attached.view)
+            .await
+            .unwrap();
+        assert_eq!(rows.load().unwrap(), Vec::<HostSession>::new());
+        assert!(shells.known().is_empty());
+        assert!(host.replies.lock().unwrap().is_empty());
+        assert_eq!(
+            sessions.list().len(),
+            1,
+            "confirmation need not close the tab"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_told_dismissal_has_a_deadline_and_can_be_retried() {
+        a_silent_dismissal_keeps_its_row_until_a_confirmed_retry(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_legacy_dismissal_has_a_deadline_and_can_be_retried() {
+        a_silent_dismissal_keeps_its_row_until_a_confirmed_retry(true).await;
     }
 
     #[tokio::test]

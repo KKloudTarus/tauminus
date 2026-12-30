@@ -57,7 +57,8 @@ pub const NOTHING_RUNS: &str = "tauminus-nothing-runs";
 /// way to its end. Without this or [`NOTHING_RUNS`] it cannot end the session.
 pub const STILL_ENDING: &str = "tauminus-still-ending";
 /// With this `hold-forget` removes the record of a program that may go on: the
-/// user was told of it, and closed its tab.
+/// current visible view confirmed that the user was told of it. Its tab may
+/// remain open.
 pub const TOLD: &str = "--told";
 
 /// The rows above its screen that a user's terminal keeps, unless the setting

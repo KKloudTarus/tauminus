@@ -117,6 +117,10 @@ and this project adheres to
 
 ### Fixed
 
+- Dismissing a session warning returns an error after 15 seconds if its host
+  leaves a forget command unanswered. The warning stays available for a retry
+  ([#1290](https://github.com/KKloudTarus/tauminus/issues/1290)).
+
 - Lost-session warnings stay available until they are displayed and cleanup
   succeeds. Automatic recovery and agent sleep keep unread warnings; closing
   an unread tab leaves its warning available after an app restart
