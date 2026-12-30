@@ -54,6 +54,11 @@ interface Click {
   used?: boolean;
 }
 
+/** Whether `target` is in the phone's input for the pane it shows. */
+function inPhoneInput(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[data-pane-input]") !== null;
+}
+
 /** Whether the agent of `terminal` ended. One on a host may go on after its connection was lost. */
 function hasEnded(terminal: TerminalController): boolean {
   const { spec } = terminal;
@@ -276,21 +281,27 @@ export class AgentActivityController {
   }
 
   /**
-   * Whether the person is in the terminal that shows the agent of `click`: using it is no newer
-   * choice. Find, a button or a menu of its pane is.
+   * Whether the person is in the terminal that shows the agent of `click`, or in the phone's input
+   * for it: using it is no newer choice. Find, a button or a menu of its pane is.
    */
   #atAgent({ shownIn, pressedIn }: Click): boolean {
     if (shownIn === undefined || this.#app.workspace.activeTab?.focused !== shownIn) return false;
     if (this.#app.start.getSnapshot().open) return false;
+    const { activeElement } = document;
     const input = this.#app.workspace.terminal(shownIn)?.terminal.textarea;
     return (
-      (input !== undefined && document.activeElement === input) ||
+      (input !== undefined && activeElement === input) ||
+      inPhoneInput(activeElement) ||
       (pressedIn === true && focusFellBack())
     );
   }
 
-  /** Whether `target` is in the terminal that shows the agent of `click`. */
+  /** Whether `target` is in the terminal that shows the agent of `click`, or in its phone input. */
   #inAgent({ shownIn }: Click, target: EventTarget | null): boolean {
+    // The phone shows one pane, and its input types there.
+    if (shownIn !== undefined && this.#app.workspace.activeTab?.focused === shownIn) {
+      if (inPhoneInput(target)) return true;
+    }
     const element = shownIn && this.#app.workspace.terminal(shownIn)?.terminal.element;
     return element instanceof Element && target instanceof Node && element.contains(target);
   }
