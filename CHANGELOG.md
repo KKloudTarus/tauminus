@@ -10,10 +10,13 @@ and this project adheres to
 
 ### Added
 
+- The Task worktrees dialog shows the path, branch and commit of a hidden
+  checkout after interrupted cleanup, or the private branch and commit if the
+  checkout is gone
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Windows New tab offers installed user WSL distributions without starting
   them during discovery. Explicit WSL shells keep report-only agent tracking
   when reattached after an app restart.
-
 - A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row
   whether it works, waits for you or finished when it sends OSC 7501 status
   reports, as Claude Code, Codex and OpenCode do. The terminal answers the

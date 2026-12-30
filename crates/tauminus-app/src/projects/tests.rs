@@ -1756,6 +1756,23 @@ impl HostExec for WorktreeGit {
     }
 }
 
+impl WorktreeGit {
+    fn checkout(&self) -> (String, String) {
+        let calls = self.calls.lock().unwrap();
+        let last = |command: [&str; 2]| {
+            calls
+                .iter()
+                .find(|args| args.windows(2).any(|pair| pair == command))
+                .and_then(|args| args.last())
+                .cloned()
+        };
+        (
+            last(["worktree", "move"]).unwrap_or_else(|| "/srv/api-task-clean".into()),
+            last(["branch", "-m"]).unwrap_or_else(|| "task/clean".into()),
+        )
+    }
+}
+
 impl crate::ports::BoundHostExec for WorktreeGit {
     fn ssh_connection_generation(&self) -> Option<u64> {
         self.generation
@@ -1775,13 +1792,63 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         // No repository configures or names attributes of its own.
         let policy = ["/config", "/config.worktree", "/info/attributes"];
         let found = !policy.iter().any(|end| path.ends_with(end));
+        let branch = if path.ends_with("/worktrees/clean/HEAD") {
+            self.checkout().1
+        } else {
+            "main".to_owned()
+        };
         Box::pin(async move {
             Ok(found.then(|| crate::ports::PinnedFile {
                 id: SAME,
                 generation: None,
-                bytes: b"ref: refs/heads/main\n".to_vec(),
+                bytes: format!("ref: refs/heads/{branch}\n").into_bytes(),
             }))
         })
+    }
+
+    fn run_worktree_move(
+        &self,
+        request: ExecRequest,
+        _: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_cancellable(request, None)
+    }
+
+    fn check_locked_index(
+        &self,
+        request: ExecRequest,
+        _: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, crate::ports::StoreLock), ExecError>> {
+        Box::pin(async move {
+            let output = self.run_cancellable(request, None).await?;
+            Ok((output, Box::new(()) as crate::ports::StoreLock))
+        })
+    }
+
+    fn idle_checkout<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn run_git_branch_merge(
+        &self,
+        request: ExecRequest,
+        _: String,
+        _: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_cancellable(request, None)
+    }
+
+    fn remove_emptied_checkout<'a>(
+        &'a self,
+        _: &'a str,
+        _: (&'a str, &'a str),
+        _: &'a [crate::ports::PathPin],
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn remove_lock_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn git_config_pin<'a>(
@@ -1811,11 +1878,56 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         let folder = request.argv.iter().skip_while(|arg| *arg != "-C").nth(1);
         let folder = folder.map_or("", String::as_str);
         let last = request.argv.last().map_or("", String::as_str);
-        let answer = if has("HEAD^{commit}") && has("--symbolic-full-name") {
+        let (path, branch) = self.checkout();
+        let answer = if last.ends_with("/config.worktree") || last == "config.worktree" {
+            let admin = "/srv/api/.git/worktrees/clean";
+            ok(
+                0,
+                &format!(
+                    "{folder}\n{admin}\nsha1\ntrue\n/srv/api/.git/info/attributes\n\
+                     /srv/api/.git/config\n{admin}/config.worktree\n"
+                ),
+            )
+        } else if has("HEAD^{commit}") && has("--symbolic-full-name") {
             // A checkout just made, at the commit its branch was made at.
             let name = folder.strip_prefix("/srv/api-task-").unwrap_or("");
             ok(0, &format!("{COMMIT}\nrefs/heads/task/{name}\n"))
-        } else if ["--show-origin", "add", "branch"].into_iter().any(has) {
+        } else if has("--symbolic-full-name") {
+            ok(
+                0,
+                &format!(
+                    "{folder}\n/srv/api/.git\n/srv/api/.git/worktrees/clean\n\
+                     refs/heads/{branch}\n"
+                ),
+            )
+        } else if has("--is-inside-work-tree") {
+            ok(0, "true\n")
+        } else if has("worktree") && has("list") {
+            let calls = self.calls.lock().unwrap();
+            if calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "remove"))
+            {
+                ok(0, "")
+            } else {
+                ok(
+                    0,
+                    &format!("worktree {path}\0branch refs/heads/{branch}\0\0"),
+                )
+            }
+        } else if [
+            "--show-origin",
+            "status",
+            "ls-files",
+            "diff-tree",
+            "add",
+            "branch",
+        ]
+        .into_iter()
+        .chain(["update-ref", "move", "remove"])
+        .chain(["update-index", "read-tree", "checkout-index"])
+        .any(has)
+        {
             ok(0, "")
         } else if has("config") || has("symbolic-ref") || has("var") {
             ok(1, "")
@@ -1880,6 +1992,30 @@ async fn only_an_agents_worktree_starts_anywhere_but_head() {
         .map(|argv| argv.last().unwrap().as_str())
         .collect();
     assert_eq!(starts, ["HEAD", "HEAD", COMMIT]);
+}
+
+#[tokio::test]
+async fn a_clean_checkout_is_removed_through_a_host_without_local_files() {
+    let r = rig().await;
+    add(&r, &HostRef::Local, "/srv/api").await.unwrap();
+    let projects = Projects::open(
+        Arc::clone(&r.store) as Arc<dyn ProjectStore>,
+        Arc::clone(&r.folders) as Arc<dyn HostFolders>,
+        Arc::new(WorktreeGit::default()),
+        Arc::clone(&r.hosts),
+        None,
+    )
+    .await
+    .unwrap();
+    let folder = HostPath::parse(OsFamily::Posix, "/srv/api").unwrap();
+    let made = projects
+        .create_agent_worktree(&folder, Some("clean"), "1a2b3c4d")
+        .await
+        .unwrap();
+
+    let end = projects.finish_agent_worktree(&made).await;
+
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
 }
 
 #[tokio::test]

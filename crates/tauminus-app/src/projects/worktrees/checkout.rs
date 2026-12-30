@@ -145,13 +145,24 @@ async fn has_settings(
 ) -> Result<bool, TaskWorktreeError> {
     let pattern = format!(r"^branch\.{branch}\.");
     let args = ["config", "--name-only", "--get-regexp", &pattern];
-    let mut request = crate::project_git::request(folder, &args, 16_384, Duration::from_secs(15))
-        .with_stderr(256);
-    request.pins = origin.to_vec();
-    match bound.run(request).await {
-        Ok(output) if super::missing_setting(&output) => Ok(false),
-        Ok(output) if super::complete_read(&output) => Ok(true),
-        _ => Err(TaskWorktreeError::Check),
+    optional_read(bound, folder, &args, origin)
+        .await
+        .map(|settings| !settings.is_empty())
+        .ok_or(TaskWorktreeError::Check)
+}
+
+pub(super) async fn optional_read(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    args: &[&str],
+    pins: &[PathPin],
+) -> Option<String> {
+    let mut request =
+        crate::project_git::request(root, args, 16_384, Duration::from_secs(15)).with_stderr(256);
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.ok()?;
+    if super::missing_setting(&output) {
+        return Some(String::new());
     }
 }
 
@@ -238,6 +249,7 @@ mod tests {
             branch: "task/review".into(),
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
+            recovery: None,
         };
         let error = register(&bound, &root, &tree, start, &[])
             .await
