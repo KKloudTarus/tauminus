@@ -11,7 +11,16 @@ use std::path::{Component, Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 use tauminus_app::ports::{CheckoutFiles, DirIdentity};
 
-use crate::move_local_exclusive;
+#[cfg(not(target_os = "linux"))]
+use crate::move_local_exclusive as move_exclusive;
+
+/// Without the link and unlink that [`crate::move_local_exclusive`] falls back to: the second
+/// step would delete a file that took the name in between.
+#[cfg(target_os = "linux")]
+fn move_exclusive(from: &Path, to: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
 
 pub(super) fn files(folder: &Path, listed: &[u8]) -> Result<CheckoutFiles> {
     let mut files = Vec::new();
@@ -51,7 +60,7 @@ fn remove_file(folder: &Path, path: &Path, checked: &str, held: &Path) -> Result
         return Ok(false);
     }
     // A write to the old name makes a new file from here on, which keeps the checkout.
-    match move_local_exclusive(path, held) {
+    match move_exclusive(path, held) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         renamed => renamed?,
     }
@@ -66,10 +75,47 @@ fn delete_unchanged(held: &Path, checked: &str) -> Result<bool> {
     // The open file keeps writers away until its name is gone.
     match state(held)? {
         Some((now, file)) if now == checked && file.as_ref().is_none_or(still_unwritten) => {
-            std::fs::remove_file(held).map(|()| true)
+            delete_held(held, file)
         }
         _ => Ok(false),
     }
+}
+
+/// `false` when a program came to write to the file meanwhile. What it wrote is at `held` then.
+fn delete_held(held: &Path, file: Option<File>) -> Result<bool> {
+    std::fs::remove_file(held)?;
+    #[cfg(target_os = "linux")]
+    if let Some(file) = file
+        && !still_unwritten(&file)
+    {
+        return keep_late_write(file, held).map(|()| false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(file);
+    Ok(true)
+}
+
+/// The writer found the file before it lost its name and waits for the lease. It writes to a
+/// file without a name, which `held` gets a copy of.
+/// shortcut: a program that has the file open for more than 30 seconds writes the rest to
+/// nothing. Upgrade once Linux can give a deleted file its name back.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a blocking thread, not an async worker"
+)]
+fn keep_late_write(mut file: File, held: &Path) -> Result<()> {
+    use nix::libc::{F_RDLCK, F_UNLCK};
+    lease(&file, F_UNLCK)?;
+    let closed = (0..600).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        lease(&file, F_RDLCK).is_ok()
+    });
+    std::io::Seek::rewind(&mut file)?;
+    let mut copy = File::create_new(held)?;
+    std::io::copy(&mut file, &mut copy)?;
+    copy.set_permissions(file.metadata()?.permissions())?;
+    if closed { Ok(()) } else { Err(written()) }
 }
 
 fn named(name: &[u8], error: &Error) -> Error {
@@ -80,34 +126,64 @@ fn named(name: &[u8], error: &Error) -> Error {
 /// Opens a file to read it, unless a program has it open or mapped for writing. One that opens
 /// it for writing afterwards waits on Linux and fails on Windows while this file is open.
 #[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "nix has no binding for leases")]
 pub(super) fn unwritten(path: &Path) -> Result<(File, DirIdentity)> {
-    use nix::libc::{EAGAIN, F_RDLCK, F_SETLEASE, SIGURG, c_int, fcntl};
-    use nix::sys::statfs::{FUSE_SUPER_MAGIC, fstatfs};
+    use nix::libc::{EAGAIN, F_RDLCK};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let opened = super::open_pinned_file(path)?;
+    if !on_this_computer(nix::sys::statfs::fstatfs(&opened.0)?.filesystem_type()) {
+        return Err(Error::new(ErrorKind::Unsupported, UNKNOWN));
+    }
+    // A second name can lead here from a folder that took the place of the checked one.
+    if opened.0.metadata()?.nlink() != 1 {
+        return Err(Error::other("The file has another name"));
+    }
+    match lease(&opened.0, F_RDLCK) {
+        Ok(()) => Ok(opened),
+        Err(error) if error.raw_os_error() == Some(EAGAIN) => Err(written()),
+        Err(error) => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("{UNKNOWN} ({error})"),
+        )),
+    }
+}
+
+/// A lease knows only the writers on this computer. A share can grant one while another
+/// computer writes, so every other system keeps its files.
+#[cfg(target_os = "linux")]
+fn on_this_computer(system: nix::sys::statfs::FsType) -> bool {
+    use nix::sys::statfs as fs;
+    // Not in nix.
+    const ZFS: fs::FsType = fs::FsType(0x2fc1_2fc1);
+    [
+        // The same number for ext2, ext3 and ext4.
+        fs::EXT4_SUPER_MAGIC,
+        fs::XFS_SUPER_MAGIC,
+        fs::BTRFS_SUPER_MAGIC,
+        fs::F2FS_SUPER_MAGIC,
+        fs::TMPFS_MAGIC,
+        fs::OVERLAYFS_SUPER_MAGIC,
+        ZFS,
+    ]
+    .contains(&system)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "nix has no binding for leases")]
+fn lease(file: &File, kind: impl Into<nix::libc::c_int>) -> Result<()> {
+    use nix::libc::{F_SETLEASE, SIGURG, c_int, fcntl};
     use std::os::fd::AsRawFd as _;
     // Not in libc.
     const F_SETSIG: c_int = 10;
-
-    let opened = super::open_pinned_file(path)?;
-    // Another machine can write below such a mount, and a lease knows only the writers here.
-    if fstatfs(&opened.0)?.filesystem_type() == FUSE_SUPER_MAGIC {
-        return Err(Error::new(ErrorKind::Unsupported, UNKNOWN));
-    }
-    let fd = opened.0.as_raw_fd();
+    let fd = file.as_raw_fd();
     // The system announces a waiting writer by SIGIO, which would end this process. Nothing
     // happens on SIGURG.
     // SAFETY: the descriptor is open, and both calls take plain numbers.
-    if unsafe {
-        fcntl(fd, F_SETSIG, SIGURG) == 0 && fcntl(fd, F_SETLEASE, c_int::from(F_RDLCK)) == 0
-    } {
-        return Ok(opened);
-    }
-    let error = Error::last_os_error();
-    Err(if error.raw_os_error() == Some(EAGAIN) {
-        written()
+    if unsafe { fcntl(fd, F_SETSIG, SIGURG) == 0 && fcntl(fd, F_SETLEASE, kind.into()) == 0 } {
+        Ok(())
     } else {
-        Error::new(ErrorKind::Unsupported, format!("{UNKNOWN} ({error})"))
-    })
+        Err(Error::last_os_error())
+    }
 }
 
 #[cfg(windows)]
@@ -158,7 +234,7 @@ fn still_unwritten(_: &File) -> bool {
 
 /// When the old name is taken again, both files stay.
 fn give_back(held: &Path, path: &Path) -> Result<()> {
-    match move_local_exclusive(held, path) {
+    match move_exclusive(held, path) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
         moved => moved,
     }
@@ -342,6 +418,76 @@ mod tests {
         assert!(remove_files(folder, &checked, &folder.join("held"), &mut 0).unwrap());
         drop(reader);
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_arrives_during_the_deletion_stays() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (path, held) = (temp.path().join("a"), temp.path().join("held"));
+        for by_name in [true, false] {
+            std::fs::write(&path, "base").unwrap();
+            // Stands for a writer that found the file by its old name and goes on later.
+            let found = File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_PATH)
+                .open(&path)
+                .unwrap();
+            move_exclusive(&path, &held).unwrap();
+            let (_, file) = state(&held).unwrap().unwrap();
+            let file = file.unwrap();
+            let late = if by_name {
+                held.clone()
+            } else {
+                format!("/proc/self/fd/{}", found.as_raw_fd()).into()
+            };
+            let writer = std::thread::spawn(move || std::fs::write(late, "work"));
+            while still_unwritten(&file) {
+                std::thread::yield_now();
+            }
+            // One that comes by the old name makes a file of its own.
+            std::fs::write(&path, "new").unwrap();
+            assert!(!delete_held(&held, Some(file)).unwrap());
+            writer.join().unwrap().unwrap();
+            assert_eq!(std::fs::read(&held).unwrap(), b"work");
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            std::fs::remove_file(&held).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_file_systems_of_this_computer_let_a_file_go() {
+        use nix::sys::statfs::{self as fs, FsType};
+        for local in [fs::EXT4_SUPER_MAGIC, fs::BTRFS_SUPER_MAGIC, fs::TMPFS_MAGIC] {
+            assert!(on_this_computer(local), "{local:?}");
+        }
+        // CIFS, SMB2, 9P and Ceph.
+        let shared = [0xff53_4d42, 0xfe53_4d42, 0x0102_1997, 0x00c3_6400].map(FsType);
+        for other in [
+            fs::NFS_SUPER_MAGIC,
+            fs::SMB_SUPER_MAGIC,
+            fs::FUSE_SUPER_MAGIC,
+        ] {
+            assert!(!on_this_computer(other), "{other:?}");
+        }
+        assert!(!shared.into_iter().any(on_this_computer));
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+    fn a_file_with_a_second_name_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        std::fs::write(folder.join("a"), "base").unwrap();
+        let checked = files(folder, b"a\0").unwrap();
+        std::fs::hard_link(folder.join("a"), folder.join("b")).unwrap();
+        let error = files(folder, b"a\0").unwrap_err();
+        assert_eq!(error.to_string(), "a: The file has another name");
+        assert!(remove_files(folder, &checked, &folder.join("held"), &mut 0).is_err());
+        assert_eq!(std::fs::read(folder.join("a")).unwrap(), b"base");
     }
 
     #[test]

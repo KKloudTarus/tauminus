@@ -368,13 +368,14 @@ pub(super) fn open_pinned_file(
     )
 }
 
-/// Fails while another handle can write to the file, and keeps new ones from it.
+/// Fails while another handle can write to the file, and keeps new ones from it. A second name
+/// can lead to it from a folder that took the place of the checked one.
 pub(super) fn open_unwritten_file(path: &Path) -> io::Result<(std::fs::File, DirIdentity)> {
     use std::os::windows::fs::OpenOptionsExt as _;
     const SHARE_READ_AND_DELETE: u32 = 1 | 4;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).share_mode(SHARE_READ_AND_DELETE);
-    let opened = open_checked(&mut options, path, false)?;
+    let opened = open_checked(&mut options, path, true)?;
     if is_remote(&opened.0)? {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -421,7 +422,7 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 fn open_checked(
     options: &mut std::fs::OpenOptions,
     path: &Path,
-    update: bool,
+    single: bool,
 ) -> io::Result<(std::fs::File, DirIdentity)> {
     use std::os::windows::fs::OpenOptionsExt as _;
     const DIRECTORY_OR_REPARSE_POINT: u32 = 0x10 | 0x400;
@@ -430,8 +431,8 @@ fn open_checked(
     if info.attributes & DIRECTORY_OR_REPARSE_POINT != 0 || !file.metadata()?.is_file() {
         return Err(io::Error::other("expected a regular file"));
     }
-    if update && info.links != 1 {
-        return Err(io::Error::other("The transfer part has another name"));
+    if single && info.links != 1 {
+        return Err(io::Error::other("The file has another name"));
     }
     Ok((file, id))
 }
