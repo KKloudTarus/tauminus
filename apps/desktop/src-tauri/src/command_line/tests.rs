@@ -93,6 +93,22 @@ fn install_puts_a_copy_at_the_stable_path_and_remove_takes_it_away() {
     assert_eq!(memory.value.lock().unwrap().clone(), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn reinstall_restores_execute_permission_even_for_the_same_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let setup = setup();
+    let command = &setup.command;
+    assert!(installed(&command.install()));
+    fs::set_permissions(&command.copy, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(installed(&command.install()));
+    assert_eq!(
+        fs::metadata(&command.copy).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 #[test]
 fn an_update_replaces_the_installed_copy_at_the_same_path() {
     // The folder lives as long as the test does.

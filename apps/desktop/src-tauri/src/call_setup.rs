@@ -74,6 +74,7 @@ fn helper(resources: Option<PathBuf>, data: &Path) -> Helper {
 fn verified_copy(source: &Path, digest: &str, bin: &Path) -> io::Result<PinnedImage> {
     const LIMIT: u64 = 32 << 20;
     let folder = digest.get(..16).ok_or(io::ErrorKind::InvalidInput)?;
+    let bin = crate::held::real_folder(bin).ok_or(io::ErrorKind::PermissionDenied)?;
     let copy = bin.join(folder).join(NAME);
     if let Ok(image) = PinnedImage::verify(&copy, digest, LIMIT) {
         return Ok(image);
@@ -93,7 +94,16 @@ pub(crate) const MOVED_ASIDE: &str = "tauminus.old-";
 pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
     let bytes = fs::read(source)?;
     if fs::read(target).is_ok_and(|now| now == bytes) {
+        #[cfg(windows)]
         return Ok(None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if fs::metadata(target)?.permissions().mode() & 0o100 != 0 {
+                return Ok(None);
+            }
+            // Replace the file instead of changing permissions through a link.
+        }
     }
     let folder = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(folder)?;
@@ -181,6 +191,32 @@ mod tests {
     use tauminus_app::ports::sha256_hex;
 
     use super::*;
+
+    #[test]
+    fn the_helper_follows_a_relocated_profile_but_never_a_link_at_bin() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::write(&source, "helper").unwrap();
+        let digest = sha256_hex(b"helper");
+        let real = root.path().join("moved");
+        fs::create_dir(&real).unwrap();
+        let link = root.path().join("local");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let image = verified_copy(&source, &digest, &link.join("bin")).unwrap();
+        assert_eq!(
+            image.path(),
+            real.join("bin").join(&digest[..16]).join(NAME)
+        );
+        assert!(verified_copy(&source, &digest, &link).is_err());
+        assert!(!real.join(&digest[..16]).exists());
+    }
 
     #[test]
     fn the_helper_runs_from_a_checked_copy_in_a_folder_of_its_build() {

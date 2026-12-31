@@ -733,7 +733,7 @@ fn console_host_beside(
 /// copies, and what is cleaned up beside them, would be somewhere else. A
 /// folder on another machine has none.
 #[cfg(windows)]
-fn real_folder(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn real_folder(folder: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     std::fs::create_dir_all(folder).ok()?;
