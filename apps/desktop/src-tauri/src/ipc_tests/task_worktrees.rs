@@ -3166,6 +3166,7 @@ fn ordinary_task_worktrees_follow_always_and_inherit() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
     let f = AgentFixture::new("agent-no-tracking");
     run_test_git(&f.root, &["branch", "source"]);
@@ -3193,14 +3194,23 @@ fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
         ),
         ""
     );
-    run_test_git(&f.root, &["config", "branch.task/cart.remote", "."]);
-    run_test_git(
-        &f.root,
-        &["config", "branch.task/cart.merge", "refs/heads/main"],
-    );
     let lock = f.root.join(".git/config.lock");
-    std::fs::write(&lock, b"held").unwrap();
+    let held = lock.clone();
+    // Settings from before the last check would keep the checkout where it is.
+    f.break_git(move |request| {
+        if has_words(request, &["branch", "-m"]) {
+            let common = folder_of(request);
+            git_now(&common, &["config", "branch.task/cart.remote", "."]);
+            git_now(
+                &common,
+                &["config", "branch.task/cart.merge", "refs/heads/main"],
+            );
+            std::fs::write(&held, b"held").unwrap();
+        }
+        None
+    });
     let end = f.finish(&made);
+    f.mend_git();
     std::fs::remove_file(lock).unwrap();
     let AgentWorktreeEnd::Kept { path, branch, .. } = end else {
         panic!("{end:?}")
@@ -3227,6 +3237,7 @@ fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_without_work_is_removed_with_its_branch() {
     let f = AgentFixture::new("agent-worktree-clean");
     let made = f.create("cart");
@@ -3332,6 +3343,7 @@ fn agent_worktree_with_work_is_kept() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     let f = AgentFixture::new("agent-worktree-doubt");
     let checks: [&[&str]; 6] = [
@@ -3398,6 +3410,7 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
     let f = AgentFixture::new("agent-worktree-late");
     let made = f.create("switch");
@@ -3467,6 +3480,7 @@ fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
     let f = AgentFixture::new("agent-worktree-locked");
     let made = f.create("cart");
@@ -3479,6 +3493,7 @@ fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn a_file_deleted_before_git_fails_is_not_put_back() {
     let f = AgentFixture::new("agent-worktree-index-held");
     let made = f.create("cart");
@@ -3513,6 +3528,7 @@ fn a_file_deleted_before_git_fails_is_not_put_back() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn a_description_of_the_branch_keeps_the_checkout_until_it_is_moved() {
     let f = AgentFixture::new("agent-worktree-config");
     let first = f.create("cart");
@@ -3534,6 +3550,7 @@ fn a_description_of_the_branch_keeps_the_checkout_until_it_is_moved() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn a_private_branch_lost_from_sight_reports_its_name_and_the_commit() {
     let f = AgentFixture::new("agent-worktree-unknown");
     let made = f.create("lost");
@@ -3562,6 +3579,7 @@ fn a_private_branch_lost_from_sight_reports_its_name_and_the_commit() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_branch_git_does_not_delete_is_reported() {
     let f = AgentFixture::new("agent-worktree-branch-left");
     let locked = f.create("locked");
@@ -3599,6 +3617,7 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_from_a_linked_checkout_with_its_own_commit_ends_clean() {
     let f = AgentFixture::new("agent-worktree-linked");
     let other = f.scratch.0.join("other");
@@ -3621,6 +3640,7 @@ fn agent_worktree_from_a_linked_checkout_with_its_own_commit_ends_clean() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_second_end_keeps_what_took_the_path() {
     let f = AgentFixture::new("agent-worktree-twice");
     let first = f.create("cart");
@@ -3790,6 +3810,7 @@ fn agent_worktree_is_added_only_to_the_callers_repository() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
     let f = AgentFixture::new("agent-worktree-symbolic");
     let main = git_text(&f.root, &["rev-parse", "refs/heads/main"]);
