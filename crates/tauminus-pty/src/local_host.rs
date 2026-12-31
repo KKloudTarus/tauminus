@@ -498,17 +498,17 @@ fn only_idle_worktree_metadata_allows_cleanup() {
         ),
         (&format!("sharedindex.{other}"), String::new()),
     ] {
-        std::fs::write(admin.join(file), text).unwrap();
+        removal::write(admin.join(file), text);
     }
     let idle_checkout =
         |admin: &Path, held, settings| idle_checkout(admin, held, (&base, settings));
     assert!(idle_checkout(admin, None, None).unwrap());
     let settings = admin.join("config.worktree");
-    std::fs::write(&settings, "as made").unwrap();
+    removal::write(&settings, "as made");
     let made = sha256_hex(b"as made");
     assert!(idle_checkout(admin, None, Some(&made)).unwrap());
     assert!(!idle_checkout(admin, None, None).unwrap());
-    std::fs::write(&settings, "changed").unwrap();
+    removal::write(&settings, "changed");
     assert!(!idle_checkout(admin, None, Some(&made)).unwrap());
     std::fs::remove_file(settings).unwrap();
     for file in [
@@ -526,7 +526,7 @@ fn only_idle_worktree_metadata_allows_cleanup() {
         "unknown",
     ] {
         let path = admin.join(file);
-        std::fs::write(&path, "keep").unwrap();
+        removal::write(&path, "keep");
         assert!(!idle_checkout(admin, None, None).unwrap(), "{file}");
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(path).unwrap();
@@ -541,9 +541,9 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     ] {
         let path = admin.join(file);
         let before = std::fs::read(&path).unwrap();
-        std::fs::write(&path, text).unwrap();
+        removal::write(&path, text);
         assert!(!idle_checkout(admin, None, None).unwrap(), "{file}: {text}");
-        std::fs::write(&path, before).unwrap();
+        removal::write(&path, before);
     }
     assert!(idle_checkout(admin, None, None).unwrap());
     std::fs::create_dir(admin.join("rebase-merge")).unwrap();

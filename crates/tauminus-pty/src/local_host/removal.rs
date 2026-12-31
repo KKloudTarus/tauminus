@@ -312,6 +312,16 @@ fn state(path: &Path) -> Result<Option<(String, Option<File>)>> {
     Ok(Some((digest, opened)))
 }
 
+/// Writes a file and waits until nothing has it open. A process that another test starts at
+/// that moment has the handle until it runs its program.
+#[cfg(test)]
+pub(super) fn write(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
+    std::fs::write(&path, text).unwrap();
+    while unwritten(path.as_ref()).is_err_and(|error| error.kind() == ErrorKind::ResourceBusy) {
+        std::thread::yield_now();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,12 +333,12 @@ mod tests {
         let folder = temp.path().join("checkout");
         std::fs::create_dir_all(folder.join("sub")).unwrap();
         for name in ["a", "b", "sub/c"] {
-            std::fs::write(folder.join(name), "base").unwrap();
+            write(folder.join(name), "base");
         }
         let checked = files(&folder, b"a\0b\0gone\0sub\0sub/c\0").unwrap();
         assert_eq!(checked.len(), 3);
         let held = folder.join("held");
-        std::fs::write(folder.join("b"), "work").unwrap();
+        write(folder.join("b"), "work");
         let mut deleted = 0;
         assert!(!remove_files(&folder, &checked, &held, &mut deleted).unwrap());
         assert_eq!(deleted, 1);
@@ -355,7 +365,7 @@ mod tests {
         let (folder, other) = (temp.path().join("checkout"), temp.path().join("other"));
         for at in [folder.join("sub"), other.clone()] {
             std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("c"), "base").unwrap();
+            write(at.join("c"), "base");
         }
         let checked = files(&folder, b"sub/c\0").unwrap();
         std::fs::remove_dir_all(folder.join("sub")).unwrap();
@@ -371,7 +381,7 @@ mod tests {
         let (folder, other) = (temp.path().join("checkout"), temp.path().join("other"));
         for at in [folder.join("sub"), other.clone()] {
             std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("c"), "base").unwrap();
+            write(at.join("c"), "base");
         }
         let checked = files(&folder, b"sub/c\0").unwrap();
         std::fs::rename(folder.join("sub"), temp.path().join("saved")).unwrap();
@@ -385,9 +395,9 @@ mod tests {
     fn a_file_that_takes_the_private_name_is_not_replaced() {
         let temp = tempfile::tempdir().unwrap();
         let (folder, held) = (temp.path(), temp.path().join("held"));
-        std::fs::write(folder.join("a"), "base").unwrap();
+        write(folder.join("a"), "base");
         let checked = files(folder, b"a\0").unwrap();
-        std::fs::write(&held, "late").unwrap();
+        write(&held, "late");
         assert!(remove_files(folder, &checked, &held, &mut 0).is_err());
         assert_eq!(std::fs::read(&held).unwrap(), b"late");
         assert_eq!(std::fs::read(folder.join("a")).unwrap(), b"base");
@@ -398,7 +408,7 @@ mod tests {
     fn a_file_open_for_writing_is_neither_checked_nor_deleted() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path();
-        std::fs::write(folder.join("a"), "base").unwrap();
+        write(folder.join("a"), "base");
         let checked = files(folder, b"a\0").unwrap();
         let reader = File::open(folder.join("a")).unwrap();
         let mut writer = File::options().write(true).open(folder.join("a")).unwrap();
@@ -413,7 +423,7 @@ mod tests {
         std::io::Write::write_all(&mut writer, b"work").unwrap();
         assert_eq!(std::fs::read(folder.join("a")).unwrap(), b"work");
         drop(writer);
-        std::fs::write(folder.join("a"), "base").unwrap();
+        write(folder.join("a"), "base");
         // Whoever only reads it loses nothing.
         assert!(remove_files(folder, &checked, &folder.join("held"), &mut 0).unwrap());
         drop(reader);
@@ -428,7 +438,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (path, held) = (temp.path().join("a"), temp.path().join("held"));
         for by_name in [true, false] {
-            std::fs::write(&path, "base").unwrap();
+            write(&path, "base");
             // Stands for a writer that found the file by its old name and goes on later.
             let found = File::options()
                 .read(true)
@@ -448,7 +458,7 @@ mod tests {
                 std::thread::yield_now();
             }
             // One that comes by the old name makes a file of its own.
-            std::fs::write(&path, "new").unwrap();
+            write(&path, "new");
             assert!(!delete_held(&held, Some(file)).unwrap());
             writer.join().unwrap().unwrap();
             assert_eq!(std::fs::read(&held).unwrap(), b"work");
@@ -481,7 +491,7 @@ mod tests {
     fn a_file_with_a_second_name_stays() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path();
-        std::fs::write(folder.join("a"), "base").unwrap();
+        write(folder.join("a"), "base");
         let checked = files(folder, b"a\0").unwrap();
         std::fs::hard_link(folder.join("a"), folder.join("b")).unwrap();
         let error = files(folder, b"a\0").unwrap_err();
@@ -494,8 +504,8 @@ mod tests {
     fn a_file_whose_name_is_taken_again_stays_beside_the_new_one() {
         let temp = tempfile::tempdir().unwrap();
         let (held, path) = (temp.path().join("held"), temp.path().join("a"));
-        std::fs::write(&held, "work").unwrap();
-        std::fs::write(&path, "newer").unwrap();
+        write(&held, "work");
+        write(&path, "newer");
         give_back(&held, &path).unwrap();
         assert_eq!(std::fs::read(&held).unwrap(), b"work");
         assert_eq!(std::fs::read(&path).unwrap(), b"newer");
