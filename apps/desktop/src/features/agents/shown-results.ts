@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/** Show the current result as seen immediately, but send each pane's marks in order. */
+/** Show the current result as seen immediately, keeping only the latest waiting mark per pane. */
 export class ShownResults {
   readonly serials = new Map<string, string>();
-  readonly #pending = new Map<string, Promise<void>>();
+  readonly #pending = new Map<string, { next?: (send: boolean) => void }>();
 
   async mark(
     id: string,
@@ -14,13 +14,21 @@ export class ShownResults {
   ): Promise<void> {
     if (this.serials.get(id) === serial) return;
     this.serials.set(id, serial);
+    const pending = this.#pending.get(id);
+    const pane = pending ?? {};
+    let turn: Promise<boolean> | undefined;
+    if (pending) {
+      turn = new Promise<boolean>((resolve) => {
+        pending.next?.(false);
+        pending.next = resolve;
+      });
+    } else {
+      this.#pending.set(id, pane);
+    }
     changed();
-    const previous = this.#pending.get(id);
-    let reply: Promise<void> | undefined;
+    if (turn && !(await turn)) return;
     try {
-      reply = previous ? previous.then(send, send) : send();
-      this.#pending.set(id, reply);
-      await reply;
+      if (!pane.next) await send();
     } catch (error) {
       if (this.serials.get(id) === serial) {
         this.serials.delete(id);
@@ -28,7 +36,12 @@ export class ShownResults {
       }
       throw error;
     } finally {
-      if (this.#pending.get(id) === reply) this.#pending.delete(id);
+      if (pane.next) {
+        pane.next(true);
+        delete pane.next;
+      } else {
+        this.#pending.delete(id);
+      }
     }
   }
 }

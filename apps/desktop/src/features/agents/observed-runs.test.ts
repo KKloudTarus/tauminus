@@ -130,6 +130,29 @@ describe("ObservedRuns", () => {
     },
   );
 
+  it("only sends the newest waiting mark for each pane", async () => {
+    const source = new FakeObservedAgents();
+    const runs = new ObservedRuns(source, workspaceOf({}));
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const seen = vi.spyOn(source, "seen").mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    const first = runs.markShown("o1", "1");
+    const second = runs.markShown("o1", "2");
+    const latest = runs.markShown("o1", "3");
+    await second;
+    await runs.markShown("o2", "1");
+    finish();
+    await Promise.all([first, latest]);
+    expect(seen.mock.calls).toEqual([
+      ["o1", "1"],
+      ["o2", "1"],
+      ["o1", "3"],
+    ]);
+    runs.dispose();
+  });
+
   it("tells its listeners of a change that another reader saw first", () => {
     const a = new FakeTerminal("1");
     const source = new FakeObservedAgents();
