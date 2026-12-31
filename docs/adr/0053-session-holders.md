@@ -477,8 +477,9 @@ Windows 10 was not measured.
   meanwhile. A row of an earlier run without any folder or socket says nothing
   about where the session is, so a complete list without it does not end the
   retry. It does not count for the one-minute rules either, since a warning about
-  it could not be dismissed: the app goes on asking, every 60 seconds at most,
-  until a list shows the session. Only a session that this run opened,
+  it could not be dismissed: the app goes on asking until a list shows the
+  session. For a closed tab it waits up to 60 seconds between two lists. A tab
+  that is open reconnects like any other, every 2 seconds. Only a session that this run opened,
   and whose start no host answered yet, may be over without a known folder:
   nobody attached to it, so its program never ran.
 - Looking for a session that is still in use follows the same rule. The app takes
