@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import type { CommandLineClient } from "@/ipc/command-line.ts";
@@ -38,11 +38,12 @@ it("shows why an install failed and stays as it was", async () => {
 });
 
 it.each([
-  ["Install", false, "Installed", "Remove"],
-  ["Remove", true, "Not installed", "Install"],
+  ["Install", "runs", false, "Installed", "Remove"],
+  ["Remove", "runs", true, "Not installed", "Install"],
+  ["Remove", "ended", true, "Not installed", "Install"],
 ])(
-  "a row opened again while %s runs shows how it ended",
-  async (action, installed, status, next) => {
+  "a row opened again after %s %s shows how it ended",
+  async (action, when, installed, status, next) => {
     const fake = fakeCommandLine({ installed });
     const gate: { open?: () => void } = {};
     const opened = new Promise<void>((resolve) => {
@@ -60,12 +61,21 @@ it.each([
     const first = await row(client);
     await first.getByRole("button", { name: action, exact: true }).click();
     await first.unmount();
+    if (when === "ended") {
+      gate.open?.();
+      await vi.waitUntil(async () => (await fake.status()).installed !== installed);
+    }
     const again = await row(client);
     gate.open?.();
     await expect.element(again.getByText(status, { exact: true })).toBeVisible();
     await expect.element(again.getByRole("button", { name: next, exact: true })).toBeEnabled();
     const warning = again.getByText("The link stays.").query();
     expect(warning?.checkVisibility() ?? false).toBe(action === "Remove");
+    // It is told once.
+    await again.unmount();
+    const third = await row(client);
+    await expect.element(third.getByText(status, { exact: true })).toBeVisible();
+    expect(third.getByText("The link stays.").query()).toBeNull();
   },
 );
 

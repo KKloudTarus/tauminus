@@ -4,7 +4,7 @@
 // The `tauminus` command on this computer's PATH (#1187). A saved host has no
 // such row: the app provides the helper for the agents that run there.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { TerminalMark } from "@/design/icons.tsx";
 import { Button } from "@/design/index.ts";
@@ -18,8 +18,19 @@ type Action = "install" | "remove";
 
 type Result = { view?: CommandLineView | undefined; error: string };
 
-/** The change in progress, for a row mounted while it runs. */
+/** The last change, until a mounted row shows how it ended. */
 const pending = new WeakMap<CommandLineClient, Promise<Result>>();
+
+async function load(client: CommandLineClient): Promise<Result> {
+  const last = await pending.get(client);
+  if (!last) return { view: await client.status(), error: "" };
+  // Its warning is told only once, and the rest may have changed since.
+  const now = await client.status().catch(() => last.view);
+  return {
+    view: now && { ...now, warning: now.warning ?? last.view?.warning ?? null },
+    error: last.error,
+  };
+}
 
 async function run(client: CommandLineClient, action: Action): Promise<Result> {
   try {
@@ -34,20 +45,23 @@ async function run(client: CommandLineClient, action: Action): Promise<Result> {
 export function CommandLine({ client }: { client: () => Promise<CommandLineClient> }) {
   const [{ view, error }, setResult] = useState<Result>({ error: "" });
   const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
   useEffect(() => {
     let current = true;
+    mounted.current = true;
     client()
-      .then(async (c) => pending.get(c) ?? { view: await c.status(), error: "" })
-      .then(
-        (next) => {
-          if (current) setResult(next);
-        },
-        (e: unknown) => {
-          if (current) setResult({ error: `Could not check: ${reason(e)}` });
-        },
-      );
+      .then(async (c) => {
+        const next = await load(c);
+        if (!current) return;
+        pending.delete(c);
+        setResult(next);
+      })
+      .catch((e: unknown) => {
+        if (current) setResult({ error: `Could not check: ${reason(e)}` });
+      });
     return () => {
       current = false;
+      mounted.current = false;
     };
   }, [client]);
   const change = async (action: Action) => {
@@ -56,9 +70,12 @@ export function CommandLine({ client }: { client: () => Promise<CommandLineClien
     setResult({ view, error: "" });
     try {
       const c = await client();
-      const done = run(c, action).finally(() => pending.delete(c));
+      const done = run(c, action);
       pending.set(c, done);
-      setResult(await done);
+      const next = await done;
+      if (!mounted.current) return;
+      pending.delete(c);
+      setResult(next);
     } catch (e) {
       setResult({ error: `Could not ${action}: ${reason(e)}` });
     } finally {
