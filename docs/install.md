@@ -85,8 +85,9 @@ This computer after you confirm the selected tools in a system dialog.
 
 ### The tauminus command
 
-Terminals on this computer can run `tauminus`, which agents use to start
-other agents and to talk to them; `tauminus guide` lists its commands. Install
+Terminals on this computer can run `tauminus`, which agents will use to start
+other agents and to talk to them. This build does not answer those calls yet:
+only `tauminus guide`, which lists the commands, works. Install
 it once in **Settings → Agents & sessions → Command line**. On Windows this adds
 a folder of Tauminus to your user `Path`, so open a new terminal afterwards. On
 macOS and Linux it links `~/.local/bin/tauminus`, which your shell must have on

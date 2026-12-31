@@ -12,7 +12,8 @@ and this project adheres to
 
 - The `tauminus` command for agents. Install it on your `PATH` in **Settings →
   Agents & sessions → Command line**; every terminal on this computer is told how
-  to reach Tauminus with it. A `tauminus` file, or a link to anything else,
+  to reach Tauminus with it. Tauminus does not answer agent calls yet, so only
+  `tauminus guide` works. A `tauminus` file, or a link to anything else,
   where Install would put its own is refused and never replaced, and Remove
   leaves a link you made yourself
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
@@ -111,7 +112,8 @@ and this project adheres to
     sessions. An SSH terminal or remote agent on a host without the guard helper
     now ends with its connection.
   - Agents can no longer create worktrees or start workers through these
-    integrations; on this computer the `tauminus` command does that. Task
+    integrations. On this computer the `tauminus` command will do that, once
+    Tauminus answers its calls. Task
     worktrees you create stay. The guard helper no longer has the modes the
     integrations used, nor those for supervised Codex and the status hook
     ([#1169](https://github.com/KKloudTarus/tauminus/issues/1169)).
