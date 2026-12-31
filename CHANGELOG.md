@@ -117,6 +117,11 @@ and this project adheres to
 
 ### Fixed
 
+- Homebrew inventory scans keep links to package helpers unconfirmed, even
+  beside a real agent command. Cursor CLI detection accepts only its launcher's
+  supported Node switches before the script, so inline evaluation, report
+  filenames and syntax checks do not create a Cursor badge or row.
+
 - A host session whose folder confirmation was lost during a restart stops
   retrying after repeated complete but inconclusive lists spanning a minute.
   A closed tab offers its warning after the next start; a tab that reconnects

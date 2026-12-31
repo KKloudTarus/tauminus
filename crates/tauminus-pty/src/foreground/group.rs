@@ -543,12 +543,17 @@ fn identify(
             if let Some(at) = after.iter().position(|a| !a.starts_with('-'))
                 && let Some(real) = resolve(&after[at])
             {
-                // It may be the value of an option instead, so the Node must
-                // be the cask's own too.
+                // Cursor's Homebrew launcher passes only these valueless Node
+                // switches. Anything else could consume this path as data or
+                // select evaluation or syntax checking instead of running it.
+                let launcher_switches = after[..at].iter().all(|argument| {
+                    matches!(argument.as_str(), "--disable-sigusr1" | "--use-system-ca")
+                });
                 let own = processes().find(|(product, evidence)| {
-                    matches!(evidence, ProcessEvidence::HomebrewScript { node, script }
-                        if homebrew_file(*product, executable, node)
-                            && homebrew_file(*product, &real, script))
+                    launcher_switches
+                        && matches!(evidence, ProcessEvidence::HomebrewScript { node, script }
+                            if homebrew_file(*product, executable, node)
+                                && homebrew_file(*product, &real, script))
                 });
                 if let Some((product, _)) = own {
                     return Ok(agent(product, &after[at + 1..]));

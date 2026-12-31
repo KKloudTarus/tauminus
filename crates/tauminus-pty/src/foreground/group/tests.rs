@@ -1186,6 +1186,71 @@ fn cursors_cask_running_its_script_on_node_is_its_product() {
     }
 }
 
+/// Read the cask's own Node with an existing script path. That path can
+/// still be data, or a file Node only checks rather than executes.
+fn cursor_cask_node_arguments(before: &str, after: &str) -> ForegroundRead {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    let cask = "/opt/homebrew/Caskroom/cursor-cli/2026.12.23-045d656/dist-package";
+    let node = format!("{cask}/node");
+    let script = format!("{cask}/index.js");
+    fake.links
+        .lock()
+        .unwrap()
+        .insert(script.clone(), script.clone());
+    let line = if before.is_empty() {
+        format!("node {script}{after}")
+    } else {
+        format!("node {before} {script}{after}")
+    };
+    fake.job(300, SHELL, 300, &node, &line);
+    fake.front(300);
+    read(&probe, &lease)
+}
+
+#[test]
+fn cursors_cask_node_rejects_inline_evaluation() {
+    assert_eq!(
+        cursor_cask_node_arguments("--eval=setInterval(()=>{},1000)", ""),
+        ForegroundRead::OtherProcess,
+    );
+}
+
+#[test]
+fn cursors_cask_node_rejects_report_filename_data() {
+    assert_eq!(
+        cursor_cask_node_arguments("--report-filename", " -e setInterval(()=>{},1000)"),
+        ForegroundRead::OtherProcess,
+    );
+}
+
+#[test]
+fn cursors_cask_node_rejects_syntax_checks() {
+    for before in ["--check", "--disable-sigusr1 --check"] {
+        assert_eq!(
+            cursor_cask_node_arguments(before, ""),
+            ForegroundRead::OtherProcess,
+            "{before}"
+        );
+    }
+}
+
+#[test]
+fn cursors_cask_node_accepts_launcher_switches() {
+    for before in [
+        "",
+        "--disable-sigusr1",
+        "--use-system-ca",
+        "--disable-sigusr1 --use-system-ca",
+    ] {
+        assert_eq!(
+            cursor_cask_node_arguments(before, ""),
+            candidate("cursor", 300),
+            "{before}"
+        );
+    }
+}
+
 /// The `aider` and `hermes-agent` formulas run a console script in their keg
 /// with the Python of another one (#1175). The keg holds the scripts of the
 /// packages they need too, and `hermes-acp`, which is no session.

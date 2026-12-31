@@ -243,8 +243,8 @@ pub enum Channel {
 pub struct Install {
     pub source: InstallSource,
     pub channel: Fact<Channel>,
-    /// The source numbers its releases apart from the product, so the version
-    /// its folder names is not the product's.
+    /// The source has used release numbers apart from the product, so its
+    /// folder alone cannot prove a product version.
     pub renumbered: bool,
 }
 
@@ -613,7 +613,8 @@ const fn formula(name: &'static str) -> Install {
     }
 }
 
-/// A formula whose version is not the product's ([`Install::renumbered`]).
+/// A formula whose version folders cannot prove a product version
+/// ([`Install::renumbered`]).
 const fn renumbered_formula(name: &'static str) -> Install {
     Install {
         renumbered: true,
@@ -826,8 +827,9 @@ static CATALOG: [Profile; 18] = [
     // `%LOCALAPPDATA%\hermes\bin\hermes.exe`, in Hermes's own folder (seen
     // installing 1.0.8 on Windows 11, 2026-12-23).
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
-    // Homebrew formula `hermes-agent`, from the same repository with a
-    // version of its own (0.22.4 beside 1.1.1, 2026-12-28).
+    // Homebrew formula `hermes-agent` used its own numbering through
+    // 0.22.4_1 (2026-12-28). It switched to upstream 1.1.2 with
+    // version_scheme 1 on 2026-12-29. Old kegs still need an unknown version.
     screened(detected(
         AgentProduct::HermesAgent,
         "hermes",

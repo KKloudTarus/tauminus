@@ -754,14 +754,19 @@ fn a_formula_of_a_python_product_names_it_by_its_keg() {
     }
 }
 
-/// The `hermes-agent` formula numbers its releases itself, so its keg's version
-/// is not Hermes's, with or without a revision. The `aider` formula's is Aider's.
+/// Old `hermes-agent` kegs used separate release numbering, with or without
+/// a revision. The `aider` formula's version is Aider's.
 #[test]
 fn a_formula_with_its_own_numbering_gives_no_version() {
     for (command, target, version) in [
         (
             "hermes",
             "/opt/homebrew/Cellar/hermes-agent/0.22.4/bin/hermes",
+            None,
+        ),
+        (
+            "hermes",
+            "/opt/homebrew/Cellar/hermes-agent/1.1.2/bin/hermes",
             None,
         ),
         (
@@ -1099,38 +1104,55 @@ fn an_inventory_reads_its_products_and_stale_installs() {
 
 #[test]
 fn install_keys_follow_the_package_keg_or_winget_directory() {
-    let key = |target: &str, family| {
+    let key = |command: &str, target: &str, family| {
         install_key(
             &PathMatch {
                 target: Some(target.to_owned()),
-                ..program("x", "/p", None)
+                ..program(command, "/p", None)
             },
             family,
         )
     };
     assert_eq!(
-        key("/a/node_modules/@s/n/bin/x.js", OsFamily::Posix),
+        key("x", "/a/node_modules/@s/n/bin/x.js", OsFamily::Posix),
         "/a/node_modules/@s/n"
     );
     assert_eq!(
-        key("/a/node_modules/n/x.js", OsFamily::Posix),
+        key("x", "/a/node_modules/n/x.js", OsFamily::Posix),
         "/a/node_modules/n"
     );
     assert_eq!(
-        key("/opt/homebrew/Cellar/omp/3.1.0/bin/omp", OsFamily::Posix),
+        key(
+            "omp",
+            "/opt/homebrew/Cellar/omp/3.1.0/bin/omp",
+            OsFamily::Posix
+        ),
         "/opt/homebrew/Cellar/omp/3.1.0"
+    );
+    // A helper keeps its own key, even in the product's keg.
+    assert_eq!(
+        key(
+            "omp",
+            "/opt/homebrew/Cellar/omp/3.1.0/bin/helper",
+            OsFamily::Posix
+        ),
+        "/opt/homebrew/Cellar/omp/3.1.0/bin/helper"
     );
     // A directory that only shares the name is not a keg.
     assert_eq!(
-        key("/srv/Cellar/a/b/c", OsFamily::Posix),
+        key("x", "/srv/Cellar/a/b/c", OsFamily::Posix),
         "/srv/Cellar/a/b/c"
     );
     assert_eq!(
-        key(r"C:\x\WinGet\Packages\A.B_src\bin\a.exe", OsFamily::Windows),
+        key(
+            "x",
+            r"C:\x\WinGet\Packages\A.B_src\bin\a.exe",
+            OsFamily::Windows
+        ),
         "c:/x/winget/packages/a.b_src"
     );
     assert_eq!(
-        key(r"C:\packages\bin\a.exe", OsFamily::Windows),
+        key("x", r"C:\packages\bin\a.exe", OsFamily::Windows),
         "c:/packages/bin/a.exe"
     );
 }
@@ -1546,4 +1568,154 @@ fn only_a_package_between_two_node_modules_is_nesting() {
     ] {
         assert!(!nested_package(store), "{store}");
     }
+}
+
+/// A command-name link to a package helper proves no product, and must not
+/// borrow a real command's identity through package grouping in either order.
+fn assert_homebrew_helper(
+    command: &str,
+    product: AgentProduct,
+    root: &str,
+    real: &str,
+    helper: &str,
+) {
+    let real = link(
+        command,
+        &format!("/opt/homebrew/bin/{command}"),
+        &format!("{root}/{real}"),
+        EntryKind::Native,
+    );
+    let helper = link(
+        command,
+        &format!("/usr/local/bin/{command}"),
+        &format!("{root}/{helper}"),
+        EntryKind::Native,
+    );
+    let alone = resolve(std::slice::from_ref(&helper), &[], OsFamily::Posix);
+    assert_eq!(alone[0].identity.product(), None, "{command}");
+    for pair in [
+        [helper.clone(), real.clone()],
+        [real.clone(), helper.clone()],
+    ] {
+        let installs = resolve(&pair, &[], OsFamily::Posix);
+        assert_eq!(installs.len(), 2, "{command}");
+        let unconfirmed = installs
+            .iter()
+            .find(|i| i.paths.contains(&helper.path))
+            .unwrap();
+        assert_eq!(unconfirmed.identity.product(), None, "{command}");
+        let confirmed = installs
+            .iter()
+            .find(|i| i.paths.contains(&real.path))
+            .unwrap();
+        assert_eq!(confirmed.identity.product(), Some(product), "{command}");
+    }
+}
+
+#[test]
+fn homebrew_aider_helpers_stay_unconfirmed() {
+    assert_homebrew_helper(
+        "aider",
+        AgentProduct::Aider,
+        "/opt/homebrew/Cellar/aider/0.86.2_2",
+        "libexec/bin/aider",
+        "libexec/bin/litellm",
+    );
+}
+
+#[test]
+fn homebrew_hermes_helpers_stay_unconfirmed() {
+    assert_homebrew_helper(
+        "hermes",
+        AgentProduct::HermesAgent,
+        "/opt/homebrew/Cellar/hermes-agent/0.22.4_1",
+        "libexec/bin/hermes",
+        "libexec/bin/hermes-acp",
+    );
+}
+
+#[test]
+fn homebrew_cursor_helpers_stay_unconfirmed() {
+    assert_homebrew_helper(
+        "agent",
+        AgentProduct::CursorCli,
+        "/opt/homebrew/Caskroom/cursor-cli/2026.12.23-045d656",
+        "dist-package/cursor-agent",
+        "dist-package/node",
+    );
+}
+
+#[test]
+fn homebrew_node_package_helpers_stay_unconfirmed() {
+    assert_homebrew_helper(
+        "gemini",
+        AgentProduct::GeminiCli,
+        "/opt/homebrew/Cellar/gemini-cli/0.74.0",
+        "libexec/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+        "libexec/lib/node_modules/@google/gemini-cli/helper.js",
+    );
+}
+
+#[test]
+fn cursor_homebrew_aliases_to_one_launcher_are_one_install() {
+    let target = "/opt/homebrew/Caskroom/cursor-cli/2026.12.23-045d656/dist-package/cursor-agent";
+    let matches: Vec<_> = ["agent", "cursor-agent"]
+        .into_iter()
+        .map(|command| {
+            link(
+                command,
+                &format!("/opt/homebrew/bin/{command}"),
+                target,
+                EntryKind::Native,
+            )
+        })
+        .collect();
+    let installs = resolve(&matches, &[], OsFamily::Posix);
+    assert_eq!(installs.len(), 1);
+    assert_eq!(installs[0].paths.len(), 2);
+    assert_eq!(
+        installs[0].identity.product(),
+        Some(AgentProduct::CursorCli)
+    );
+}
+
+#[test]
+fn homebrew_version_folders_must_be_real_components() {
+    for version in ["", ".", ".."] {
+        assert!(!homebrew_file(
+            AgentProduct::CursorCli,
+            &format!("/opt/homebrew/Caskroom/cursor-cli/{version}/dist-package/index.js"),
+            "dist-package/index.js"
+        ));
+        assert_eq!(
+            homebrew_program(&format!("/opt/homebrew/Cellar/aider/{version}/bin/aider")),
+            None
+        );
+    }
+}
+
+/// A formula can point at a catalog Node entry point with a different name,
+/// even when the host check could not identify its interpreter.
+#[test]
+fn homebrew_node_entry_point_needs_no_known_runner() {
+    let mut found = link(
+        "gemini",
+        "/opt/homebrew/bin/gemini",
+        "/opt/homebrew/Cellar/gemini-cli/0.74.0/libexec/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+        EntryKind::Script,
+    );
+    found.runner = None;
+    let installs = resolve(&[found], &[], OsFamily::Posix);
+    assert_eq!(
+        installs[0].identity,
+        confirmed(AgentProduct::GeminiCli, Evidence::InstallPath)
+    );
+    assert_eq!(
+        installs[0].source,
+        Fact::Known(InstallSource::HomebrewFormula("gemini-cli"))
+    );
+    assert_eq!(
+        installs[0].version,
+        versioned("0.74.0", VersionFrom::InstallPath)
+    );
 }

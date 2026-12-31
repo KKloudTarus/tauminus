@@ -678,7 +678,7 @@ fn in_node_keg(target: &str) -> bool {
 
 /// The product whose catalog Homebrew formula or cask, or `WinGet` package,
 /// holds `target`, among `names`. A Homebrew version comes from the keg or
-/// cask directory, unless the formula numbers its releases itself.
+/// cask directory, unless the formula has used separate release numbering.
 fn install_path(
     target: &str,
     names: &[AgentProduct],
@@ -689,9 +689,11 @@ fn install_path(
             product.profile().installs.iter().find_map(|install| {
                 let version = match install.source {
                     InstallSource::HomebrewFormula(name) => {
+                        brew_command(product, target).then_some(())?;
                         keg_version(brew(target, "Cellar", name)?.0)
                     }
                     InstallSource::HomebrewCask(name) => {
+                        brew_command(product, target).then_some(())?;
                         keg_version(brew(target, "Caskroom", name)?.0)
                     }
                     InstallSource::WinGet(id) => winget(target, id).then_some(None)?,
@@ -712,6 +714,19 @@ fn install_path(
         Ok([one]) => Some(one),
         Err(_) => None,
     }
+}
+
+/// A command the product allows, rather than a helper beside it in a keg.
+fn brew_command(product: AgentProduct, target: &str) -> bool {
+    let command = target.rsplit('/').next().unwrap_or_default();
+    let profile = product.profile();
+    profile.aliases.iter().any(|alias| alias.command == command)
+        || profile
+            .entry_points
+            .known()
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| entry.matches(target))
 }
 
 /// The product whose command the program at `path` is, when it lies in the
@@ -769,7 +784,11 @@ fn brew<'a>(target: &'a str, room: &str, name: &str) -> Option<(&'a str, &'a str
     })?;
     let mut parts = rest.splitn(3, '/');
     (parts.next()? == short).then_some(())?;
-    Some((parts.next()?, parts.next()?))
+    let version = parts.next()?;
+    if matches!(version, "" | "." | "..") {
+        return None;
+    }
+    Some((version, parts.next()?))
 }
 
 /// A keg or cask directory's version, when it is a plain one.
@@ -867,6 +886,15 @@ fn install_key(found: &PathMatch, family: OsFamily) -> String {
     // How many components after the marker name the installation.
     let root = |at: usize, depth: usize| (parts.len() > at + depth).then_some(at + depth);
     let brewed = BREW_PREFIXES.iter().any(|p| normal_target.starts_with(p));
+    // Check before npm grouping too: a formula may keep its package and
+    // helpers in node_modules. Each target must be a product command.
+    if brewed
+        && in_brew_room(target)
+        && !in_node_keg(target)
+        && !candidates(&found.command).any(|candidate| brew_command(candidate.product, target))
+    {
+        return normal_target;
+    }
     let cut = if let Some(at) = parts.iter().rposition(|p| *p == "node_modules") {
         // `node_modules/<name>` or `node_modules/@<scope>/<name>`.
         let scoped = parts.get(at + 1).is_some_and(|p| p.starts_with('@'));

@@ -662,8 +662,23 @@ script of that name that Python runs too, as the `aider` and `hermes-agent`
 formulas have in their kegs. The command of the `cursor-cli` cask is a shell
 script that execs the Node beside it, so Cursor CLI is told by that Node and the
 script it runs, each at its own path in the cask
-(`agent_inventory::homebrew_file`). Another Node with the script's path among
-its arguments may have it as the value of an option, and is not Cursor CLI.
+(`agent_inventory::homebrew_file`). Before the script operand, only the
+launcher's valueless `--disable-sigusr1` and `--use-system-ca` switches are
+accepted. Evaluation, report options and `--check` are rejected by this
+recognition rule, even with the cask's own Node. This restriction is local
+to the Homebrew launcher.
+
+The inventory checks each Homebrew target against the product's commands or
+catalog entry points before confirming it or grouping it by package. A link
+to `litellm`, `hermes-acp` or the cask's Node stays unconfirmed, including
+beside a real command. Cursor's `agent` and `cursor-agent` links to the same
+launcher remain one install. A version folder must be a nonempty component
+other than `.` or `..`.
+
+Hermes's formula used separate numbering through `0.22.4_1`, measured on
+2026-12-28. Homebrew switched to upstream `1.1.2` with `version_scheme 1` on
+2026-12-29. Inventory still leaves the product version unknown for this
+formula so old `0.22.4` kegs are not reported as Hermes product versions.
 
 Installed another way than with Homebrew, the same products are found on macOS as
 on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
