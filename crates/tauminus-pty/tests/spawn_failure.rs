@@ -19,6 +19,9 @@ const PLACEHOLDERS: [&str; 3] = [
     "CREDENTIAL-PLACEHOLDER",
 ];
 
+/// A variable with a value nothing else has.
+const VARIABLE: (&str, &str) = ("TAUMINUS_TEST_TOKEN", "ENVIRONMENT-PLACEHOLDER");
+
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Records;
@@ -62,6 +65,13 @@ fn failed(args: Vec<String>) -> String {
 
 #[test]
 fn a_program_that_does_not_start_leaves_its_command_line_out() {
+    // Only a process started with the variable has it from the beginning.
+    if std::env::var_os(VARIABLE.0).is_none() {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        let status = again.env(VARIABLE.0, VARIABLE.1).status().unwrap();
+        assert!(status.success());
+        return;
+    }
     log::set_logger(&Records).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     let missing = failed(PLACEHOLDERS.map(str::to_owned).to_vec());
@@ -78,9 +88,11 @@ fn a_program_that_does_not_start_leaves_its_command_line_out() {
     // The environment it starts from, which on Windows comes from the
     // registry, is logged by name alone: a value can be a token. A failure
     // names the variable and never prints its value.
-    for (name, value) in std::env::vars() {
+    assert!(logged.iter().all(|text| !text.contains(VARIABLE.1)));
+    for (name, value) in std::env::vars_os() {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
         let long = value.chars().count() >= 8 && !name.eq_ignore_ascii_case(&value);
-        let shown = long && logged.iter().any(|text| text.contains(&value));
+        let shown = long && logged.iter().any(|text| text.contains(&*value));
         assert!(!shown, "a log record holds the value of {name}");
     }
 }
