@@ -573,7 +573,10 @@ async fn a_session_that_ends_keeps_its_running_command_without_a_status() {
     send(&events, &command("tail -f log")).await;
     send(&events, b"partial").await;
     events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     wait_for(|| h.finished(id) == 1).await;

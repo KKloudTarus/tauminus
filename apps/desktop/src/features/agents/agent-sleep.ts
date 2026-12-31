@@ -89,9 +89,16 @@ export class AgentSleep {
         );
       }
       if (terminal.sleeping) {
-        if (terminal.watched && terminal.lostConversation) this.#resume(terminal, pane);
+        if (
+          terminal.sleepEnded &&
+          !terminal.unreadRecovery &&
+          terminal.watched &&
+          terminal.lostConversation
+        )
+          this.#resume(terminal, pane);
         return;
       }
+      if (terminal.unreadRecovery) return;
       if (afterMs === undefined) {
         this.#seen.delete(terminal);
         return;
@@ -148,11 +155,16 @@ export class AgentSleep {
 
   /** Opening the pane resumes its conversation in the same place, once. */
   #resume(terminal: TerminalController, pane: PaneId): void {
-    if (this.#resuming.has(terminal)) return;
+    if (this.#resuming.has(terminal) || terminal.unreadRecovery) return;
     this.#resuming.add(terminal);
     // Not during the layout notification that showed the pane.
     queueMicrotask(() => {
-      if (!this.#disposed && this.#app.workspace.terminal(pane) === terminal) {
+      if (
+        !this.#disposed &&
+        terminal.sleepEnded &&
+        !terminal.unreadRecovery &&
+        this.#app.workspace.terminal(pane) === terminal
+      ) {
         resumeLostPane(this.#app, pane);
       }
     });

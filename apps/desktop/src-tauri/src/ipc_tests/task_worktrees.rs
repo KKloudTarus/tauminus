@@ -10,8 +10,8 @@ use tauminus_app::ports::{
     BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, HostExec,
     PinnedFile, ProjectStore,
 };
-use tauminus_app::{HostBook, Projects};
-use tauminus_domain::{HostRef, ProjectId};
+use tauminus_app::{AgentWorktree, HostBook, Projects, TaskWorktreeError};
+use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
 use tauminus_pty::{LocalHost, LocalProjectFs};
 use tauminus_store::{JsonHostStore, JsonProjectStore};
 use tauri::Manager;
@@ -743,6 +743,7 @@ fn reviewed_task_conflict_stages_only_the_approved_saved_file() {
 )]
 fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() {
     let f = RemovalFixture::new("task-setup-consent");
+    run_test_git(&f.root, &["config", "branch.autoSetupMerge", "always"]);
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
     let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join(git_name))
@@ -804,17 +805,71 @@ fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() 
     );
     let result = create("prepared", &first).unwrap();
     assert!(result[1].is_null(), "{result}");
+    assert_eq!(
+        git_text(
+            &f.root,
+            &["rev-parse", "--abbrev-ref", "task/prepared@{upstream}"]
+        ),
+        "main"
+    );
     assert!(
         Path::new(result[0]["path"].as_str().unwrap())
             .join("setup-marker.txt")
             .is_file()
     );
     assert!(!f.root.join("setup-marker.txt").exists());
+    run_test_git(&f.root, &["branch", "source"]);
+    run_test_git(&f.root, &["branch", "--set-upstream-to=source", "main"]);
+    run_test_git(&f.root, &["config", "branch.autoSetupMerge", "inherit"]);
+    let inherited = create("inherited", &preview()).unwrap();
+    assert!(inherited[1].is_null(), "{inherited}");
+    assert_eq!(
+        git_text(
+            &f.root,
+            &["rev-parse", "--abbrev-ref", "task/inherited@{upstream}"]
+        ),
+        "source"
+    );
+    assert!(
+        Path::new(inherited[0]["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .is_file()
+    );
     assert!(
         !Path::new(f.tree["path"].as_str().unwrap())
             .join("setup-marker.txt")
             .exists()
     );
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    run_test_git(
+        &f.root,
+        &["update-ref", "-d", "refs/remotes/origin/feature"],
+    );
+    let pruned = create("pruned", &preview()).unwrap();
+    assert!(pruned[1].is_null(), "{pruned}");
+    assert!(
+        Path::new(pruned[0]["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .is_file()
+    );
+    assert_inherited_matches_git(&f, "pruned");
+    run_test_git(&f.root, &["fetch", "origin"]);
+    tracking_cases(&f.root, |name| {
+        let result = create(name, &preview()).unwrap();
+        assert!(result[1].is_null(), "{result}");
+        assert!(
+            Path::new(result[0]["path"].as_str().unwrap())
+                .join("setup-marker.txt")
+                .is_file()
+        );
+        assert_inherited_matches_git(&f, name);
+    });
     set(&json!([
         executable,
         "rev-parse",
@@ -1667,7 +1722,7 @@ fn project_task_worktree_removal_leaves_a_switched_branch_at_its_original_path()
     gate.release.notify_one();
     let result = tauri::async_runtime::block_on(operation).unwrap();
     assert!(
-        matches!(result, Err(tauminus_app::TaskWorktreeError::Selection)),
+        matches!(result, Err(TaskWorktreeError::Selection)),
         "{result:?}"
     );
     assert_eq!(
@@ -1839,9 +1894,7 @@ fn project_task_worktree_removal_refuses_changes_hidden_by_index_flags() {
     }
 }
 
-type RemovalOperation = tauri::async_runtime::JoinHandle<
-    Result<tauminus_domain::HostPath, tauminus_app::TaskWorktreeError>,
->;
+type RemovalOperation = tauri::async_runtime::JoinHandle<Result<HostPath, TaskWorktreeError>>;
 
 impl RemovalFixture {
     fn new(label: &str) -> Self {
@@ -2480,4 +2533,730 @@ fn a_saved_plain_folder_cannot_create_worktrees_of_its_enclosing_repository() {
     .unwrap_err();
     assert_eq!(run_test_git(&outer, &["branch", "--list", "task/new"]), b"");
     assert!(!outer.join("notes-task-new").exists());
+}
+
+type Fault = Box<dyn FnMut(&ExecRequest) -> Option<Result<ExecOutput, ExecError>> + Send>;
+
+#[derive(Clone)]
+struct FaultyGit {
+    local: Arc<LocalHost>,
+    fault: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+impl HostExec for FaultyGit {
+    fn run<'a>(
+        &'a self,
+        host: &'a HostRef,
+        request: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecOutput, ExecError>> {
+        self.local.run(host, request)
+    }
+
+    fn bind<'a>(
+        &'a self,
+        host: &'a HostRef,
+        live_only: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn BoundHostExec>, ExecError>> {
+        Box::pin(async move {
+            Ok(Arc::new(FaultyCheckout {
+                inner: self.local.bind(host, live_only).await?,
+                fault: Arc::clone(&self.fault),
+            }) as Arc<dyn BoundHostExec>)
+        })
+    }
+}
+
+struct FaultyCheckout {
+    inner: Arc<dyn BoundHostExec>,
+    fault: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+impl BoundHostExec for FaultyCheckout {
+    fn dir_identity<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
+        self.inner.dir_identity(path)
+    }
+
+    fn inspect_file<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<PinnedFile>, ExecError>> {
+        self.inner.inspect_file(path)
+    }
+
+    fn path_absent<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.path_absent(path)
+    }
+
+    fn default_git_ignore(&self) -> BoxFuture<'_, Result<Option<String>, ExecError>> {
+        self.inner.default_git_ignore()
+    }
+
+    fn run_cancellable(
+        &self,
+        request: ExecRequest,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        let answer = self
+            .fault
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|fault| fault(&request));
+        match answer {
+            Some(answer) => Box::pin(async move { answer }),
+            None => self.inner.run_cancellable(request, cancel),
+        }
+    }
+}
+
+fn has_words(request: &ExecRequest, words: &[&str]) -> bool {
+    request.argv.windows(words.len()).any(|at| at == words)
+}
+
+fn git_now(folder: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+fn git_text(folder: &Path, args: &[&str]) -> String {
+    String::from_utf8(run_test_git(folder, args))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn host_path(path: &Path) -> HostPath {
+    let family = if cfg!(windows) {
+        OsFamily::Windows
+    } else {
+        OsFamily::Posix
+    };
+    HostPath::parse(family, path.to_str().unwrap()).unwrap()
+}
+
+fn create_in(
+    projects: &Projects,
+    folder: &Path,
+    name: Option<&str>,
+) -> Result<AgentWorktree, TaskWorktreeError> {
+    tauri::async_runtime::block_on(projects.create_agent_worktree(
+        &host_path(folder),
+        name,
+        "1a2b3c4d",
+    ))
+}
+
+struct AgentFixture {
+    app: tauri::App<tauri::test::MockRuntime>,
+    scratch: super::Scratch,
+    root: std::path::PathBuf,
+    projects: Projects,
+    fault: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+impl AgentFixture {
+    fn new(label: &str) -> Self {
+        let (app, scratch) = app(label);
+        let root = scratch.0.join("dự án của tôi").join("cửa hàng shop");
+        init_test_git(&root);
+        std::fs::write(root.join(".gitignore"), b".env\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), b"base").unwrap();
+        run_test_git(&root, &["add", ".gitignore", "tracked.txt"]);
+        run_test_git(&root, &["commit", "-m", "fixture"]);
+        call(&app, "project_add", json!({"input":{"path": root}})).unwrap();
+        let fault = Arc::new(std::sync::Mutex::new(None));
+        let local = Arc::new(LocalHost::new());
+        let exec = Arc::new(FaultyGit {
+            local: Arc::clone(&local),
+            fault: Arc::clone(&fault),
+        });
+        let projects =
+            tauri::async_runtime::block_on(window(&scratch.0.join("config"), local, exec));
+        Self {
+            app,
+            scratch,
+            root,
+            projects,
+            fault,
+        }
+    }
+
+    fn create(&self, name: &str) -> AgentWorktree {
+        create_in(&self.projects, &self.root, Some(name)).unwrap()
+    }
+
+    fn break_git(
+        &self,
+        fault: impl FnMut(&ExecRequest) -> Option<Result<ExecOutput, ExecError>> + Send + 'static,
+    ) {
+        *self.fault.lock().unwrap() = Some(Box::new(fault));
+    }
+
+    fn mend_git(&self) {
+        *self.fault.lock().unwrap() = None;
+    }
+
+    fn task_branches(&self) -> String {
+        git_text(
+            &self.root,
+            &["branch", "--list", "--format=%(refname:short)", "task/*"],
+        )
+    }
+}
+
+#[test]
+fn agent_worktree_starts_at_the_callers_commit_from_a_subfolder_of_another_checkout() {
+    let f = AgentFixture::new("agent-worktree-create");
+    let other = f.scratch.0.join("another checkout");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "side", other.to_str().unwrap()],
+    );
+    std::fs::write(other.join("tracked.txt"), b"side commit").unwrap();
+    run_test_git(&other, &["commit", "-am", "side"]);
+    let commit = git_text(&other, &["rev-parse", "HEAD"]);
+    assert_ne!(commit, git_text(&f.root, &["rev-parse", "HEAD"]));
+
+    for folder in [&other, &f.root] {
+        std::fs::write(folder.join("tracked.txt"), b"not committed").unwrap();
+        std::fs::write(folder.join("untracked.txt"), b"not committed").unwrap();
+    }
+    let setup = if cfg!(windows) {
+        r#"["C:\\Windows\\System32\\cmd.exe","/c","echo ran > setup-ran"]"#
+    } else {
+        r#"["/bin/sh","-c","echo ran > setup-ran"]"#
+    };
+    run_test_git(
+        &f.root,
+        &["config", "--local", "tauminus.worktreeSetup", setup],
+    );
+    let folder = other.join("sub").join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let made = create_in(&f.projects, &folder, Some("cart")).unwrap();
+
+    let path = f.root.with_file_name("cửa hàng shop-task-cart");
+    assert_eq!(Path::new(made.tree.path.as_str()), path);
+    assert_eq!(made.tree.branch, "task/cart");
+    assert_eq!(made.base, commit);
+    assert!(made.tree.identity.is_some());
+    assert_eq!(git_text(&path, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(git_text(&path, &["branch", "--show-current"]), "task/cart");
+    assert_eq!(
+        std::fs::read(path.join("tracked.txt")).unwrap(),
+        b"side commit"
+    );
+    assert!(!path.join("untracked.txt").exists());
+    assert!(!path.join("setup-ran").exists());
+    let listed = call(
+        &f.app,
+        "project_task_worktrees",
+        json!({"id": made.project.as_str()}),
+    )
+    .unwrap();
+    assert_eq!(listed[0]["branch"], "task/cart", "{listed}");
+
+    // Git may spell the repository unlike the saved list: the directory is what counts.
+    let link = f.scratch.0.join("link");
+    link_folder(&f.root, &link);
+    let asked = host_path(&f.root).as_str().to_owned();
+    let spelled = format!("{}\n", link.join(".git").display()).into_bytes();
+    f.break_git(move |request| {
+        (has_words(request, &["-C", &asked])
+            && has_words(request, &["--git-common-dir"])
+            && !has_words(request, &["--absolute-git-dir"]))
+        .then(|| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: spelled.clone(),
+                stderr: Vec::new(),
+                truncated: false,
+                stopped_at_cap: false,
+                post_pin_error: None,
+            })
+        })
+    });
+    let again = create_in(&f.projects, &folder, Some("linked")).unwrap();
+    assert_eq!(again.project, made.project);
+    f.mend_git();
+
+    #[cfg(windows)]
+    {
+        let shouted = folder.to_str().unwrap().to_ascii_uppercase();
+        let again = create_in(&f.projects, Path::new(&shouted), Some("shouted")).unwrap();
+        assert_eq!((again.project, again.base), (made.project, made.base));
+    }
+}
+
+/// Another path to `target`: a junction on Windows, which needs no extra rights.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn agent_worktree_names_default_to_the_token_digits_and_are_never_reused() {
+    let f = AgentFixture::new("agent-worktree-names");
+    let made = create_in(&f.projects, &f.root, None).unwrap();
+    assert_eq!(made.tree.branch, "task/1a2b3c4d");
+    assert_eq!(
+        Path::new(made.tree.path.as_str()),
+        f.root.with_file_name("cửa hàng shop-task-1a2b3c4d")
+    );
+
+    let cart = f.create("cart");
+    let path = Path::new(cart.tree.path.as_str());
+    std::fs::write(path.join("kept.txt"), b"first").unwrap();
+    let again = create_in(&f.projects, &f.root, Some("cart")).unwrap_err();
+    assert!(matches!(again, TaskWorktreeError::Occupied), "{again:?}");
+    assert_eq!(std::fs::read(path.join("kept.txt")).unwrap(), b"first");
+
+    run_test_git(&f.root, &["branch", "task/old"]);
+    let taken = create_in(&f.projects, &f.root, Some("old")).unwrap_err();
+    assert!(
+        matches!(taken, TaskWorktreeError::BranchExists),
+        "{taken:?}"
+    );
+    assert!(!f.root.with_file_name("cửa hàng shop-task-old").exists());
+
+    let long = "a".repeat(65);
+    for name in ["", "-x", "a b", "../x", "é", long.as_str()] {
+        let refused = create_in(&f.projects, &f.root, Some(name)).unwrap_err();
+        assert!(
+            matches!(refused, TaskWorktreeError::Name),
+            "{name:?}: {refused:?}"
+        );
+    }
+    assert_eq!(f.task_branches(), "task/1a2b3c4d\ntask/cart\ntask/old");
+}
+
+#[test]
+fn agent_worktree_needs_exactly_one_saved_project_of_the_folders_repository() {
+    let f = AgentFixture::new("agent-worktree-project");
+    let unsaved = f.scratch.0.join("unsaved");
+    init_test_git(&unsaved);
+    run_test_git(&unsaved, &["commit", "--allow-empty", "-m", "fixture"]);
+    let plain = f.scratch.0.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    for folder in [&unsaved, &plain] {
+        let refused = create_in(&f.projects, folder, Some("none")).unwrap_err();
+        assert!(
+            matches!(refused, TaskWorktreeError::NoProject),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("No saved project"));
+    }
+    assert_eq!(
+        git_text(&unsaved, &["branch", "--list", "task/none"]),
+        String::new()
+    );
+
+    let inside = f.root.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    call(&f.app, "project_add", json!({"input":{"path": inside}})).unwrap();
+    let other = f.scratch.0.join("other");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "side", other.to_str().unwrap()],
+    );
+    create_in(&f.projects, &other, Some("one")).unwrap();
+
+    call(&f.app, "project_add", json!({"input":{"path": other}})).unwrap();
+    for folder in [&f.root, &other] {
+        let refused = create_in(&f.projects, folder, Some("two")).unwrap_err();
+        assert!(
+            matches!(refused, TaskWorktreeError::SeveralProjects),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("Several saved projects"));
+    }
+    assert_eq!(f.task_branches(), "task/one");
+}
+
+#[test]
+fn agent_worktree_starts_only_at_a_commit_git_names_in_full() {
+    let f = AgentFixture::new("agent-worktree-commit");
+    let head = git_text(&f.root, &["rev-parse", "HEAD"]);
+    for printed in [
+        "--force".to_owned(),
+        "HEAD".to_owned(),
+        head[..39].to_owned(),
+        format!("{head}0"),
+    ] {
+        let answer = format!("{printed}\n").into_bytes();
+        f.break_git(move |request| {
+            has_words(request, &["--verify", "HEAD^{commit}"]).then(|| {
+                Ok(ExecOutput {
+                    code: Some(0),
+                    stdout: answer.clone(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                    stopped_at_cap: false,
+                    post_pin_error: None,
+                })
+            })
+        });
+        let refused = create_in(&f.projects, &f.root, Some("cart")).unwrap_err();
+        assert!(
+            matches!(refused, TaskWorktreeError::Create),
+            "{printed}: {refused:?}"
+        );
+    }
+    f.mend_git();
+    run_test_git(&f.root, &["switch", "--orphan", "unborn"]);
+    let refused = create_in(&f.projects, &f.root, Some("cart")).unwrap_err();
+    assert!(matches!(refused, TaskWorktreeError::Create), "{refused:?}");
+    assert_eq!(f.task_branches(), "");
+}
+
+fn second_repo_url(parent: &Path) -> String {
+    let repo = parent.join("second-origin");
+    init_test_git(&repo);
+    std::fs::write(repo.join("tracked.txt"), b"second").unwrap();
+    run_test_git(&repo, &["add", "tracked.txt"]);
+    run_test_git(&repo, &["commit", "-m", "second"]);
+    run_test_git(&repo, &["branch", "feature"]);
+    let text = repo.to_string_lossy().replace('\\', "/");
+    format!("file:///{}", text.trim_start_matches('/'))
+}
+
+fn tracking_cases(root: &Path, check: impl Fn(&str)) {
+    for source in ["origin/feature", "source"] {
+        run_test_git(
+            root,
+            &["branch", &format!("--set-upstream-to={source}"), "main"],
+        );
+        for mode in ["always", "inherit"] {
+            run_test_git(root, &["config", "branch.autoSetupMerge", mode]);
+            for rebase in ["always", "local", "remote"] {
+                run_test_git(root, &["config", "branch.autoSetupRebase", rebase]);
+                check(&format!("{}-{mode}-{rebase}", source.replace('/', "-")));
+            }
+        }
+    }
+}
+
+fn assert_inherited_matches_git(f: &RemovalFixture, name: &str) {
+    let other_branch = format!("ref-{name}");
+    let reference = f.scratch.0.join(format!("reference-{name}"));
+    run_test_git(
+        &f.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &other_branch,
+            "--",
+            reference.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let settings = |branch: &str| {
+        let pattern = format!(r"^branch\.{branch}\.");
+        let prefix = format!("branch.{branch}.");
+        git_text(&f.root, &["config", "--get-regexp", &pattern])
+            .lines()
+            .map(|line| line.strip_prefix(&prefix).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expected = settings(&other_branch);
+    assert!(!expected.is_empty(), "{name}: Git wrote no settings");
+    assert_eq!(settings(&format!("task/{name}")), expected, "{name}");
+}
+
+#[test]
+fn ordinary_task_worktrees_follow_always_and_inherit() {
+    let f = RemovalFixture::new("task-tracking");
+    run_test_git(&f.root, &["branch", "source"]);
+    run_test_git(&f.root, &["branch", "--set-upstream-to=source", "main"]);
+    for (mode, upstream) in [("always", "main"), ("inherit", "source")] {
+        run_test_git(&f.root, &["config", "branch.autoSetupMerge", mode]);
+        let tree = call(
+            &f.app,
+            "project_create_worktree",
+            json!({"id":f.project["id"], "expectedPath":f.project["path"], "name":mode}),
+        )
+        .unwrap();
+        let path = Path::new(tree["path"].as_str().unwrap());
+        assert_eq!(
+            git_text(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            upstream
+        );
+    }
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    run_test_git(&f.root, &["config", "branch.autoSetupMerge", "inherit"]);
+    run_test_git(&f.root, &["config", "branch.autoSetupRebase", "never"]);
+    let create = |name: &str| {
+        call(
+            &f.app,
+            "project_create_worktree",
+            json!({"id":f.project["id"], "expectedPath":f.project["path"], "name":name}),
+        )
+        .unwrap()
+    };
+    create("a");
+    assert_inherited_matches_git(&f, "a");
+    run_test_git(
+        &f.root,
+        &["update-ref", "-d", "refs/remotes/origin/feature"],
+    );
+    for (setting, value) in [("remote", "gone"), ("merge", "refs/heads/gone")] {
+        let key = format!("branch.task/b.{setting}");
+        run_test_git(&f.root, &["config", &key, value]);
+    }
+    create("b");
+    assert_inherited_matches_git(&f, "b");
+    run_test_git(&f.root, &["remote", "remove", "origin"]);
+    run_test_git(
+        &f.root,
+        &["config", "--replace-all", "branch.main.remote", &origin],
+    );
+    run_test_git(
+        &f.root,
+        &[
+            "config",
+            "--replace-all",
+            "branch.main.merge",
+            "refs/heads/feature",
+        ],
+    );
+    run_test_git(
+        &f.root,
+        &["config", "--add", "branch.main.merge", "refs/heads/second"],
+    );
+    create("c");
+    assert_inherited_matches_git(&f, "c");
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(&f.root, &["config", "--unset-all", "branch.main.merge"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    tracking_cases(&f.root, |name| {
+        create(name);
+        assert_inherited_matches_git(&f, name);
+    });
+}
+
+#[test]
+fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
+    let f = AgentFixture::new("agent-no-tracking");
+    run_test_git(&f.root, &["branch", "source"]);
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    tracking_cases(&f.root, |name| {
+        let made = f.create(name);
+        let args = [
+            "branch",
+            "--list",
+            "--format=%(upstream)",
+            &made.tree.branch,
+        ];
+        assert_eq!(git_text(&f.root, &args), "");
+    });
+    run_test_git(&f.root, &["config", "branch.task/cart.remote", "."]);
+    run_test_git(
+        &f.root,
+        &["config", "branch.task/cart.merge", "refs/heads/main"],
+    );
+    let refused = create_in(&f.projects, &f.root, Some("cart")).unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        message.contains("branch.task/cart") && message.contains("Remove"),
+        "{message}"
+    );
+    assert!(!f.root.with_file_name("cửa hàng shop-task-cart").exists());
+    assert_eq!(git_text(&f.root, &["branch", "--list", "task/cart"]), "");
+    assert_eq!(
+        git_text(&f.root, &["config", "branch.task/cart.merge"]),
+        "refs/heads/main"
+    );
+}
+
+fn older_clone(f: &AgentFixture) -> std::path::PathBuf {
+    run_test_git(&f.root, &["commit", "--allow-empty", "-m", "newer"]);
+    let clone = f.scratch.0.join("clone");
+    run_test_git(&f.root, &["clone", "--quiet", ".", clone.to_str().unwrap()]);
+    run_test_git(&clone, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    run_test_git(&clone, &["branch", "side"]);
+    clone
+}
+
+// Windows refuses to overwrite a hidden .git file in place.
+fn replace_file(path: &Path, contents: &str) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+fn unlink_folder(link: &Path) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
+    let f = AgentFixture::new("agent-worktree-caller");
+    let clone = older_clone(&f);
+    let other = f.scratch.0.join("other");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "side", other.to_str().unwrap()],
+    );
+    let head = git_text(&other, &["rev-parse", "HEAD"]);
+    let link = f.scratch.0.join("via");
+    link_folder(&other, &link);
+
+    for at in ["HEAD^{commit}", "add"] {
+        let (link_now, elsewhere) = (link.clone(), clone.clone());
+        f.break_git(move |request| {
+            if has_words(request, &[at]) {
+                unlink_folder(&link_now);
+                link_folder(&elsewhere, &link_now);
+            }
+            None
+        });
+        let refused = create_in(&f.projects, &link, Some("moved"));
+        assert!(refused.is_err(), "{at}: {refused:?}");
+        unlink_folder(&link);
+        link_folder(&other, &link);
+    }
+
+    let admin = git_text(&other, &["rev-parse", "--absolute-git-dir"]);
+    let commondir = Path::new(&admin).join("commondir");
+    let original = std::fs::read_to_string(&commondir).unwrap();
+    let (file, restored) = (commondir.clone(), original.clone());
+    let elsewhere = format!("{}\n", clone.join(".git").display());
+    f.break_git(move |request| {
+        if has_words(request, &["HEAD^{commit}"]) {
+            replace_file(&file, &elsewhere);
+        } else if has_words(request, &["worktree", "add"]) {
+            replace_file(&file, &restored);
+        }
+        None
+    });
+    let refused = create_in(&f.projects, &other, Some("borrowed"));
+    assert!(refused.is_err(), "{refused:?}");
+    replace_file(&commondir, &original);
+    f.mend_git();
+    assert_eq!(f.task_branches(), "");
+
+    let folder = other.join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    let (inside, source) = (folder.clone(), clone.clone());
+    f.break_git(move |request| {
+        if has_words(request, &["--verify", "HEAD^{commit}"]) {
+            git_now(
+                &source,
+                &["clone", "--quiet", ".", inside.to_str().unwrap()],
+            );
+        }
+        None
+    });
+    let made = create_in(&f.projects, &folder, Some("nested")).unwrap();
+    assert_eq!(made.base, head);
+}
+
+#[test]
+fn agent_worktree_is_added_only_to_the_callers_repository() {
+    let f = AgentFixture::new("agent-worktree-target");
+    let clone = older_clone(&f);
+    run_test_git(&clone, &["reset", "--quiet", "--hard", "origin/main"]);
+
+    let linked = f.scratch.0.join("linked");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let saved = call(&f.app, "projects_list", json!({})).unwrap();
+    for project in saved.as_array().unwrap() {
+        if project["id"] != "home" {
+            call(&f.app, "project_remove", json!({"id": project["id"]})).unwrap();
+        }
+    }
+    call(&f.app, "project_add", json!({"input":{"path": linked}})).unwrap();
+    let admin = git_text(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let elsewhere = clone.join(".git").display().to_string();
+    let changes = [
+        (linked.join(".git"), format!("gitdir: {elsewhere}\n")),
+        (
+            Path::new(&admin).join("commondir"),
+            format!("{elsewhere}\n"),
+        ),
+    ];
+    let linkage: Vec<_> = changes
+        .iter()
+        .map(|(file, _)| std::fs::read_to_string(file).unwrap())
+        .collect();
+    let root = host_path(&linked).as_str().to_owned();
+
+    for (at, change) in [("--absolute-git-dir", 0), ("add", 0), ("add", 1)] {
+        let (file, contents) = changes[change].clone();
+        let root = root.clone();
+        let mut written = false;
+        f.break_git(move |request| {
+            let here = at == "add" || has_words(request, &["-C", &root]);
+            // Once: writing the file again would itself break the pin on it.
+            if !written && here && has_words(request, &[at]) {
+                replace_file(&file, &contents);
+                written = true;
+            }
+            None
+        });
+        let refused = create_in(&f.projects, &f.root, Some("cart"));
+        assert!(refused.is_err(), "{at} {change}: {refused:?}");
+        replace_file(&changes[change].0, &linkage[change]);
+        assert_eq!(
+            git_text(&clone, &["branch", "--list", "task/cart"]),
+            "",
+            "{at} {change}"
+        );
+    }
+    f.mend_git();
+    create_in(&f.projects, &f.root, Some("cart")).unwrap();
+}
+
+#[test]
+fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
+    let f = AgentFixture::new("agent-worktree-symbolic");
+    run_test_git(
+        &f.root,
+        &[
+            "symbolic-ref",
+            "refs/heads/task/dangling",
+            "refs/heads/victim",
+        ],
+    );
+    let refused = create_in(&f.projects, &f.root, Some("dangling")).unwrap_err();
+    assert!(
+        matches!(refused, TaskWorktreeError::BranchExists),
+        "{refused:?}"
+    );
+    assert_eq!(git_text(&f.root, &["branch", "--list", "victim"]), "");
 }

@@ -25,12 +25,21 @@ function isOver({ end, seen, runsAgent }: LiveSessionView): boolean {
 export class LiveSessions {
   readonly #waiting: Map<string, LiveSessionView>;
   readonly #taken = new Set<string>();
+  readonly #unreadLoss: ReadonlySet<string>;
   /** The list could not be read: a pane asks for its session and hears whether it runs. */
   readonly #unknown: boolean;
 
-  constructor(list: readonly LiveSessionView[] | undefined) {
-    this.#unknown = list === undefined;
+  constructor(list: readonly LiveSessionView[] | undefined, complete = true) {
+    this.#unknown = list === undefined || !complete;
     this.#waiting = new Map((list ?? []).map((one) => [one.id, one]));
+    this.#unreadLoss = new Set(
+      (list ?? []).filter((one) => one.end?.lost === true && !one.seen).map((one) => one.id),
+    );
+  }
+
+  /** A loss the backend reported before its checkpoint reached the pane. */
+  hasUnreadLoss(id: string | undefined): boolean {
+    return id !== undefined && this.#unreadLoss.has(id);
   }
 
   /** A pane shows `id` already. */
@@ -59,16 +68,16 @@ export class LiveSessions {
 
   /**
    * Leaves the sessions that panes of `workspace` were kept with to whoever
-   * opens it later. Returns how many of them go on. O(P).
+   * opens it later. Returns those that go on. O(P).
    */
-  leaveTo(workspace: WorkspaceSpec): number {
-    let left = 0;
+  leaveTo(workspace: WorkspaceSpec): LiveSessionView[] {
+    const left: LiveSessionView[] = [];
     const visit = (tree: PaneTreeSpec): void => {
       if (tree.kind !== "pane") return tree.children.forEach(visit);
       const view = tree.session == null ? undefined : this.#waiting.get(tree.session);
       if (!view) return;
       this.forget(view.id);
-      if (!isOver(view)) left += 1;
+      if (!isOver(view)) left.push(view);
     };
     for (const tab of workspace.tabs) visit(tab.tree);
     return left;

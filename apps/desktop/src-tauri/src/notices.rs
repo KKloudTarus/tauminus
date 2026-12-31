@@ -13,6 +13,8 @@
 
 pub(crate) mod activity;
 pub(crate) mod agents;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +22,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tauminus_domain::{Action, HostId};
-use tauri::State;
+use tauri::{AppHandle, Manager as _, Runtime, State};
 
 use crate::hosts::Hosts;
 use crate::ipc::{CommandError, ErrorCode};
@@ -96,10 +98,35 @@ impl Notices {
         *self.show.lock().unwrap_or_else(PoisonError::into_inner) = Some(show);
     }
 
+    /// Shows a notification the way the system does, once there is one. One
+    /// at a time: `notice` makes the title, the body and whether it sounds
+    /// once those before it were shown, or refuses if the settings changed.
+    fn show(
+        &self,
+        notice: impl FnOnce() -> Option<(String, String, bool)>,
+    ) -> Option<Result<(), String>> {
+        let show = self.show.lock().unwrap_or_else(PoisonError::into_inner);
+        let (title, body, sound) = notice()?;
+        show.as_ref().map(|show| show(title, body, sound))
+    }
+
     /// The window gained or lost focus.
     pub(crate) fn set_focused(&self, focused: bool) {
         self.focused.store(focused, Ordering::Relaxed);
     }
+}
+
+/// The name the user gave saved host `host`, or what notices call this
+/// computer. Expected O(1).
+pub(crate) fn host_label<R: Runtime>(app: &AppHandle<R>, host: Option<&HostId>) -> String {
+    let Some(id) = host else {
+        return "This computer".to_owned();
+    };
+    app.state::<Hosts>()
+        .book()
+        .ok()
+        .and_then(|book| book.label(id))
+        .map_or_else(|| id.as_str().to_owned(), |label| label.as_str().to_owned())
 }
 
 /// `text` as a notification may show it: control and invisible characters
@@ -208,20 +235,21 @@ pub(crate) async fn trigger_notify(
         BODY_CHARS,
         escape,
     );
-    let show = notices.show.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(show) = show.as_ref() else {
-        return Ok(false);
-    };
     let sound = matches!(
         book.get("notify.sound", None),
         Ok((tauminus_domain::settings::Value::Bool(true), _))
     );
-    match show(title, body, sound) {
-        Ok(()) => Ok(true),
-        Err(error) => {
+    let notice = || {
+        tauminus_app::notify::permitted(book, "notify.os", host_id.as_ref())
+            .then_some((title, body, sound))
+    };
+    match notices.show(notice) {
+        Some(Ok(())) => Ok(true),
+        Some(Err(error)) => {
             tracing::warn!(%error, "could not show a notification");
             Ok(false)
         }
+        None => Ok(false),
     }
 }
 

@@ -1122,12 +1122,7 @@ export function SettingsDialog({
                   "notify.quiet",
                   "notify.mute",
                 ])}
-                {block("Agent activity", [
-                  "notify.input",
-                  "notify.failed",
-                  "notify.interrupted",
-                  "notify.completed",
-                ])}
+                {block("Agent activity", ["notify.input", "notify.failed", "notify.completed"])}
               </>
             ) : group === "agents" ? (
               block(

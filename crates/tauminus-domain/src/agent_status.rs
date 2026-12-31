@@ -21,22 +21,33 @@
 //! Plan section 3.7 ranks four sources (hook 3, OSC 7501 2, screen rule 1,
 //! process 0). [`Source::Weak`] is a fifth source between screen and process:
 //! it numbers its reports on its own and never holds the status (rule 4).
+//! For the activity, a live OSC 7501 now comes before a hook (rule 2).
 //!
 //! 1. Each source numbers its reports. A report whose number is not above the
 //!    last one accepted from the same source is dropped and changes nothing,
 //!    the stale mark included.
 //! 2. An accepted hook, OSC 7501 or screen report makes its source live for
-//!    the rest of the run, whether or not it changes the status. The highest
-//!    live source holds the status. A report from a lower source changes
-//!    nothing and is kept as [`AgentState::outranked`] when it disagrees, for
-//!    Explain status. The one exception: a lower source that agrees on Needs
+//!    the rest of the run, whether or not it changes the status. While OSC
+//!    7501 is live it holds the status and moves the activity: the program
+//!    says itself what it does (#1181). A hook's Idle, Working or Needs input
+//!    is then kept as [`AgentState::outranked`] when it disagrees, and moves
+//!    nothing. A hook still ends a turn: completed, failed, cancelled and
+//!    session end act. With no live OSC 7501 the highest live source holds. A
+//!    report from below the holder changes nothing and is kept for Explain
+//!    status when it disagrees, with one exception: one that agrees on Needs
 //!    input gives its kind when the holder gave none (spec 2.3). No timer
 //!    ends precedence; only evidence does: OSC 7501 `clear` or a hook's
 //!    session end releases that source, and the process exit releases every
-//!    source. A `clear` changes the activity to Unknown only when OSC 7501
-//!    held the status, and ends a turn in progress Unconfirmed.
-//! 3. Screen rules set the activity. A turn they see end, or a move from
-//!    Working or Needs input to Idle without a result, is Unconfirmed.
+//!    source. A `clear` of a live OSC 7501 makes the activity Unknown and ends
+//!    a turn in progress Unconfirmed; one from a source that never reported
+//!    changes nothing.
+//! 3. Screen rules set the activity. A turn they see end, or a move to Idle
+//!    while a turn runs, without a result, is Unconfirmed. A prompt the
+//!    screen shows also wins over a live hook or OSC 7501 (rule 8). Rules
+//!    turned off withdraw the screen ([`ScreenReport::Withdrawn`]): the
+//!    activity it held becomes Unknown and no turn ends, so there is no
+//!    result. They also end a launch's Starting when nothing else has
+//!    reported.
 //! 4. Weak evidence never joins the live set and only suggests Needs input
 //!    with no kind, while no hook, OSC 7501 or screen source is live.
 //!    [`AgentState::source`] then says [`Source::Weak`], and the
@@ -55,7 +66,10 @@
 //!    written before the exit can arrive after it.
 //! 7. A stale mark ends when the source it names reports again, or when a
 //!    hook, OSC 7501 or screen report holds the status. Weak and process
-//!    reports never end it.
+//!    reports never end it. Lost screen output is the exception: the prompt
+//!    it may have shown is unknown until the screen is read again, so only a
+//!    screen report or a checked redraw ([`AgentState::screen_redrawn`]) ends
+//!    that mark.
 //!
 //! 8. A permission prompt the screen shows cannot be hidden from the terminal
 //!    stream. OSC 7501 reaches the app through the pane's own output, so any
@@ -64,11 +78,31 @@
 //!    2) and would let the send gate pass over a real prompt (ADR 0038, spec
 //!    9.1-R9: no automatic input answers a permission request). While the
 //!    last accepted screen report is Needs input, the status shown and given
-//!    to the gate is Needs input whatever OSC 7501 or a bell says: a forged
-//!    report adds noise and unlocks nothing. The OSC holder's own status is
-//!    kept underneath and shows again when the screen stops showing the
-//!    prompt. A live hook is not stream evidence (the host's journal carries
-//!    it), so it keeps its precedence and the rule does not apply to it.
+//!    to the gate is Needs input whatever OSC 7501, a hook or a bell says: a
+//!    forged report adds noise and unlocks nothing. The holder's own status
+//!    is kept underneath and shows again when the screen stops showing the
+//!    prompt. A live hook no longer holds the activity over OSC 7501, so the
+//!    rule applies over it too.
+//!
+//! A turn starts at Working. Idle, `clear` and a session end give a result,
+//! Unconfirmed, only when a turn ran, so a Needs input before any Working,
+//! such as a trust question, is no turn and leaves no result; nor does the
+//! process exit there. A turn end that says done or failed is always a
+//! result, and the same result given twice is one.
+//!
+//! What the last hook report and the last OSC 7501 report said stays
+//! readable apart from the activity ([`AgentState::hook_report`],
+//! [`AgentState::osc_report`]).
+//!
+//! A question is also held for the send gate, apart from the activity. A
+//! hook's ([`AgentState::hook_waits`]) is answered by a later hook report or
+//! by an OSC 7501 `working` received after it. OSC 7501's
+//! ([`AgentState::osc_waits`]) is answered by a later OSC 7501 report that is
+//! not Needs input, or by a hook report received after it. Within one source
+//! "later" is the order of its numbers. Across the two the reports come by
+//! different paths, so only their times say: equal times answer nothing, and
+//! neither do times of two clocks
+//! ([`AgentState::with_hooks_on_another_clock`]).
 //!
 //! One [`AgentState`] follows one agent launch (one `TAUMINUS_AGENT` key,
 //! ADR 0037). A new launch starts a new state.
@@ -78,6 +112,8 @@
 //! [`apply`] is O(1) time and space: a fixed array of five sequence numbers,
 //! a bit set of live sources and a few copied enums. [`AgentState`] is
 //! `Copy`.
+
+use std::num::NonZeroU64;
 
 use crate::osc_status::StatusState;
 
@@ -205,9 +241,10 @@ impl Source {
     }
 }
 
-/// Milliseconds since the Unix epoch on the host's clock. All evidence of one
-/// state uses one clock; the caller converts. Time is recorded, never used to
-/// decide a status.
+/// Milliseconds since the Unix epoch. A hook report carries the time on the
+/// clock of the host it ran on, every other report the time on the clock of
+/// the computer that read it. Time never decides the status; the send gate
+/// alone orders a hook's report against OSC 7501's by it. Zero is no time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostTime(pub u64);
 
@@ -253,6 +290,8 @@ pub enum ScreenReport {
     Working,
     NeedsInput(Option<InputKind>),
     TurnEnded,
+    /// The pane's screen rules were turned off.
+    Withdrawn,
 }
 
 /// What is known of the agent process alone.
@@ -371,6 +410,7 @@ impl Evidence {
                 ScreenReport::Working => Step::Working,
                 ScreenReport::NeedsInput(kind) => Step::NeedsInput(kind),
                 ScreenReport::TurnEnded => Step::End(TurnResult::Unconfirmed),
+                ScreenReport::Withdrawn => Step::Withdraw,
             },
             Self::Weak(_) => Step::Suggest,
             Self::Process(..) => return None,
@@ -391,6 +431,9 @@ enum Step {
     /// OSC 7501 `clear`: the source withdraws its status. A turn in progress
     /// ends Unconfirmed, as at a session end.
     Release,
+    /// Screen rules turned off: the screen withdraws its status, which says
+    /// nothing of how or whether the turn ended.
+    Withdraw,
     SessionEnd,
 }
 
@@ -401,30 +444,29 @@ struct View {
     /// `Some` only while `activity` is `NeedsInput`.
     kind: Option<InputKind>,
     result: Option<TurnResult>,
-    /// Whether only weak evidence suggested this Needs input, with no turn
-    /// known to run. `false` unless `activity` is `NeedsInput`.
-    suggested: bool,
+    /// Whether a turn runs: it starts at Working and ends with a result, an
+    /// Idle, a release or the exit.
+    turn: bool,
 }
 
 impl View {
-    /// Whether a turn is known to be in progress. A Needs input that weak
-    /// evidence only suggested is not one (module rule 4).
-    const fn in_turn(self) -> bool {
-        !self.suggested && (self.activity.is_working() || self.activity.needs_input())
-    }
-
     /// The view after `step`, and whether the step ended a turn.
     fn after(self, step: Step) -> (Self, bool) {
-        let in_turn = self.in_turn();
         let to = |activity, result| Self {
             activity,
             kind: None,
             result,
-            suggested: false,
+            turn: false,
         };
         match step {
-            Step::Working => (to(Activity::Working, self.result), false),
-            Step::Idle if in_turn => (to(Activity::Idle, Some(TurnResult::Unconfirmed)), true),
+            Step::Working => {
+                let view = Self {
+                    turn: true,
+                    ..to(Activity::Working, self.result)
+                };
+                (view, false)
+            }
+            Step::Idle if self.turn => (to(Activity::Idle, Some(TurnResult::Unconfirmed)), true),
             Step::NeedsInput(kind) => {
                 // Within one Needs input episode, a report with no kind keeps
                 // the kind an earlier report gave; a new episode starts empty.
@@ -437,19 +479,18 @@ impl View {
                     activity: Activity::NeedsInput,
                     kind: kind.or(kept),
                     result: self.result,
-                    suggested: false,
+                    turn: self.turn,
                 };
                 (view, false)
             }
-            // A suggestion keeps a Needs input as it is, and outside a turn
-            // starts no turn.
+            // A suggestion keeps a Needs input as it is and starts no turn.
             Step::Suggest if self.activity.needs_input() => (self, false),
             Step::Suggest => {
                 let view = Self {
                     activity: Activity::NeedsInput,
                     kind: None,
                     result: self.result,
-                    suggested: !in_turn,
+                    turn: self.turn,
                 };
                 (view, false)
             }
@@ -459,10 +500,12 @@ impl View {
             // Unknown. Codex sends one on every Esc.
             Step::Cancel => (to(Activity::Idle, Some(TurnResult::Cancelled)), true),
             Step::Idle => (to(Activity::Idle, self.result), false),
-            Step::Release | Step::SessionEnd if in_turn => {
+            Step::Release | Step::SessionEnd if self.turn => {
                 (to(Activity::Unknown, Some(TurnResult::Unconfirmed)), true)
             }
-            Step::Release | Step::SessionEnd => (to(Activity::Unknown, self.result), false),
+            Step::Withdraw | Step::Release | Step::SessionEnd => {
+                (to(Activity::Unknown, self.result), false)
+            }
         }
     }
 }
@@ -481,7 +524,7 @@ impl Ended {
     /// The result shown after the exit: a turn still in progress in `run`
     /// ended with the exit.
     fn result(self) -> Option<TurnResult> {
-        if self.run.in_turn() {
+        if self.run.turn {
             Some(self.cause.turn_result())
         } else {
             self.run.result
@@ -508,6 +551,9 @@ pub struct AgentState {
     confirmed_at: HostTime,
     confirmation_revision: u32,
     stale: Option<Stale>,
+    /// Screen output was lost and the screen has not been read since. Kept
+    /// apart from `stale`, which other sources end (module rule 7).
+    screen_lost: bool,
     /// Bit set over [`Source::index`] of the hook, OSC 7501 and screen
     /// sources that hold precedence in this run.
     live: u8,
@@ -522,6 +568,15 @@ pub struct AgentState {
     /// The last accepted screen report was Needs input, with its kind. See
     /// module rule 8.
     screen_danger: Option<ScreenPrompt>,
+    /// What the last accepted report of a hook and of OSC 7501 said.
+    hook_report: Option<HookReport>,
+    osc_report: Option<StatusState>,
+    /// The hooks run on a host whose clock is not this computer's.
+    hooks_on_another_clock: bool,
+    /// When the hook, and when OSC 7501, asked a question nothing has
+    /// answered yet, in [`HostTime`] milliseconds.
+    hook_asked: Option<NonZeroU64>,
+    osc_asked: Option<NonZeroU64>,
 }
 
 impl AgentState {
@@ -541,7 +596,7 @@ impl AgentState {
                 activity,
                 kind: None,
                 result: None,
-                suggested: false,
+                turn: false,
             },
             result_serial: 0,
             prompt_revision: 0,
@@ -550,6 +605,7 @@ impl AgentState {
             confirmed_at: at,
             confirmation_revision: 0,
             stale: None,
+            screen_lost: false,
             live: 0,
             last_seq: [None; Source::ALL.len()],
             hook_resync: false,
@@ -557,17 +613,36 @@ impl AgentState {
             confirmed_evidence: None,
             outranked: None,
             screen_danger: None,
+            hook_report: None,
+            osc_report: None,
+            hooks_on_another_clock: false,
+            hook_asked: None,
+            osc_asked: None,
+        }
+    }
+
+    /// For an agent whose hooks run on another host than this computer: their
+    /// times cannot be compared with those of the pane's reports.
+    #[must_use]
+    pub const fn with_hooks_on_another_clock(mut self) -> Self {
+        self.hooks_on_another_clock = true;
+        self
+    }
+
+    /// Whether a report at `at` is known to come after a question of the other
+    /// source at `asked`.
+    const fn answers(&self, at: HostTime, asked: Option<NonZeroU64>) -> bool {
+        match asked {
+            Some(asked) => !self.hooks_on_another_clock && at.0 > asked.get(),
+            None => false,
         }
     }
 
     /// Whether the screen's Needs input overrides the status the holder
-    /// gave (module rule 8): the screen shows a prompt now, no hook holds,
-    /// the run has not ended and the holder's own status is not Needs input.
+    /// gave (module rule 8): the screen shows a prompt now, the run has not
+    /// ended and the holder's own status is not Needs input.
     const fn screen_danger_overrides(&self) -> bool {
-        self.screen_danger.is_some()
-            && self.live & Source::Hook.bit() == 0
-            && self.ended.is_none()
-            && !self.view.activity.needs_input()
+        self.screen_danger.is_some() && self.ended.is_none() && !self.view.activity.needs_input()
     }
 
     pub const fn activity(&self) -> Activity {
@@ -606,13 +681,9 @@ impl AgentState {
         self.result_serial
     }
 
-    /// Whether the result is Completed or Failed and newer than the serial
-    /// this device last showed (spec 2.2-R4). Seen marks stay per device.
+    /// [`result_unseen`] for this status. Seen marks stay per device.
     pub fn is_unseen(&self, seen_serial: u64) -> bool {
-        matches!(
-            self.view.result,
-            Some(TurnResult::Completed | TurnResult::Failed)
-        ) && self.result_serial > seen_serial
+        result_unseen(self.view.result, self.result_serial, seen_serial)
     }
 
     /// The source of the latest report that changed or confirmed the status;
@@ -653,7 +724,7 @@ impl AgentState {
     /// Whether evidence may have been missed: a lost connection or a journal
     /// gap. Cleared as module rule 7 says.
     pub const fn is_stale(&self) -> bool {
-        self.stale.is_some()
+        self.stale.is_some() || self.screen_lost
     }
 
     /// The source a journal gap was found in, for Explain status; `None` when
@@ -661,6 +732,7 @@ impl AgentState {
     pub const fn stale_source(&self) -> Option<Source> {
         match self.stale {
             Some(Stale::Gap(source)) => Some(source),
+            _ if self.screen_lost => Some(Source::Screen),
             Some(Stale::Connection) | None => None,
         }
     }
@@ -674,7 +746,7 @@ impl AgentState {
         }
     }
 
-    /// The physical prompt, including while a live hook holds precedence over it.
+    /// The physical prompt, also while the holder says Needs input itself.
     pub const fn screen_prompt_evidence(&self) -> Option<Evidence> {
         match self.screen_danger {
             Some(ScreenPrompt(stamp, kind)) => {
@@ -685,10 +757,38 @@ impl AgentState {
     }
 
     /// A lower report that arrived since confirmation. Its clock may be on another host.
+    /// A hook is the lower one beside OSC 7501 (module rule 2).
     pub fn disagreement(&self) -> Option<Evidence> {
         let confirmed = self.confirmed_evidence()?;
-        self.outranked
-            .filter(|lower| lower.source() < confirmed.source())
+        self.outranked.filter(|lower| {
+            lower.source() < confirmed.source()
+                || (lower.source() == Source::Hook && confirmed.source() == Source::Osc7501)
+        })
+    }
+
+    /// The transition the last accepted hook report gave, whether or not it
+    /// moved the activity.
+    pub const fn hook_report(&self) -> Option<HookReport> {
+        self.hook_report
+    }
+
+    /// The state the last accepted OSC 7501 report gave.
+    pub const fn osc_report(&self) -> Option<StatusState> {
+        self.osc_report
+    }
+
+    /// Whether the last hook report was Needs input and nothing has said
+    /// otherwise: a later hook report, or an OSC 7501 `working` received after
+    /// it.
+    pub const fn hook_waits(&self) -> bool {
+        self.hook_asked.is_some()
+    }
+
+    /// Whether OSC 7501 asked and nothing has said otherwise: a later report
+    /// of its own, or a hook report received after it. The activity can have
+    /// moved meanwhile, by a hook's turn end.
+    pub const fn osc_waits(&self) -> bool {
+        self.osc_asked.is_some()
     }
 
     /// The observed process exit, retained when later evidence settles the turn.
@@ -699,9 +799,9 @@ impl AgentState {
         }
     }
 
-    /// The latest report a higher live source outranked while it disagreed
-    /// with the status, for Explain status (plan D48). Cleared when the
-    /// holding source reports again.
+    /// The latest report that did not move the status while it disagreed
+    /// with it, for Explain status (plan D48): one from below the holder.
+    /// Cleared when a report that counts arrives.
     pub const fn outranked(&self) -> Option<Evidence> {
         self.outranked
     }
@@ -710,7 +810,7 @@ impl AgentState {
     /// neither Cancelled nor Interrupted (spec 2.2-R3). O(1).
     #[must_use]
     pub const fn mark_stale(mut self) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
         self.stale = Some(Stale::Connection);
@@ -720,12 +820,30 @@ impl AgentState {
     /// Marks the state stale for a gap in the numbers of `source`, for
     /// example a skipped hook journal line, and changes nothing else. The
     /// next report from `source` ends the mark. O(1).
+    ///
+    /// A gap in the screen source is lost output: the next screen report or
+    /// [`Self::screen_redrawn`] ends it, and no other source does, since a
+    /// report from one cannot say that a prompt the lost output drew is gone.
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
-        self.stale = Some(Stale::Gap(source));
+        if matches!(source, Source::Screen) {
+            self.screen_lost = true;
+        } else {
+            self.stale = Some(Stale::Gap(source));
+        }
+        self
+    }
+
+    /// The screen was read again after lost output and matched no rule: it
+    /// shows no prompt, which ends the screen's gap and a prompt it showed
+    /// before. O(1).
+    #[must_use]
+    pub const fn screen_redrawn(mut self) -> Self {
+        self.screen_lost = false;
+        self.screen_danger = None;
         self
     }
 
@@ -749,8 +867,22 @@ impl AgentState {
         self
     }
 
-    /// The highest live source.
+    /// Drops what screen rules said, for a run whose screen is read no more
+    /// while it reports itself (ADR 0051): a prompt seen before must not
+    /// outlive the reading.
+    #[must_use]
+    pub const fn forget_screen(mut self) -> Self {
+        self.screen_danger = None;
+        self.live &= !Source::Screen.bit();
+        self
+    }
+
+    /// The source that holds the status: OSC 7501 while it is live, else the
+    /// highest live source.
     fn holder(&self) -> Option<Source> {
+        if self.live & Source::Osc7501.bit() != 0 {
+            return Some(Source::Osc7501);
+        }
         Source::ALL
             .into_iter()
             .rev()
@@ -800,6 +932,12 @@ impl AgentState {
         if gap_ends {
             self.stale = None;
         }
+        // Rules turned off say nothing of what is on the screen.
+        if source == Source::Screen
+            && !matches!(evidence, Evidence::Screen(_, ScreenReport::Withdrawn))
+        {
+            self.screen_lost = false;
+        }
         self
     }
 
@@ -814,6 +952,11 @@ impl AgentState {
         let Some(step) = evidence.step() else {
             return;
         };
+        match evidence {
+            Evidence::Hook(_, report) => self.hook_report = Some(report),
+            Evidence::Osc7501(_, state) => self.osc_report = Some(state),
+            Evidence::Screen(..) | Evidence::Weak(_) | Evidence::Process(..) => {}
+        }
         if let Some(ended) = self.ended {
             self.late(ended, source, step, stamp.at);
             return;
@@ -825,14 +968,25 @@ impl AgentState {
                 _ => None,
             };
         }
+        self.ask(source, step, stamp.at);
         let holder = self.holder();
-        let holds = match step {
+        let holds = match (source, step) {
+            // Nothing else will say when the launched agent is ready.
+            (Source::Screen, Step::Withdraw) if holder.is_none() => {
+                self.view.activity == Activity::Starting
+            }
             // A withdrawn record says nothing about a status the source did
             // not hold.
-            Step::Release => holder == Some(source),
+            (_, Step::Release | Step::Withdraw) => holder == Some(source),
+            // The program's own report moves the activity, also past a hook
+            // that reported first (module rule 2).
+            (Source::Osc7501, _) => true,
+            (Source::Hook, Step::Idle | Step::Working | Step::NeedsInput(_)) => {
+                holder != Some(Source::Osc7501)
+            }
             _ => holder.is_none_or(|holder| source >= holder),
         };
-        let releases = matches!(step, Step::Release | Step::SessionEnd);
+        let releases = matches!(step, Step::Release | Step::Withdraw | Step::SessionEnd);
         if releases {
             // The source gives up its precedence whether or not it holds the
             // status; while a higher source holds, nothing else changes.
@@ -854,7 +1008,29 @@ impl AgentState {
         }
     }
 
-    /// A report from below the holder. It changes the status only to give a
+    /// Keeps what a hook and OSC 7501 ask for the send gate. See the module
+    /// documentation.
+    fn ask(&mut self, source: Source, step: Step, at: HostTime) {
+        let asks = matches!(step, Step::NeedsInput(_));
+        let asked = asks.then(|| NonZeroU64::new(at.0).unwrap_or(NonZeroU64::MIN));
+        match source {
+            Source::Hook => {
+                if !asks && self.answers(at, self.osc_asked) {
+                    self.osc_asked = None;
+                }
+                self.hook_asked = asked;
+            }
+            Source::Osc7501 => {
+                if matches!(step, Step::Working) && self.answers(at, self.hook_asked) {
+                    self.hook_asked = None;
+                }
+                self.osc_asked = asked;
+            }
+            Source::Screen | Source::Weak | Source::Process => {}
+        }
+    }
+
+    /// A report that does not hold. It changes the status only to give a
     /// Needs input kind the holder did not give (spec 2.3: "without a kind
     /// from any source, Needs input shows no kind"). Otherwise it is kept for
     /// Explain status while it disagrees, and a later report from the same
@@ -912,6 +1088,9 @@ impl AgentState {
                     self.commit(self.view, Source::Process, at, false);
                     return;
                 }
+                // The process took its questions with it.
+                self.hook_asked = None;
+                self.osc_asked = None;
                 let ended = Ended {
                     run: self.view,
                     cause,
@@ -925,9 +1104,9 @@ impl AgentState {
                     activity: Activity::Unknown,
                     kind: None,
                     result: ended.result(),
-                    suggested: false,
+                    turn: false,
                 };
-                self.commit(view, Source::Process, at, self.view.in_turn());
+                self.commit(view, Source::Process, at, self.view.turn);
             }
         }
     }
@@ -937,6 +1116,14 @@ impl AgentState {
     /// the last turn only: the activity stays Unknown.
     fn late(&mut self, mut ended: Ended, source: Source, step: Step, at: HostTime) {
         if source < Source::Osc7501 || ended.holder.is_some_and(|holder| source < holder) {
+            return;
+        }
+        // As before the exit, a hook line only ends a turn while OSC 7501
+        // held.
+        if source == Source::Hook
+            && ended.holder == Some(Source::Osc7501)
+            && matches!(step, Step::Idle | Step::Working | Step::NeedsInput(_))
+        {
             return;
         }
         // As before the exit, a withdrawn record settles nothing unless its
@@ -985,6 +1172,12 @@ enum Stale {
     Connection,
     /// A number was skipped in this source, for example the hook journal.
     Gap(Source),
+}
+
+/// Whether the device that last showed serial `seen` has not seen `result`,
+/// numbered `serial`.
+pub fn result_unseen(result: Option<TurnResult>, serial: u64, seen: u64) -> bool {
+    result.is_some_and(|result| result != TurnResult::Cancelled) && serial > seen
 }
 
 /// `state.apply(evidence)`.

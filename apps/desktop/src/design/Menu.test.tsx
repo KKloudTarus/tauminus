@@ -8,6 +8,7 @@ import { render } from "vitest-browser-react";
 
 import { IconButton } from "./Button.tsx";
 import { Dialog } from "./Dialog.tsx";
+import { dismissFloating } from "./focus.ts";
 import { More } from "./icons.tsx";
 import { Menu, type MenuEntry, useMenu } from "./Menu.tsx";
 import { TooltipLayer } from "./Tooltip.tsx";
@@ -116,6 +117,22 @@ describe("Menu", () => {
     screen.getByTestId("row").element().focus();
     await userEvent.keyboard("{ContextMenu}");
     await expect.poll(menu).not.toBeNull();
+  });
+
+  it("closes when something else takes the keyboard, and leaves it there", async () => {
+    const screen = await render(
+      <>
+        <Row log={[]} />
+        <textarea aria-label="Pane" />
+      </>,
+    );
+    await screen.getByRole("button", { name: "More actions" }).click();
+    await expect.poll(focused).toBe("Add project");
+    dismissFloating();
+    const pane = screen.getByRole("textbox", { name: "Pane" }).element();
+    pane.focus();
+    await expect.poll(menu).toBeNull();
+    expect(document.activeElement).toBe(pane);
   });
 
   it("opens from a button and returns focus to it on Escape", async () => {

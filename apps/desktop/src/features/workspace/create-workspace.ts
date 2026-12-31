@@ -53,6 +53,7 @@ export function createWorkspace(
           : undefined;
       const controller = new TerminalController(options.sessions, {
         resumeConversation: () => resumeLostPane(app, paneId),
+        foundAgent: (hostId, label) => app.savedWorkspaces.foundAgent(paneId, hostId, label),
         restoredLocal: app.savedWorkspaces.openingSaved && spec?.kind === "local",
         ...(session !== undefined ? { adopt: session } : {}),
         ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
@@ -194,6 +195,28 @@ export function createWorkspace(
         mac: app.platform === "mac",
         ...(app.zmodem ? { zmodem: app.zmodem } : {}),
         specChanged: () => app.savedWorkspaces.paneSpecChanged?.(),
+        recoveryKept: (error) =>
+          app.toast(
+            error instanceof Error
+              ? error.message
+              : "Its unread recovery warning is kept and shows again after Tauminus restarts",
+            { kind: "info" },
+          ),
+        closeFailed: (retry, error) =>
+          app.toast(
+            error instanceof Error
+              ? `The terminal session could not be closed completely. ${error.message}`
+              : "The terminal session could not be closed. Try again.",
+            {
+              kind: "error",
+              action: {
+                label: "Try again",
+                run: () => {
+                  void retry();
+                },
+              },
+            },
+          ),
         leftRunning: () =>
           app.hosts.notify(
             "The terminal in the closed tab could not be reached, so its process may still run. It gets a tab again when the window reloads",

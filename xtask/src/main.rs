@@ -31,6 +31,7 @@ Usage: cargo xtask <task>
 Tasks:
   ci        Run every check CI runs: format, lint, types, tests, bindings, layers
   rust      Rust format check, clippy, and tests
+  with-test-folder  Run <program> [args...] with the folder `rust` gives its tests
   deps      Check that inner layers depend only on what they are allowed to
   web       Frontend format check, lint, type check, and tests
   bindings  Regenerate the TypeScript IPC bindings
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         Some("flood") => flood::run(&args[1..]),
         Some("guard-helper") => guard_helper::run(&args[1..], &workspace_root()),
         Some("updater-sign") => updater::run(&args[1..], &workspace_root()),
+        Some("with-test-folder") => with_test_folder(&args[1..]),
         task => run(task),
     };
     match result {
@@ -118,10 +120,97 @@ const RUST_STEPS: &[&[&str]] = &[
 
 fn rust(root: &Path) -> Result<()> {
     check_evidence_format(root)?;
-    for step in RUST_STEPS {
-        cargo(root, step)?;
+    with_folder(test_folder_in_memory(), |memory| {
+        RUST_STEPS.iter().try_for_each(|step| {
+            let mut command = cargo_command(root, step);
+            if let Some(folder) = memory.filter(|_| step[0] == "test") {
+                command.env("TMPDIR", folder);
+            }
+            run_command(&mut command)
+        })
+    })
+}
+
+/// `with-test-folder <program> [args...]`: a CI step that reads the tests'
+/// output itself gets the folder `rust` would give them.
+fn with_test_folder(args: &[String]) -> Result<()> {
+    let Some((program, args)) = args.split_first() else {
+        bail!("with-test-folder needs a program to run\n\n{HELP}");
+    };
+    run_in_folder(test_folder_in_memory(), Command::new(program).args(args))
+}
+
+fn run_in_folder(folder: Option<PathBuf>, command: &mut Command) -> Result<()> {
+    with_folder(folder, |folder| {
+        if let Some(folder) = folder {
+            command.env("TMPDIR", folder);
+        }
+        run_command(command)
+    })
+}
+
+/// Runs `work` with `folder` and removes the folder, also when `work` fails.
+fn with_folder(
+    folder: Option<PathBuf>,
+    work: impl FnOnce(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let done = work(folder.as_deref());
+    if let Some(folder) = folder {
+        remove_test_folder(&folder, std::io::stderr());
     }
-    Ok(())
+    done
+}
+
+fn remove_test_folder(folder: &Path, mut warnings: impl std::io::Write) {
+    if let Err(error) = std::fs::remove_dir_all(folder) {
+        let _ = writeln!(
+            warnings,
+            "xtask: could not remove {}: {error}",
+            folder.display()
+        );
+    }
+}
+
+/// A new folder in memory for what the tests write, on Linux. They sync their
+/// files some 26,000 times, and waiting for the disk took most of the run.
+/// `TMPDIR` still chooses another place.
+fn test_folder_in_memory() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || std::env::var_os("TMPDIR").is_some() {
+        return None;
+    }
+    if !runs_programs_in_memory(&std::fs::read_to_string("/proc/mounts").ok()?) {
+        return None;
+    }
+    let folder = Path::new("/dev/shm").join(format!("tauminus-{}", std::process::id()));
+    std::fs::create_dir(&folder).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Creation applies the caller's umask, which can remove directory
+        // search permission. Change only the directory we just created; an
+        // existing name above is never adopted or chmodded.
+        if std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).is_err() {
+            let _ = std::fs::remove_dir(&folder);
+            return None;
+        }
+    }
+    Some(folder)
+}
+
+/// Whether `/dev/shm` in this `/proc/mounts` is memory whose files may run:
+/// the tests start scripts they write, and containers mount it `noexec`.
+fn runs_programs_in_memory(mounts: &str) -> bool {
+    mounts
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .rfind(|fields| fields.get(1) == Some(&"/dev/shm"))
+        .is_some_and(|fields| {
+            fields.get(2) == Some(&"tmpfs")
+                && fields
+                    .get(3)
+                    .is_some_and(|options| !options.split(',').any(|option| option == "noexec"))
+        })
 }
 
 const WEB_STEPS: &[&[&str]] = &[
@@ -504,8 +593,13 @@ fn adapter_violations(metadata: &serde_json::Value) -> Vec<String> {
 }
 
 fn cargo(root: &Path, args: &[&str]) -> Result<()> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    run_command(Command::new(cargo).args(args).current_dir(root))
+    run_command(&mut cargo_command(root, args))
+}
+
+fn cargo_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.args(args).current_dir(root);
+    command
 }
 
 fn pnpm(root: &Path) -> Command {
@@ -533,7 +627,72 @@ fn run_command(command: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations};
+    use super::{
+        ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations, run_in_folder,
+        runs_programs_in_memory, with_test_folder,
+    };
+
+    /// A folder with a file in it, as the tests leave one.
+    fn used_folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("left"), "by a test").unwrap();
+        folder
+    }
+
+    #[test]
+    fn the_test_folder_is_removed_after_a_command_that_succeeds() {
+        let folder = used_folder("succeeds");
+        let mut command = std::process::Command::new(env!("CARGO"));
+        run_in_folder(Some(folder.clone()), command.arg("--version")).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_cleanup_warning_names_the_test_folder_and_the_error() {
+        let folder = used_folder("cleanup");
+        let blocked = folder.join("left").join("child");
+        let error = std::fs::remove_dir_all(&blocked).unwrap_err();
+        let mut warnings = Vec::new();
+        super::remove_test_folder(&blocked, &mut warnings);
+        std::fs::remove_dir_all(folder).unwrap();
+        let warning = String::from_utf8(warnings).unwrap();
+        assert!(warning.contains(&format!("{}: {error}", blocked.display())));
+    }
+
+    #[test]
+    fn the_test_folder_is_removed_after_a_command_that_fails_and_it_fails() {
+        let folder = used_folder("fails");
+        let mut command = std::process::Command::new(env!("CARGO"));
+        let done = run_in_folder(Some(folder.clone()), command.arg("--no-such-option"));
+        assert!(done.is_err());
+        assert!(!folder.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_writes_to_the_test_folder() {
+        let folder = used_folder("writes");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"test "$TMPDIR" = "$0""#])
+            .arg(&folder);
+        run_in_folder(Some(folder), &mut command).unwrap();
+    }
+
+    #[test]
+    fn with_test_folder_needs_a_program() {
+        assert!(with_test_folder(&[]).is_err());
+    }
+
+    #[test]
+    fn the_tests_use_memory_only_where_programs_run() {
+        let disk = "/dev/sda1 / ext4 rw,relatime 0 0\n";
+        let mount = |options: &str| format!("{disk}tmpfs /dev/shm tmpfs {options} 0 0\n");
+        assert!(runs_programs_in_memory(&mount("rw,nosuid,nodev")));
+        assert!(!runs_programs_in_memory(&mount("rw,nosuid,nodev,noexec")));
+        assert!(!runs_programs_in_memory(disk));
+    }
 
     fn metadata(domain_deps: &[(&str, Option<&str>)]) -> serde_json::Value {
         let deps: Vec<_> = domain_deps

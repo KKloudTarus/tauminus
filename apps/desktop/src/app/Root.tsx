@@ -13,6 +13,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
@@ -36,7 +37,14 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { composing, focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
+import {
+  composing,
+  focusFellBack,
+  isTextField,
+  layerOpen,
+  noteInput,
+  useFieldFocus,
+} from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -73,9 +81,10 @@ import { SendNotesDialog } from "@/features/inspector/SendNotesDialog.tsx";
 import { AgentUploadDialog } from "@/features/agents/AgentUploadDialog.tsx";
 import { type FileTabsView, TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
+import { StateNotice } from "@/features/lifecycle/StateNotice.tsx";
 import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateStatusMark } from "@/features/updates/UpdateStatusMark.tsx";
-import type { HostView, ProjectView } from "@/ipc/index.ts";
+import type { HostView, ProjectView, StateNoticeClient } from "@/ipc/index.ts";
 
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
@@ -91,6 +100,7 @@ import { type Workbench } from "@/app/workbench.ts";
 import { paneProjectPath, sessionHost } from "@/features/workspace/session-place.ts";
 import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
+import { focusShownTab } from "@/features/workspace/focus-shown-tab.ts";
 
 const DeviceViewDialog = lazy(async () => ({
   default: (await import("@/features/mobile/DeviceViewDialog.tsx")).DeviceViewDialog,
@@ -114,6 +124,7 @@ interface RootProps {
   shell: Workbench;
   inspector?: InspectorStore;
   editor?: EditorStore;
+  stateNotice?: StateNoticeClient;
 }
 
 export function Root(props: RootProps) {
@@ -128,7 +139,11 @@ export function Root(props: RootProps) {
   );
 }
 
-function WorkbenchView({ shell, inspector, editor }: RootProps) {
+/** They press a button. */
+const PRESSES: ReadonlySet<string> = new Set(["Enter", " "]);
+const MODIFIERS: ReadonlySet<string> = new Set(["Shift", "Alt", "Control", "Meta", "CapsLock"]);
+
+function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
   const t = useUiText();
   const { workspace } = shell;
   const serialOpen = useSyncExternalStore(
@@ -136,14 +151,25 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
-  const showWorkspace = () => {
-    shell.tabs.closeTabLauncher(false);
-    setPhoneTab("Terminal");
-    shell.windowLayout.setNavSheet(false);
-    shell.savedWorkspaces.closeStart(false);
-    shell.focusActivePane();
-  };
+  const showWorkspace = useCallback(
+    (mayFocus?: () => boolean) => {
+      shell.tabs.closeTabLauncher(false);
+      setPhoneTab("Terminal");
+      shell.windowLayout.setNavSheet(false);
+      shell.savedWorkspaces.closeStart(false);
+      shell.focusActivePane(mayFocus);
+    },
+    [shell],
+  );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
+  useLayoutEffect(() => {
+    if (!phone) return undefined;
+    return shell.agentActivity.onPhoneNotice(() => {
+      // Reattaching the terminal can drop focus back to the body, even after its first focus.
+      flushSync(() => showWorkspace());
+      if (document.activeElement === document.body) shell.finishPick(() => shell.focusShownPane());
+    });
+  }, [phone, shell, showWorkspace]);
   const inspectorRequest = useSyncExternalStore(
     shell.inspectorRequests.subscribe,
     shell.inspectorRequests.getSnapshot,
@@ -246,8 +272,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     active?.diff || active?.kind === "preview"
       ? JSON.stringify([active.id, active.diff?.revision ?? active.previewRevision])
       : undefined;
-  const [fileOverView, setFileOverView] = useState<string>();
-  if (fileOverView && fileOverView !== viewKey) setFileOverView(undefined);
+  const fileOverView = useSyncExternalStore(shell.subscribe, () => shell.getState().fileOverView);
+  // Another view, or the same one shown again, is in front of the file.
+  useLayoutEffect(() => {
+    if (fileOverView !== viewKey) shell.tabs.setFileOverView(undefined);
+  }, [shell, fileOverView, viewKey]);
   const openFromTab = useCallback(
     (path: string) => {
       if (!project || !editor || !inspector) return;
@@ -275,12 +304,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     [project, editor, inspector, shell, activeTabId],
   );
   // On phones the project editor lives in More > Files. A diff can still open its file here.
-  // On the desktop a picked terminal tab sends the file behind it, until its file tab is picked.
-  const behind =
-    !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
+  // A picked terminal tab sends the file behind it, until its file tab is picked.
+  const behind = activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
-    setFileOverView(viewKey);
+    shell.tabs.setFileOverView(viewKey);
     if (project) shell.tabs.setFileBehind(project.id, false);
   };
   /** The shown project's file tabs: the kept ones, then the preview. */
@@ -305,13 +333,10 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         openFromTab(path);
         if (path === open) shell.focusActivePane();
       },
-      onHide: () => {
-        store.cancelTabOpen(projectId);
-        shell.tabs.setFileBehind(projectId, true);
-      },
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
+          store.cancelTabOpen(projectId, path);
           shell.tabs.fileTab(projectId, path, "drop");
           return;
         }
@@ -321,7 +346,27 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       },
     };
   };
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return workspace.onTerminalChoice((projectId) => editor.cancelTabOpen(projectId));
+  }, [workspace, editor]);
+  // Selecting a project leaves the keyboard outside its text, also outside that of a file still opening.
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return shell.tabs.onProjectChoice((projectId) => editor.leaveKeyboard(projectId));
+  }, [shell, editor]);
+  // A remaining file tab covers no terminal while the editor has no file and opens none.
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return shell.tabs.watchOpenFile((id) => editor.hasFile(id));
+  }, [shell, editor]);
   const projectId = project?.id;
+  // Leaving the project, or its file for a terminal, ends an open that still waits.
+  useLayoutEffect(() => {
+    if (projectId && editor) return () => editor.cancelTabOpen(projectId);
+    return undefined;
+  }, [projectId, editor]);
+  // A window that becomes a phone's shows the file only under More.
   useLayoutEffect(() => {
     if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
     return undefined;
@@ -350,24 +395,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       }
     }
   }, [projectId, openPath, shell, phone, activeTabId, openFromTab]);
-  // Selecting a session in the same project, including its first terminal,
-  // sends the open file behind the tabs. A diff or preview tab covers
-  // the file by itself, so going there and back leaves the file in front, as
-  // the tab that was selected. Each project keeps whether its file was in front.
-  const shownTab = useRef({ id: activeTabId, project: projectId, view: viewKey });
-  useEffect(() => {
-    const before = shownTab.current;
-    shownTab.current = { id: activeTabId, project: projectId, view: viewKey };
-    if (
-      before.id !== activeTabId &&
-      activeTabId !== undefined &&
-      before.project === projectId &&
-      before.view === undefined &&
-      viewKey === undefined &&
-      projectId
-    )
-      shell.tabs.setFileBehind(projectId, true);
-  }, [activeTabId, projectId, viewKey, shell, shownTab]);
   const diffProject = active?.diff
     ? projects.projects.find((p) => p.id === active.project)
     : undefined;
@@ -387,6 +414,75 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       window.removeEventListener("keydown", onActivity, true);
       window.removeEventListener("pointerdown", onActivity, true);
       window.removeEventListener("focus", onFocus);
+    };
+  }, [shell]);
+
+  // An agent still looked for gives way to what the person does: moving the keyboard under their
+  // hands would send the rest to the agent. Counted here, where the input of every terminal,
+  // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
+  useEffect(() => {
+    const note = () => {
+      noteInput();
+      shell.workspace.noteChoice();
+    };
+    // A press, a click or a scroll counts on a pane, its input bar or a connection's question. A
+    // press or a click counts also in a text field, a row of a tree and an editor, which may be
+    // read-only: the next Enter there is not for the agent.
+    // A press on the text of a question takes the keyboard out of its field before the click comes,
+    // as when its fingerprint is copied.
+    const own = "[data-pane-id], [data-pane-input], [data-connect-question]";
+    const within = (target: EventTarget | null, places: string) =>
+      target instanceof Element && target.closest(places) !== null;
+    const noteOnPane = ({ target }: Event) => {
+      if (within(target, own)) note();
+    };
+    const keepsKeyboard = (target: EventTarget | null) =>
+      isTextField(target) || within(target, '[role="treeitem"], .cm-editor');
+    const noteClick = (event: Event) => {
+      if (keepsKeyboard(event.target)) note();
+      else noteOnPane(event);
+    };
+    // A finger may be about to scroll, so its press does not count there, only its click.
+    const notePress = (event: PointerEvent) => {
+      if (event.pointerType === "touch") noteOnPane(event);
+      else noteClick(event);
+    };
+    // Keys that lead to the list of agents and its Retry, or to the offer of Restore session, are
+    // for the notice that waits for it. Once that was pressed they lead away from it.
+    const forNotice = ({ key, target }: KeyboardEvent) => {
+      const { agentActivity } = shell;
+      if (key === "Tab") return agentActivity.offersRetry || agentActivity.offersRestore;
+      return PRESSES.has(key) && agentActivity.takesPress(target);
+    };
+    let pressed: { code: string; outside: boolean; forNotice: boolean } | undefined;
+    const noteKey = (event: KeyboardEvent) => {
+      const { code, key, repeat } = event;
+      if (MODIFIERS.has(key)) {
+        // Alone it types nothing, as when the person goes to another app and comes back.
+        if (!shell.agentActivity.awaitsRetry && !shell.agentActivity.offersRestore) note();
+        return;
+      }
+      const outside = !within(event.target, own);
+      if (!repeat) pressed = { code, outside, forNotice: forNotice(event) };
+      const first = pressed?.code === code ? pressed : undefined;
+      if (first?.outside && !outside && PRESSES.has(key)) {
+        // Still held from the button that opened this pane: it does not answer the agent in there.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } else if (!first?.forNotice || !outside) note();
+    };
+    const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
+    window.addEventListener("keydown", noteKey, true);
+    for (const type of typed) window.addEventListener(type, note, true);
+    window.addEventListener("pointerdown", notePress, true);
+    window.addEventListener("click", noteClick, true);
+    window.addEventListener("wheel", noteOnPane, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("keydown", noteKey, true);
+      for (const type of typed) window.removeEventListener(type, note, true);
+      window.removeEventListener("pointerdown", notePress, true);
+      window.removeEventListener("click", noteClick, true);
+      window.removeEventListener("wheel", noteOnPane, true);
     };
   }, [shell]);
 
@@ -561,7 +657,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} phone={phone} />
+            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showWorkspace} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard
@@ -622,7 +718,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         onModeChange={(mode) => shell.windowLayout.setFrameMode(mode, "desktop")}
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
-        onDismiss={() => shell.focusActivePane()}
+        onDismiss={(keyboard) => {
+          if (keyboard) shell.focusActivePane();
+          // The sheet that closes would give it back to the text it was opened from.
+          else if (shell.getState().frameMode === "narrow") focusShownTab();
+        }}
         inspectorOverlay={
           capturesOpen ? (
             <CapturesPanel
@@ -811,11 +911,17 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                             // The corner buttons act on their own pane, focused first.
                             onMaximize: (paneId: string) => {
                               if (maximized !== active.id)
-                                workspace.focusPane(paneId, { focusTerminal: false });
+                                workspace.focusPane(paneId, {
+                                  focusTerminal: false,
+                                  chosen: false,
+                                });
                               shell.tabs.toggleMaximize(active.id);
                             },
                             onClosePane: (paneId: string) => {
-                              workspace.focusPane(paneId, { focusTerminal: false });
+                              workspace.focusPane(paneId, {
+                                focusTerminal: false,
+                                chosen: false,
+                              });
                               shell.tabs.requestClosePane();
                             },
                           })}
@@ -892,6 +998,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           }}
         />
       ) : null}
+      {stateNotice && (
+        <StateNotice client={stateNotice} onQuit={() => shell.windowLifecycle.requestQuit()} />
+      )}
       {quitDialogOpen && (
         <QuitDialog
           impact={shutdownImpact}
@@ -991,7 +1100,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           revealInTree
         />
       )}
-      <Palette shell={shell} />
+      <Palette shell={shell} onShowWorkspace={showWorkspace} />
       {deviceViewOpen && shell.deviceView && (
         <Suspense fallback={null}>
           <DeviceViewDialog

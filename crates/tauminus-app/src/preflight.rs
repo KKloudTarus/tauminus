@@ -96,9 +96,11 @@ impl Preflight {
     /// must never let a later write replace the last successful facts.
     fn repairable(read: Result<HostInventory, StateError>) -> Result<HostInventory, StateError> {
         match read {
-            Err(StateError::Corrupt(_) | StateError::NewerVersion { .. }) => {
-                Ok(HostInventory::default())
-            }
+            Err(
+                StateError::Corrupt(_)
+                | StateError::NewerVersion { .. }
+                | StateError::NewerVersionWithWarning { .. },
+            ) => Ok(HostInventory::default()),
             other => other,
         }
     }

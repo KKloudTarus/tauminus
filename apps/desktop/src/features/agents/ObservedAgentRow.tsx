@@ -4,7 +4,7 @@
 // One run found in an ordinary terminal, as the Agents list shows it beside
 // the managed rows (ADR 0051). It focuses its pane and explains where it
 // comes from; it has no menu, so it offers no send, cancel, restart,
-// resume, notification or read mark.
+// resume, notification setting or read mark by hand.
 
 import { memo, useCallback, useId, useSyncExternalStore } from "react";
 
@@ -13,7 +13,7 @@ import { AgentIcon } from "@/design/BrandMark.tsx";
 import { cx } from "@/design/cx.ts";
 import { AgentMark, Offline } from "@/design/icons.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
-import { cliName, statusLabel } from "./agents-list.ts";
+import { cliName, displayStatus, inputKindText, statusLabel } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import { type ObservedRun, type RunTarget, observedDetail, refOf } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
@@ -23,7 +23,7 @@ import { activateRun } from "./run-activation.ts";
  * a name the user gave the tab, and the pane's own name or number when the
  * tab has more than one pane, so two panes of one tab read apart.
  */
-function observedRunName(shell: Workbench, run: ObservedRun): string {
+export function observedRunName(shell: Workbench, run: ObservedRun): string {
   const tabName = shell.tabNames.nameOf(run.tabId) || "Terminal";
   const tab = shell.workspace.tab(run.tabId);
   const panes = tab ? paneIds(tab.root) : [];
@@ -62,7 +62,9 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
   const { row } = run;
   const cli = cliName(row.cliId);
   const detail = observedDetail(row);
+  const kind = displayStatus(row).word === "Needs input" ? inputKindText(row.inputKind) : null;
   const nameParts = [session, `${cli}, found in terminal`, statusLabel(row)];
+  if (row.unseen) nameParts.push("Not opened yet");
   if (row.stale) nameParts.push("Last known");
   const button = (
     <button
@@ -88,12 +90,19 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
         <AgentIcon agent={cli} fallback={<AgentMark className="size-4" aria-hidden />} />
       </span>
       <span className={cx("flex min-w-0 flex-1 flex-col", !phone && "gap-px")}>
-        <span className={cx("truncate font-medium", !phone && "text-[13px] text-foreground")}>
+        <span
+          className={cx(
+            "truncate",
+            row.unseen && !phone ? "font-semibold" : "font-medium",
+            !phone && "text-[13px] text-foreground",
+          )}
+        >
           {session}
         </span>
         <span className={cx("truncate text-muted", !phone && "text-[11px]")}>
           {cli}, found in terminal
         </span>
+        {phone && kind !== null && <span className="text-status-attention">{kind}</span>}
       </span>
       {phone && row.stale && (
         <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>

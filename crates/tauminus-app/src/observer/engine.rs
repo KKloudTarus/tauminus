@@ -60,14 +60,17 @@
 //! read issued at least [`MIN_APART_MS`] after the first was applied (a
 //! confirming read [`CONFIRM_MS`] after the first sample, when the window
 //! has none), and the run has interactive evidence of its own: a fresh
-//! mode edge after the evidence that opened the window, or, on attach, the
-//! PTY's trusted mode state. That evidence ends at a prompt return, at an
-//! idle read that follows a read of a process (a shell without marks), or
-//! when a window closes with no command waiting. A submit or a window
-//! restart discards nothing. A new identity, at its first sample, keeps
-//! only evidence that came after the latest submit or command start, also
-//! within one millisecond; an Enter after that sample changes nothing. A
-//! read only clears evidence that came before it was issued. Modes the shell
+//! mode edge after the evidence that opened the window, or, on attach,
+//! the PTY's trusted mode state. A status record that names the product
+//! read is such evidence too, and its arrival starts a check, so no mode
+//! need change first (see Status reports); the two reads are needed all
+//! the same. Mode evidence ends at a prompt return, at an idle read that
+//! follows a read of a process (a shell without marks), or when a window
+//! closes with no command waiting. A submit or a window restart discards
+//! nothing. A new identity, at its first sample, keeps only evidence that
+//! came after the latest submit or command start, also within one
+//! millisecond; an Enter after that sample changes nothing. A read only
+//! clears evidence that came before it was issued. Modes the shell
 //! inherited count for nothing.
 //!
 //! Without marks some sequences look alike, and the tracker then binds
@@ -97,6 +100,30 @@
 //! lines than `feed::MAX_SUBMITS` in one write count as that many, and lines
 //! typed before evidence was lost as one at most.
 //!
+//! # Status reports
+//!
+//! The pane's OSC 7501 records live with its session ([`PaneStatus`]). A
+//! change in them for a pane with no bound run opens a window, as a mode
+//! edge does, and the changes wait there. A record that names the product a
+//! read found in front counts as interactive evidence for it, so a CLI that
+//! asks before it turns any mode on, such as at a trust question, is found.
+//! Binding applies the waiting changes in the same batch, and no report ever
+//! makes a row without a confirmed process. The reports go when the prompt
+//! returns (the feed), or the process exits or another replaces it before its
+//! command ended. A read that finds nothing in front, or another process in
+//! the run's place, drops the ones that came before it was issued, and only
+//! those: their program is gone, and what came since is the next one's.
+//!
+//! While a run is bound, a holder's picture and another product's reports are
+//! also kept aside, and nothing shows the latter. A read that finds the run
+//! still in front drops them; once its process is gone they are the pane's
+//! records, for the next run of that product.
+//!
+//! Each return to the prompt ends a command, and a run takes the changes of
+//! its own command only: the one the records held when the read that found it
+//! was issued. Later reports wait in the records until a read finds the
+//! run's process still in front, or confirms the next one.
+//!
 //! # Generations and failures
 //!
 //! Each read carries the generation it was issued under. A read, an exit or
@@ -108,19 +135,35 @@
 //! stale run goes on with the same retries. In front of a fresh one it is
 //! taken for the run's own tool, unless the shell came back to its prompt
 //! since a read found the run: then the run is stale. Disconnect and
-//! suspension, a stopped job included (#1086), are never an exit: a dropped
-//! link marks the run stale and stops reading until
+//! suspension, a stopped job included (#1086), are never an exit. A stopped
+//! job read at the prompt counts as a return to it, also in a shell that
+//! sends no marks. A dropped link marks the run stale and stops reading until
 //! [`rebind`](RunTracker::rebind).
+//!
+//! # Panes known by their reports alone
+//!
+//! A pane with no process to read (#1184) is followed, not tracked: nothing
+//! above applies to it, so it has no read, exit wait or screen. Its reports
+//! go to the hub as they are drained. A `clear` makes its run Unknown, and
+//! [`CLEAR_ENDS_MS`] later the run ends unless a report came meanwhile. That
+//! clock has a timer of its own, which no read holds back. A return to the
+//! prompt ends the run at once. While the pane's connection is down its run
+//! is stale and the clock stands still.
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use tauminus_domain::SessionId;
+use tauminus_domain::agent_status::Stamp;
+use tauminus_domain::osc_status::StatusChange;
 
 use super::{Batch, Rebound, Rejected, RunStatus};
+use crate::pane_status::{Arrivals, PaneStatus};
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
+    Unavailable,
 };
 
 /// How often a pane with a badge is read again, in milliseconds.
@@ -144,6 +187,29 @@ pub const CHECK_MS: u64 = 150;
 pub const CHECK_SPACING_MS: u64 = 2000;
 /// Mode edges per [`CHECK_SPACING_MS`] that each get their own read.
 pub const EDGE_READS: usize = 3;
+/// How long after a `clear` a run known by its reports alone ends. Claude
+/// Code sends `clear` after its trust question and `idle` 1.6 s later.
+pub const CLEAR_ENDS_MS: u64 = 3000;
+
+/// A pane with no process to read: its reports are all there is.
+#[derive(Debug)]
+struct Followed {
+    generation: RunGeneration,
+    /// The feed keeps only the latest prompt return between drains.
+    command: Option<u64>,
+    /// The session's OSC 7501 records.
+    status: Arc<PaneStatus>,
+    /// When the run that said `clear` ends, while the link is up.
+    ends: Option<u64>,
+    /// When the link dropped.
+    down: Option<u64>,
+}
+
+impl Followed {
+    fn due(&self, at: u64) -> bool {
+        self.down.is_none() && self.ends.is_some_and(|end| end <= at)
+    }
+}
 
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +230,8 @@ pub enum Evidence {
     /// them; the Enter after it does. The feed leaves out lines that a resync
     /// stands for.
     Submit,
+    /// Ctrl+Z may have stopped the foreground job without a shell mark.
+    Suspend,
     /// The shell returned to its prompt: OSC 133 `D`, or a primary `A`.
     /// The command that ran has ended.
     ///
@@ -196,6 +264,10 @@ pub struct Probe {
     ticket: u64,
     /// When the read was issued: the time passed to [`RunTracker::due`].
     issued: u64,
+    /// The number of the pane's last status report then.
+    reports: u64,
+    /// The command whose reports the records held then.
+    command: u64,
 }
 
 /// What the caller does about exit waits after a call.
@@ -224,6 +296,8 @@ struct Moment {
 #[derive(Debug)]
 struct Pane {
     root: ProbeRoot,
+    /// The session's OSC 7501 records.
+    status: Option<Arc<PaneStatus>>,
     generation: RunGeneration,
     /// The product recognized in front with no interactive evidence: the
     /// pane shows its badge, not a run, until a read finds it gone or its
@@ -243,8 +317,14 @@ struct Pane {
     /// The bound run's process, and whether it is stale. Its status lives
     /// in the hub alone: another producer may have changed it since.
     bound: Option<(ProcessIdentity, bool)>,
-    /// When the bound run was found, or rebound to this pane: a status
-    /// report from before then is not the run's.
+    /// The bound run's CLI.
+    cli: Option<CliId>,
+    /// A report or possible suspension invalidated the screen reader.
+    reread: bool,
+    /// The command the bound run is in: the records' when the latest read
+    /// that found it was issued. It takes the changes of no other.
+    command: u64,
+    /// When the bound run was found, or rebound to this pane.
     found: u64,
     /// When the latest read that found the bound run in front was issued.
     verified: u64,
@@ -303,6 +383,7 @@ impl Pane {
     const fn new(root: ProbeRoot, generation: RunGeneration) -> Self {
         Self {
             root,
+            status: None,
             generation,
             badge: None,
             due: Vec::new(),
@@ -311,6 +392,9 @@ impl Pane {
             interactive: None,
             pending: None,
             bound: None,
+            cli: None,
+            reread: false,
+            command: 0,
             found: 0,
             verified: 0,
             failures: 0,
@@ -329,6 +413,42 @@ impl Pane {
             edges: None,
             dropped: false,
         }
+    }
+
+    /// Whether the records name `cli` and show a state.
+    fn reported(&self, cli: &CliId, command: u64) -> bool {
+        self.status.as_ref().is_some_and(|status| {
+            let records = status.records();
+            records.command() == command
+                && records.app() == Some(cli.as_str())
+                && records.effective().is_some()
+        })
+    }
+
+    /// The bound run's process is gone, and its command's reports with it,
+    /// up to `mark`, or all with none. A later command's stay for its own.
+    fn forget_reports(&self, mark: Option<u64>) {
+        if let Some(status) = &self.status {
+            let mut records = status.records();
+            if records.command() == self.command {
+                let mark = mark.unwrap_or_else(|| records.mark());
+                records.hand_over(mark);
+            }
+        }
+    }
+
+    /// Whether the records show a later command than `command`.
+    fn holds_later(&self, command: u64) -> bool {
+        self.status.as_ref().is_some_and(|status| {
+            let records = status.records();
+            records.command() > command && records.effective().is_some()
+        })
+    }
+
+    fn shows_reports(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.records().effective().is_some())
     }
 
     /// Asks for a read at `time`. One due within [`COALESCE_MS`] of it
@@ -525,6 +645,10 @@ impl Pane {
                 self.at((edge.at + MODE_EDGE_MS).max(now));
             }
         }
+        // What the next program reported while the read was out waits for it.
+        if self.window.is_none() && self.shows_reports() {
+            self.open(now);
+        }
     }
 
     /// The run ended while a window looks on, for a command after it: the
@@ -536,6 +660,17 @@ impl Pane {
         self.advance(generation);
         (self.window, self.restart, self.due) = (window, restart, due);
         self.interactive = window.and_then(|w| self.last_edge.filter(|edge| edge.at >= w.opened));
+    }
+
+    /// A read found another process in the bound run's place. The reports up
+    /// to `mark`, taken when it left, were the old program's. What the new one
+    /// reported since is kept, and a window finds its run.
+    fn replaced(&mut self, generation: RunGeneration, mark: u64, now: u64) {
+        self.forget_reports(Some(mark));
+        self.run_replaced(generation);
+        if self.shows_reports() {
+            self.open(now);
+        }
     }
 
     /// The run's exit wait told its end. The attach state may show what came
@@ -575,6 +710,7 @@ impl Pane {
         self.pending = None;
         self.seen = None;
         self.bound = None;
+        self.cli = None;
         self.failures = 0;
         self.watch_missing = false;
         self.watch_failures = 0;
@@ -611,7 +747,7 @@ impl Pane {
     /// program in front. The prompt then counts as if it came after the read.
     fn found_again(&mut self, issued: u64, now: u64) {
         self.verified = issued;
-        let returned = self.returned.filter(|&at| at >= issued);
+        let returned = self.returned.max(self.prompted).filter(|&at| at >= issued);
         if returned.is_some() && self.window.is_some_and(|window| window.opened >= issued) {
             // A window has been opened since, by the prompt or what followed.
             return;
@@ -638,6 +774,19 @@ impl Pane {
         let since = self.verified..=issued;
         let mut prompts = [self.returned, self.prompted].into_iter().flatten();
         self.fresh_run() && prompts.any(|at| since.contains(&at))
+    }
+
+    /// Whether the run is stale and the shell came back to its prompt since a
+    /// read found it: what the terminal shows then is not the run's.
+    fn left_behind(&self) -> bool {
+        self.stale_run() && self.unverified_since_prompt()
+    }
+
+    /// Whether the shell came back to its prompt since a read found the bound
+    /// run.
+    fn unverified_since_prompt(&self) -> bool {
+        let prompt = self.returned.max(self.prompted);
+        self.bound.is_some() && prompt.is_some_and(|at| at >= self.verified)
     }
 
     /// Once nothing more is due, a command remembered during the window
@@ -682,7 +831,10 @@ impl Pane {
 #[derive(Debug, Default)]
 pub struct RunTracker {
     panes: HashMap<SessionId, Pane>,
+    followed: HashMap<SessionId, Followed>,
     last_ticket: u64,
+    /// The last status report's number.
+    reports: u64,
     /// Evidence taken so far, in every pane.
     order: u64,
 }
@@ -695,6 +847,284 @@ impl RunTracker {
     /// The attach path claimed `session` for the observer at `generation`.
     pub fn track(&mut self, session: SessionId, root: ProbeRoot, generation: RunGeneration) {
         self.panes.insert(session, Pane::new(root, generation));
+    }
+
+    /// The records of the session of a tracked pane.
+    pub fn keep(&mut self, session: SessionId, status: Arc<PaneStatus>) {
+        if let Some(pane) = self.panes.get_mut(&session) {
+            pane.status = Some(status);
+        }
+    }
+
+    /// The attach path claimed `session` with no process to read.
+    pub fn follow(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        status: Arc<PaneStatus>,
+    ) {
+        let pane = Followed {
+            generation,
+            command: None,
+            status,
+            ends: None,
+            down: None,
+        };
+        self.followed.insert(session, pane);
+    }
+
+    /// Whether the pane is known by its reports alone.
+    pub fn follows(&self, session: SessionId) -> bool {
+        self.followed.contains_key(&session)
+    }
+
+    /// One change of a followed pane's records, received at `now`. `painted`
+    /// when a holder's picture made it.
+    pub fn follow_report(
+        &mut self,
+        batch: &mut Batch<'_>,
+        session: SessionId,
+        command: u64,
+        change: StatusChange,
+        painted: bool,
+        now: u64,
+    ) {
+        if self.followed.get(&session).is_some_and(|pane| {
+            pane.command.is_some_and(|last| last != command)
+                || (matches!(change, StatusChange::Report { .. }) && pane.due(now))
+        }) {
+            self.end_followed(batch, session);
+        }
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        let result = match change {
+            StatusChange::Report {
+                report,
+                at,
+                restored,
+            } => {
+                self.reports += 1;
+                let stamp = Stamp {
+                    seq: self.reports,
+                    at,
+                };
+                batch
+                    .followed_report(
+                        session,
+                        pane.generation,
+                        &report,
+                        stamp,
+                        painted || restored,
+                    )
+                    .and_then(|generation| {
+                        pane.command = Some(command);
+                        if generation != pane.generation {
+                            (pane.generation, pane.ends) = (generation, None);
+                        }
+                        if report.state == tauminus_domain::osc_status::StatusState::Clear {
+                            // A second `clear` does not wind the clock back.
+                            // While the link is down it starts once it is up.
+                            let from = pane.down.unwrap_or(now);
+                            pane.ends.get_or_insert(from + CLEAR_ENDS_MS);
+                        } else {
+                            pane.ends = None;
+                        }
+                        if restored {
+                            batch.mark_restored(session, pane.generation, None)?;
+                        }
+                        Ok(())
+                    })
+                    // Read after the link dropped: still last known.
+                    .and_then(|()| match pane.down {
+                        Some(_) => batch.mark_stale(session, pane.generation),
+                        None => Ok(()),
+                    })
+            }
+            StatusChange::Gap => batch.followed_gap(session, pane.generation),
+            StatusChange::StillWorking { .. } => Ok(()),
+        };
+        // The managed path took the pane, or it ended.
+        if matches!(result, Err(Rejected::Managed | Rejected::UnknownSession)) {
+            self.followed.remove(&session);
+        }
+    }
+
+    /// A followed pane's connection was lost or is back at `now`. Lost: its
+    /// run is stale, not ended. Back: the same run, and what was left of a
+    /// `clear`'s wait.
+    pub fn link(&mut self, batch: &mut Batch<'_>, session: SessionId, up: bool, now: u64) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        let result = if up {
+            if let Some(since) = pane.down.take() {
+                pane.ends = pane.ends.map(|ends| ends + now.saturating_sub(since));
+            }
+            batch.reports_back(session, pane.generation)
+        } else {
+            pane.down.get_or_insert(now);
+            batch.mark_stale(session, pane.generation)
+        };
+        if result.is_err() {
+            self.followed.remove(&session);
+        }
+    }
+
+    /// A followed pane's command ended: its run goes.
+    pub fn end_followed(&mut self, batch: &mut Batch<'_>, session: SessionId) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        pane.command = None;
+        pane.ends = None;
+        match batch.advance(session, pane.generation) {
+            Ok(next) => pane.generation = next,
+            Err(_) => {
+                self.followed.remove(&session);
+            }
+        }
+    }
+
+    /// When the next followed run ends by its `clear`.
+    pub fn next_end(&self) -> Option<u64> {
+        self.followed
+            .values()
+            .filter(|pane| pane.down.is_none())
+            .filter_map(|pane| pane.ends)
+            .min()
+    }
+
+    /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old.
+    pub fn end_due(&mut self, batch: &mut Batch<'_>, now: u64) {
+        let due: Vec<_> = self
+            .followed
+            .iter()
+            .filter(|(_, pane)| pane.due(now))
+            .map(|(&session, _)| session)
+            .collect();
+        for session in due {
+            self.end_followed(batch, session);
+        }
+    }
+
+    /// Drains the command's changes if bound or followed, otherwise looks for its run.
+    pub fn reported(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
+        self.drain_reports(session, command, now).0
+    }
+
+    /// A followed pane's changes and their arrival times are taken together.
+    pub(super) fn drain_reports(
+        &mut self,
+        session: SessionId,
+        command: u64,
+        now: u64,
+    ) -> (Vec<StatusChange>, Arrivals) {
+        if let Some(pane) = self.followed.get(&session) {
+            let mut records = pane.status.records();
+            if records.command() != command {
+                return (Vec::new(), Vec::new());
+            }
+            return (records.drain(), pane.status.take_arrivals());
+        }
+        (self.tracked_reports(session, command, now), Vec::new())
+    }
+
+    fn tracked_reports(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
+        let Some(pane) = self.panes.get_mut(&session) else {
+            return Vec::new();
+        };
+        let Some(status) = pane.status.clone() else {
+            return Vec::new();
+        };
+        let shows = {
+            let mut records = status.records();
+            if records.command() != command {
+                return Vec::new();
+            }
+            if pane.bound.is_some() && command == pane.command {
+                return records.drain();
+            }
+            pane.bound.is_some() || records.effective().is_some()
+        };
+        if shows && !pane.dropped {
+            pane.open(now);
+        }
+        Vec::new()
+    }
+
+    /// Whether the pane's bound run is in `command`, so what that command left
+    /// is its own.
+    pub fn runs(&self, session: SessionId, command: u64) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(|pane| pane.bound.is_some() && pane.command == command)
+    }
+
+    /// Applies one change of the pane's records to its bound run. A report
+    /// of another product is refused and changes nothing.
+    pub fn apply_report(
+        &mut self,
+        batch: &mut Batch<'_>,
+        session: SessionId,
+        change: StatusChange,
+    ) {
+        let Some(pane) = self.panes.get_mut(&session) else {
+            return;
+        };
+        let Some((process, _)) = pane.bound else {
+            return;
+        };
+        let generation = pane.generation;
+        let _ = match change {
+            StatusChange::Report {
+                report,
+                at,
+                restored,
+            } => {
+                self.reports += 1;
+                let stamp = Stamp {
+                    seq: self.reports,
+                    at,
+                };
+                batch
+                    .status_report(session, generation, process, &report, stamp)
+                    .and_then(|changed| {
+                        // A report that changed nothing leaves the reader be.
+                        pane.reread |= changed;
+                        if restored {
+                            batch.restored(session, generation, process)?;
+                        }
+                        Ok(())
+                    })
+            }
+            StatusChange::Gap => batch.status_gap(session, generation, process),
+            // An observed run has no hook whose question it would answer.
+            StatusChange::StillWorking { .. } => Ok(()),
+        };
+    }
+
+    /// Applies what waits in the records of a pane with a bound run of their
+    /// command: what was queued at this moment, so output never holds a bind or
+    /// an exit.
+    fn apply_kept(&mut self, batch: &mut Batch<'_>, session: SessionId, cli: &CliId) {
+        let Some(pane) = self.panes.get(&session) else {
+            return;
+        };
+        let Some(status) = &pane.status else {
+            return;
+        };
+        let changes = {
+            let mut records = status.records();
+            if records.command() != pane.command {
+                return;
+            }
+            records.expect(cli.as_str());
+            records.drain()
+        };
+        for change in changes {
+            self.apply_report(batch, session, change);
+        }
     }
 
     /// The attach path rebound `from` to `to` with [`Batch::rebind`], which
@@ -718,7 +1148,8 @@ impl RunTracker {
         let old = self.panes.remove(&from);
         let mut pane = Pane::new(root, generation);
         let mut actions = vec![Action::DropWatch { session: from }];
-        if kept && let Some((process, _)) = old.and_then(|p| p.bound) {
+        if kept && let Some((process, cli)) = old.and_then(|p| Some((p.bound?.0, p.cli))) {
+            pane.cli = cli;
             pane.bound = Some((process, true));
             pane.found = now;
             actions.push(Action::WatchExit {
@@ -732,14 +1163,17 @@ impl RunTracker {
         actions
     }
 
-    /// A reset of the pane, in the hub and here at once: its run goes, a new
-    /// generation starts, and nothing is looked for until new evidence.
+    /// Start a new generation. An unbound pane keeps its early reports
+    /// across a resync because the pump recorded them before queuing notices.
     pub fn reset(&mut self, batch: &mut Batch<'_>, session: SessionId) -> Vec<Action> {
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };
         match batch.advance(session, pane.generation) {
             Ok(next) => {
+                if pane.bound.is_some() {
+                    pane.forget_reports(None);
+                }
                 pane.advance(next);
                 vec![Action::DropWatch { session }]
             }
@@ -776,6 +1210,7 @@ impl RunTracker {
     /// For a dropped link this comes after its reconnect window, never at
     /// the drop: a later [`rebind`](Self::rebind) needs the run kept here.
     pub fn forget(&mut self, session: SessionId) -> Vec<Action> {
+        self.followed.remove(&session);
         if self.panes.remove(&session).is_some() {
             vec![Action::DropWatch { session }]
         } else {
@@ -785,9 +1220,13 @@ impl RunTracker {
 
     /// The switch went off: every wait goes and no work is left.
     pub fn shutdown(&mut self) -> Vec<Action> {
+        // A followed pane has no wait, and its claim goes the same way.
+        let followed = self.followed.drain().map(|(session, _)| session);
         self.panes
             .drain()
-            .map(|(session, _)| Action::DropWatch { session })
+            .map(|(session, _)| session)
+            .chain(followed)
+            .map(|session| Action::DropWatch { session })
             .collect()
     }
 
@@ -817,6 +1256,13 @@ impl RunTracker {
                 pane.submit(now);
             }
             Evidence::Reconnect => pane.open(now),
+            Evidence::Suspend => {
+                if pane.bound.is_some() {
+                    pane.prompted = Some(now);
+                    pane.reread = true;
+                    pane.open_spaced(now);
+                }
+            }
             Evidence::CommandStart => {
                 let earlier = pane.last_command.replace(seen);
                 if pane.fresh_run() {
@@ -897,18 +1343,51 @@ impl RunTracker {
     /// what it stands for. One known already changes nothing.
     pub fn came_back(&mut self, session: SessionId, at: u64) {
         if let Some(pane) = self.panes.get_mut(&session) {
+            pane.reread |= pane.bound.is_some() && at >= pane.verified;
             pane.prompted = pane.prompted.max(Some(at));
         }
     }
 
     /// The pane's bound run, stale or not, the generation it is bound
-    /// under, and when it was found: what a status report from the pane's
-    /// output is checked against. A report from before it was found is
-    /// not the run's (ADR 0051).
+    /// under, and when it was found.
     pub fn bound(&self, session: SessionId) -> Option<(RunGeneration, ProcessIdentity, u64)> {
         let pane = self.panes.get(&session)?;
         pane.bound
             .map(|(process, _)| (pane.generation, process, pane.found))
+    }
+
+    /// The bound run whose screen is to be read, and its CLI: not while its
+    /// link is down, nor while its program reports itself with OSC 7501, nor
+    /// while it is stale behind a prompt of the shell, until a read finds it
+    /// in front again.
+    pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
+        let pane = self.panes.get(&session)?;
+        let cli = pane.cli.as_ref()?;
+        let hidden = pane.dropped || pane.left_behind() || pane.reported(cli, pane.command);
+        (pane.bound.is_some() && !hidden).then_some((pane.generation, cli))
+    }
+
+    /// Whether the shell came back to its prompt and no read has found the
+    /// bound run in front since: what the terminal shows may be another
+    /// program's, so nothing its screen says counts.
+    pub fn at_prompt(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(Pane::unverified_since_prompt)
+    }
+
+    pub(super) fn take_screen_restore(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .and_then(|pane| pane.status.as_ref())
+            .is_some_and(|status| status.take_screen_restore())
+    }
+
+    /// Whether the old reader and any signals it queued must be discarded.
+    pub fn take_reread(&mut self, session: SessionId) -> bool {
+        self.panes
+            .get_mut(&session)
+            .is_some_and(|pane| std::mem::take(&mut pane.reread))
     }
 
     /// When the next read falls due, for the caller's timer.
@@ -937,6 +1416,10 @@ impl RunTracker {
             pane.issued(now);
             self.last_ticket += 1;
             pane.in_flight = Some(self.last_ticket);
+            let (reports, command) = pane.status.as_ref().map_or((0, 0), |status| {
+                let records = status.records();
+                (records.mark(), records.command())
+            });
             probes.insert(
                 session,
                 Probe {
@@ -945,6 +1428,8 @@ impl RunTracker {
                     generation: pane.generation,
                     ticket: self.last_ticket,
                     issued: now,
+                    reports,
+                    command,
                 },
             );
         }
@@ -969,8 +1454,16 @@ impl RunTracker {
         }
         pane.in_flight = None;
         let mut actions = Vec::new();
+        let suspended = matches!(read, ForegroundRead::Unavailable(Unavailable::Suspended));
         match read {
             ForegroundRead::NoForeground => {
+                if let Some(status) = &pane.status {
+                    let mut records = status.records();
+                    if records.command() == probe.command {
+                        records.drop_aside(probe.reports);
+                        records.hand_over(probe.reports);
+                    }
+                }
                 pane.failures = 0;
                 pane.pending = None;
                 if pane.badge.take().is_some()
@@ -1027,7 +1520,7 @@ impl RunTracker {
             }
             ForegroundRead::Candidate(candidate) => {
                 pane.failures = 0;
-                match self.candidate(batch, session, candidate, probe.issued, now) {
+                match self.candidate(batch, candidate, probe, now) {
                     Ok(more) => actions.extend(more),
                     Err(rejected) => return self.lost(session, rejected),
                 }
@@ -1036,6 +1529,11 @@ impl RunTracker {
                 }
             }
             ForegroundRead::Unavailable(_) | ForegroundRead::Failed(_) => {
+                // The shell is at its prompt with the job stopped, also in a
+                // shell that sends no marks: that is a return to the prompt.
+                if suspended {
+                    pane.prompted = pane.prompted.max(Some(probe.issued));
+                }
                 if let Err(rejected) = self.failed(batch, session, now) {
                     return self.lost(session, rejected);
                 }
@@ -1045,6 +1543,11 @@ impl RunTracker {
             // Whatever is in front, the run may end without any input.
             actions.extend(pane.wait_again(session));
             pane.settle(now);
+            // A command ended while the read was out: what the next one
+            // reported waits for a read of its own.
+            if !pane.dropped && pane.holds_later(probe.command) {
+                pane.open(now);
+            }
         }
         actions
     }
@@ -1052,11 +1555,11 @@ impl RunTracker {
     fn candidate(
         &mut self,
         batch: &mut Batch<'_>,
-        session: SessionId,
         candidate: Candidate,
-        issued: u64,
+        probe: Probe,
         now: u64,
     ) -> Result<Vec<Action>, Rejected> {
+        let session = probe.session;
         let Some(pane) = self.panes.get_mut(&session) else {
             return Ok(Vec::new());
         };
@@ -1080,28 +1583,51 @@ impl RunTracker {
                     *stale = false;
                     batch.mark_fresh(session, pane.generation, *process)?;
                 }
-                pane.found_again(issued, now);
+                let process = *process;
+                if let Some(status) = &pane.status {
+                    status.records().drop_aside(probe.reports);
+                }
+                pane.found_again(probe.issued, now);
+                if pane.watch_missing {
+                    pane.watch_missing = false;
+                    actions.push(Action::WatchExit {
+                        session,
+                        generation: pane.generation,
+                        process,
+                    });
+                }
+                // Still in front after what the records took for a command's
+                // end, such as a mark it wrote itself.
+                if pane.command != probe.command {
+                    pane.command = probe.command;
+                    self.apply_kept(batch, session, &candidate.cli);
+                }
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one.
             let next = batch.advance(session, pane.generation)?;
-            pane.run_replaced(next);
+            pane.replaced(next, probe.reports, now);
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
         // the first was applied: a slow first read may have sampled late.
-        let confirmed = pane
+        let sampled = pane
             .pending
             .as_ref()
-            .is_some_and(|(first, at)| *first == candidate && issued >= *at + MIN_APART_MS);
-        if confirmed && pane.interactive.is_some() {
+            .and_then(|(first, at)| (*first == candidate).then_some(*at));
+        let confirmed = sampled.is_some_and(|at| probe.issued >= at + MIN_APART_MS);
+        let interactive =
+            pane.interactive.is_some() || pane.reported(&candidate.cli, probe.command);
+        if confirmed && interactive {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status)?;
             // The run replaces the badge in the hub.
             pane.badge = None;
             pane.bound = Some((candidate.process, false));
+            pane.cli = Some(candidate.cli.clone());
+            pane.command = probe.command;
             pane.found = now;
-            pane.verified = issued;
+            pane.verified = probe.issued;
             pane.pending = None;
             pane.due.clear();
             pane.restart = None;
@@ -1110,6 +1636,9 @@ impl RunTracker {
                 generation: pane.generation,
                 process: candidate.process,
             });
+            // Bind first, then what the CLI reported meanwhile: the row
+            // starts at it.
+            self.apply_kept(batch, session, &candidate.cli);
             return Ok(actions);
         }
         if confirmed && pane.badge.as_ref() != Some(&candidate.cli) {
@@ -1120,11 +1649,7 @@ impl RunTracker {
             batch.recognize(session, pane.generation, Some(candidate.cli.clone()))?;
             pane.badge = Some(candidate.cli.clone());
         }
-        let same = pane
-            .pending
-            .as_ref()
-            .is_some_and(|(first, _)| *first == candidate);
-        if !same {
+        if sampled.is_none() {
             // A new identity: evidence from before the latest submit or
             // command start may be an earlier command's. With none
             // recorded, everything stays. A later Enter changes nothing,
@@ -1140,13 +1665,13 @@ impl RunTracker {
         // to arrive; a confirmation alone cannot supply it. After the last
         // planned probe only one confirmation is allowed, so an identity
         // that keeps changing cannot keep the window reading.
-        let first = pane.pending.as_ref().map_or(now, |(_, at)| *at);
+        let first = sampled.unwrap_or(now);
         let confirm = first + CONFIRM_MS;
         let soon = pane
             .due
             .iter()
             .any(|&t| t >= first + MIN_APART_MS && t <= confirm);
-        if !confirmed && !soon && pane.interactive.is_some() {
+        if !confirmed && !soon && interactive {
             let allowed = match &mut pane.window {
                 Some(window) if window.done => !std::mem::replace(&mut window.late_confirm, true),
                 Some(_) => true,
@@ -1186,8 +1711,9 @@ impl RunTracker {
         session: SessionId,
         generation: RunGeneration,
         process: ProcessIdentity,
+        now: u64,
     ) -> Vec<Action> {
-        self.ended(batch, session, generation, process, Pane::run_exited)
+        self.ended(batch, session, generation, process, now, Pane::run_exited)
     }
 
     fn ended(
@@ -1196,6 +1722,7 @@ impl RunTracker {
         session: SessionId,
         generation: RunGeneration,
         process: ProcessIdentity,
+        now: u64,
         go_on: impl FnOnce(&mut Pane, RunGeneration),
     ) -> Vec<Action> {
         let Some(pane) = self.panes.get_mut(&session) else {
@@ -1206,7 +1733,11 @@ impl RunTracker {
         }
         match batch.exited(session, generation, process) {
             Ok(next) => {
+                pane.forget_reports(None);
                 go_on(pane, next);
+                if !pane.dropped && pane.shows_reports() {
+                    pane.open(now);
+                }
                 vec![Action::DropWatch { session }]
             }
             Err(Rejected::IdentityChanged) => Vec::new(),
@@ -1226,7 +1757,9 @@ impl RunTracker {
         now: u64,
     ) -> Vec<Action> {
         match error {
-            ExitWatchError::Gone => self.ended(batch, session, generation, process, Pane::run_gone),
+            ExitWatchError::Gone => {
+                self.ended(batch, session, generation, process, now, Pane::run_gone)
+            }
             ExitWatchError::Unavailable(_) | ExitWatchError::Failed(_) => {
                 match self.watch_lost(batch, session, generation, process, now) {
                     Ok(()) => Vec::new(),

@@ -7,6 +7,7 @@ import { render } from "vitest-browser-react";
 import { cdp, page, userEvent } from "vitest/browser";
 import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
+import { SIZE_APART_MS } from "@/features/terminal/input-queue.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
@@ -82,6 +83,8 @@ async function phone(beforeAnswer?: () => Promise<void>, prod = false) {
   const view = await render(<Root shell={shell} />);
   const command = view.getByRole("textbox", { name: "Command" });
   await expect.element(command).toBeEnabled();
+  // Input right after a size waits, and then goes out in one write.
+  await new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
   const terminal = shell.workspace.terminal(shell.workspace.activeTab!.focused)!;
   return {
     view,
@@ -479,7 +482,7 @@ it.each(["expanded", "compact"] as const)(
 async function undoKeyboardReplacement(editor: HTMLTextAreaElement) {
   await userEvent.keyboard("x");
   await expect.element(editor).toHaveValue("x");
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("spoken");
 }
 
@@ -493,7 +496,7 @@ async function commitImeReplacement(editor: HTMLTextAreaElement) {
 
 async function undoImeReplacement(editor: HTMLTextAreaElement) {
   await commitImeReplacement(editor);
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("spoken");
 }
 
@@ -519,7 +522,7 @@ async function backspaceThenType(editor: HTMLTextAreaElement) {
 
 async function backspaceThenUndoTyping(editor: HTMLTextAreaElement) {
   await backspaceThenType(editor);
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("");
 }
 
@@ -652,7 +655,7 @@ it.each([
     action: "Redo",
     edit: async (editor: HTMLTextAreaElement) => {
       await undoKeyboardReplacement(editor);
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
     },
     value: "x",
     writes: ["x", "\r"],
@@ -661,7 +664,7 @@ it.each([
     action: "native Undo of consecutive Backspaces",
     edit: async (editor: HTMLTextAreaElement) => {
       await backspaceThenUndoTyping(editor);
-      await userEvent.keyboard("{Control>}z{/Control}".repeat("spoken".length));
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}".repeat("spoken".length));
     },
     value: "spoken",
     writes: ["\u001b[200~spoken\u001b[201~"],
@@ -732,7 +735,7 @@ it.each([
     action: "Redo of an IME commit",
     edit: async (editor: HTMLTextAreaElement) => {
       await undoImeReplacement(editor);
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
     },
     value: "typed",
     writes: ["typed", "\r"],
@@ -748,11 +751,11 @@ it.each([
       await replace("x");
       await replace("spoken");
       await replace("y");
-      await userEvent.keyboard("{Control>}z{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
       await expect.element(editor).toHaveValue("spoken");
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
       await expect.element(editor).toHaveValue("y");
-      await userEvent.keyboard("{Control>}z{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
     },
     value: "spoken",
     writes: ["spoken", "\r"],
@@ -987,11 +990,12 @@ it("sends a command on a production host and masked input as keys without a dial
   await expect.element(password).toHaveAttribute("type", "password");
   const passwordBounds = password.element().getBoundingClientRect();
   expect(Math.min(passwordBounds.width, passwordBounds.height)).toBeGreaterThanOrEqual(44);
-  expect(received).toEqual(["sudo demo", "\r"]);
+  // In one write when the terminal just told its size.
+  await expect.poll(() => received.join("")).toBe("sudo demo\r");
   await expect.element(view.getByRole("button", { name: "Expand input" })).toBeDisabled();
   await password.fill("fixture");
   await view.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => received).toEqual(["sudo demo", "\r", "fixture", "\r"]);
+  await expect.poll(() => received.join("")).toBe("sudo demo\rfixture\r");
   await expect.element(command).toHaveValue("");
   await expect.element(view.getByRole("dialog")).not.toBeInTheDocument();
 });

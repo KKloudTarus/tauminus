@@ -175,7 +175,7 @@ The comparison starts at `0ac58f03`, the parent of the commit introducing the re
 
 The tray uses Tauri's `tray-icon` feature. The `tray-icon` driver remains behind `tauri`, the `rfd` dialog driver behind `tauri-plugin-dialog`, and agent screen parsing through `vte` behind `tauminus-agents`. The direct callers of banned drivers are checked by `cargo deny check bans`. Hugeicons supplies control and folder glyphs through the desktop icon registry. CodeMirror and Lezer supply editor state, views, language services, highlighting and merge views. The headless xterm parser replays saved terminal frames.
 
-Sizes include documentation and platform binaries. The crates.io API reports compressed archive bytes (`crate_size`). The npm registry reports unpacked bytes (`dist.unpackedSize`). Licences come from the pinned releases. The original maintenance checks ran on 2026-12-08, 2026-12-10, 2026-12-15 and 2026-12-16. Rows added or updated later were checked on 2026-12-26.
+Sizes include documentation and platform binaries. The crates.io API reports compressed archive bytes (`crate_size`). The npm registry reports unpacked bytes (`dist.unpackedSize`). Licences come from the pinned releases. The original maintenance checks ran on 2026-12-08, 2026-12-10, 2026-12-15 and 2026-12-16. Rows added or updated later were checked on 2026-12-26 and 2026-12-29. The winreg row was checked on 2026-12-30.
 
 For GitHub repositories, **Last activity** is the last push, including monorepo activity. **Active** means a push in the year before the check. **Quiet** means an older push. **Archived** uses the repository flag. For other or unavailable repositories, **Listed** means the crate was not yanked or the npm release was not deprecated. The date is the latest stable crate release or the pinned npm release. Existing advisory exceptions are documented in `deny.toml`.
 
@@ -188,7 +188,7 @@ Run `pnpm --filter @tauminus/desktop check:inventory` to check rows and counts a
 The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell widths for wrapping and editing. It still drops combining marks from the stored text. With the locked Cargo and desktop dependencies installed, run `node ci/agent-widths.mjs` to compare every Unicode scalar. After updating either width provider, regenerate the differing ranges with `node ci/agent-widths.mjs --write` and run the comparison again.
 
 <details>
-<summary>Rust packages (170)</summary>
+<summary>Rust packages (172)</summary>
 
 | Package and resolved version | Purpose | Declared SPDX licence | Maintenance | Last activity | Bytes |
 | --- | --- | --- | --- | --- | ---: |
@@ -217,6 +217,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `elliptic-curve@0.14.3` | Provides elliptic-curve traits and key types used by the SSH stack | Apache-2.0 OR MIT | Active | 2026-12-07 | 51,761 |
 | `embed-resource@3.0.12` | Windows resource compiler | MIT | Active | 2026-11-21 | 20,995 |
 | `encoding_rs@0.8.44` | A Gecko-oriented implementation of the Encoding Standard | (Apache-2.0 OR MIT) AND BSD-3-Clause | Active | 2026-11-18 | 554,960 |
+| `file-id@0.2.3` | Utility for reading inode numbers (Linux, MacOS) and file IDs (Windows) | MIT OR Apache-2.0 | Active | 2026-12-29 | 10,148 |
 | `filedescriptor@0.8.3` | More ergonomic wrappers around RawFd and RawHandle | MIT | Active | 2026-12-07 | 12,635 |
 | `flate2@1.1.11` | DEFLATE compression and decompression exposed as Read/BufRead/Write streams. Supports miniz_oxide and multiple zlib implementations. Supports zlib, gzip, and raw deflate streams | MIT OR Apache-2.0 | Active | 2026-11-21 | 89,270 |
 | `fontconfig-parser@0.5.9` | Fontconfig file parser | MIT | Active | 2026-12-20 | 42,310 |
@@ -354,6 +355,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `windows-sys@0.101.0` | Windows API bindings | MIT OR Apache-2.0 | Active | 2026-12-26 | 2,520,717 |
 | `windows-threading@0.101.0` | Windows threading | MIT OR Apache-2.0 | Active | 2026-12-08 | 11,284 |
 | `windows-time@0.101.0` | Windows time types | MIT OR Apache-2.0 | Active | 2026-12-08 | 12,681 |
+| `winreg@0.10.1` | Read installed WSL distributions without launching WSL | MIT | Active | 2026-03-14 | 25,725 |
 | `x11rb@0.14.0` | Rust bindings to X11 | MIT OR Apache-2.0 | Active | 2026-12-14 | 219,227 |
 | `x11rb-protocol@0.14.0` | Rust bindings to X11 | MIT OR Apache-2.0 | Active | 2026-12-14 | 513,842 |
 | `x509-parser@0.18.1` | X.509 certificate parser | MIT OR Apache-2.0 | Active | 2026-08-06 | 102,625 |
@@ -558,6 +560,20 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 
 </details>
 
+### Shipped binaries
+
+The Windows installers carry two prebuilt, signed files that no lockfile lists.
+They come from the NuGet package `Microsoft.Windows.Console.ConPTY`, x64, file
+version 1.25.2609.30003, and are kept with their licence under
+`apps/desktop/src-tauri/console-host/`. `SHA256SUMS` there pins the version
+folder, the names and the hashes for the build, the app, the tests and the
+release check (#1181). The last activity date is the release of the pinned
+package on nuget.org.
+
+| Package and resolved version | Purpose | Declared SPDX licence | Maintenance | Last activity | Bytes |
+| --- | --- | --- | --- | --- | ---: |
+| `Microsoft.Windows.Console.ConPTY@1.25.260930003` | `conpty.dll` and `OpenConsole.exe`, the console host of local terminals on Windows | MIT | Listed | 2026-10-02 | 1,208,984 |
+
 ## IPC and generated bindings
 
 The webview reaches the backend only through `apps/desktop/src/ipc`. The
@@ -618,7 +634,9 @@ storage for `tauminus.*` keys. [ADR 0042](adr/0042-device-state.md)
 O(log n), where rewriting a JSON file per layout change would be O(file size).
 It holds no secret and has no cipher. The schema version is in `user_version`.
 A newer version is refused in place, and a corrupt file moves to
-`state.db.broken-<time>` with a notice. `projects.json` and `settings.json` keep
+`state.db.broken-<time>` with a notice at each start until the user dismisses
+it. If the file cannot be used or set aside, the window says why. Where only the
+user can decide, it offers to start empty from the next launch. `projects.json` and `settings.json` keep
 the `hosts.json` pattern: versioned, atomic write, conflict check before each
 write. Device layout, seen marks, agent modes and session records stay on the device.
 
@@ -795,10 +813,15 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
 
 - The grid is a `char` per cell with the main and alternate screens and no
   scrollback: about 80 KiB at 50 x 200 with both screens allocated.
-- OSC 7501 reports go out at once. Of the reports in one chunk, the last
-  turn end (`done` or `error`) and the last report after it go out, in
-  output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
-  and BEL in one chunk go out as one weak report.
+- OSC 7501 changes go out in output order, every one of them (ADR 0037):
+  at most eight wait to be read, and past that the first eight, a gap and
+  the latest state are kept. Changes the full queue held back across several
+  batches keep the same bound. OSC 9, OSC 777 and BEL in one chunk go out as
+  one weak report.
+- Dropped output marks the screen source stale. Only the screen read again
+  ends that mark, by a rule's match or by a whole redraw that matches none,
+  so a later OSC 7501 or hook report cannot open sending over a prompt the
+  lost output drew.
 - A named root OSC 7501 `blocked` report with `kind=question` and display
   text may include the optional Tauminus extension `tauminuskeys`. Its
   comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
@@ -972,6 +995,7 @@ overlap.
 The workspace allows 16 panes per tab (`MAX_PANES_PER_TAB`) with no
 workspace-wide pane count check. A pane closes
 when its shell exits with code 0. Any other exit leaves the message visible.
+The pane of an agent stays after any exit, with its last screen.
 
 The backend keeps tabs, pane trees and layout on this device in `state.db`
 ([ADR 0042](adr/0042-device-state.md)). The Workspaces use case

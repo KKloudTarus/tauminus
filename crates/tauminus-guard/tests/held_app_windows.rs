@@ -253,7 +253,8 @@ impl App {
 
     fn restore(&self) -> Vec<SessionId> {
         let (shells, launcher) = (self.shells.clone(), Arc::clone(&self.launcher));
-        self.blocking(move || shells.restore(&*launcher, None));
+        let kept: Arc<dyn KeptShells> = launcher;
+        self.blocking(move || shells.restore(&kept, None));
         let all = self.sessions.list().into_iter();
         all.filter(|one| one.end.is_none())
             .map(|one| one.id)
@@ -381,6 +382,7 @@ fn the_next_app_goes_on_with_a_shell() {
 /// What the app notes for an agent's terminal: the agent it runs.
 fn agent_note() -> HeldNote {
     HeldNote {
+        reports_only: false,
         agent: Some(HeldAgent::new(
             &LaunchToken::from_bytes([7; 16]),
             AgentCli::Codex,
@@ -424,7 +426,8 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
     );
     let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
     let list = Arc::clone(&agents);
-    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    let kept: Arc<dyn KeptShells> = launcher;
+    next.blocking(move || shells.restore(&kept, Some((&list, &screens))));
     let rows = agents.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attached, Some(agent));

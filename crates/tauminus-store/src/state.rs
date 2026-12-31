@@ -94,7 +94,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use files::{Cause, Health, Phase, Record, state_error};
+use files::{ActiveFiles, Cause, Health, Phase, Record, state_error};
 
 /// Jobs the writer's queue holds before a call fails with `Busy`.
 pub const QUEUE_JOBS: usize = 1024;
@@ -114,6 +114,13 @@ pub struct StateOpened {
     /// Set by every open while a finished quarantine has not been dismissed,
     /// so each window can show it (ADR 0042).
     pub notice: Option<QuarantineNotice>,
+}
+
+/// The exact source set and journal observed for a recovery prompt under lock.
+#[derive(Debug, Clone)]
+pub struct StateRecoveryChoice {
+    refusal: StateError,
+    generation: String,
 }
 
 /// The SQLite state store. Dropping it closes the connection after the
@@ -151,60 +158,134 @@ impl SqliteStateStore {
     /// # Errors
     /// As [`open`](Self::open).
     pub fn open_at(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, false)
+        Self::open_with(dir, now_secs, false, None, None)
     }
 
     /// Starts empty on the user's choice after a refusal: quarantines the
     /// existing file with its WAL and shm file, then creates a fresh one.
     ///
     /// # Errors
-    /// As [`open`](Self::open).
+    /// As [`open`](Self::open), or [`StateError::Unavailable`] when the
+    /// workspace can be opened again and should be used after a restart.
     pub fn start_empty(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, true)
+        Self::open_with(dir, now_secs, true, None, None)
     }
 
-    fn open_with(dir: &Path, now_secs: u64, reset: bool) -> Result<StateOpened, StateError> {
+    /// Starts empty only for the refusal the user was shown. A changed
+    /// condition requires restarting to review it and make a fresh choice.
+    /// An existing, valid recovery record can still resume a partial reset.
+    ///
+    /// # Errors
+    /// As [`start_empty`](Self::start_empty), or [`StateError::Unavailable`]
+    /// when the current refusal differs from `expected`.
+    pub fn start_empty_after(
+        dir: &Path,
+        now_secs: u64,
+        expected: &StateError,
+    ) -> Result<StateOpened, StateError> {
+        Self::open_with(dir, now_secs, true, Some(expected), None)
+    }
+
+    /// Observes the files for a recovery prompt while holding the workspace lock.
+    ///
+    /// # Errors
+    /// The refusal changed, the lock is busy, or a source cannot be observed.
+    pub fn recovery_choice(
+        dir: &Path,
+        refusal: &StateError,
+    ) -> Result<StateRecoveryChoice, StateError> {
+        create_dir_private(dir)?;
+        let _lock = lock(dir)?;
+        files::check_regular(dir)?;
+        recheck_choice(dir, refusal)?;
+        Ok(StateRecoveryChoice {
+            refusal: refusal.clone(),
+            generation: files::recovery_generation(dir)?,
+        })
+    }
+
+    /// Applies only the exact recovery choice that was previously observed.
+    ///
+    /// # Errors
+    /// As [`start_empty_after`](Self::start_empty_after), or a changed source set.
+    pub fn start_empty_for_choice(
+        dir: &Path,
+        now_secs: u64,
+        choice: &StateRecoveryChoice,
+    ) -> Result<StateOpened, StateError> {
+        Self::open_with(
+            dir,
+            now_secs,
+            true,
+            Some(&choice.refusal),
+            Some(&choice.generation),
+        )
+    }
+
+    fn open_with(
+        dir: &Path,
+        now_secs: u64,
+        reset: bool,
+        expected: Option<&StateError>,
+        generation: Option<&str>,
+    ) -> Result<StateOpened, StateError> {
         create_dir_private(dir)?;
         let lock = lock(dir)?;
         files::check_regular(dir)?;
-        // Starting empty also clears what stops a start: a record that
-        // cannot be read, or one whose resume fails, is moved aside and
-        // listed in the notice. Nothing is deleted.
-        let mut earlier: Vec<String> = Vec::new();
-        let mut record = match files::read_record(dir) {
-            Ok(record) => record,
-            Err(_) if reset => {
-                earlier.push(files::archive_record(dir, now_secs)?);
-                None
-            }
-            Err(error) => return Err(error),
-        };
+        check_observed_choice(dir, generation, expected)?;
+        let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
+        let healthy;
+        (record, healthy) = prepare_existing_record(dir, now_secs, record, reset)?;
+        if let Some(current) = record.as_ref() {
+            // The source may have been restored while an earlier launch was
+            // blocked. Recheck an existing phase-1 record before any move,
+            // on normal startup as well as an explicit reset. A record just
+            // created by this call still carries the user's fresh choice.
+            recheck_phase_one(dir, reset, current)?;
+        }
         let mut fresh_made = false;
         let mut resumed = false;
         if reset && let Some(current) = record.clone().filter(|r| r.phase != Phase::NoticePending) {
-            if let Ok((done, made)) = advance(dir, current.clone()) {
-                fresh_made = made;
-                resumed = true;
-                record = Some(done);
-            } else {
-                // The record is archived, so what it did is carried forward:
-                // its own paths and every file already moved under its
-                // stamp, which the record may not yet list. Files still at
-                // their original names are moved by the quarantine below.
-                // A set keeps this linear in the paths.
-                let mut seen: std::collections::HashSet<String> = earlier.iter().cloned().collect();
-                for path in current
-                    .paths
-                    .iter()
-                    .cloned()
-                    .chain(files::archived_paths(dir, &current.stamp))
+            match advance(dir, now_secs, current.clone()) {
+                Ok((done, made)) => {
+                    fresh_made = made;
+                    resumed = true;
+                    record = Some(done);
+                }
+                Err(error)
+                    if !matches!(
+                        &error,
+                        StateError::Quarantine(_)
+                            | StateError::Corrupt(_)
+                            | StateError::NewerVersion { .. }
+                            | StateError::NewerVersionWithWarning { .. }
+                            | StateError::TooLarge { .. }
+                            | StateError::TooLargeWithWarning { .. }
+                    ) =>
                 {
-                    if seen.insert(path.clone()) {
-                        earlier.push(path);
+                    return Err(error);
+                }
+                Err(_) => {
+                    if let Some(expected) = expected {
+                        recheck_choice(dir, expected)?;
+                    }
+                    carry_forward(dir, &current, &mut earlier);
+                    // A file that joined an archive after the moves also has
+                    // to be separated before the archive is listed.
+                    if current.phase == Phase::Renaming
+                        || files::check_archive_groups(dir, &current).is_err()
+                    {
+                        record = Some(files::retarget(
+                            dir,
+                            now_secs,
+                            &current,
+                            std::mem::take(&mut earlier),
+                        )?);
+                    } else {
+                        earlier.push(files::archive_record(dir, now_secs)?);
+                        record = None;
                     }
                 }
-                earlier.push(files::archive_record(dir, now_secs)?);
-                record = None;
             }
         }
         if record.is_none()
@@ -219,16 +300,10 @@ impl SqliteStateStore {
                 .as_ref()
                 .is_none_or(|r| r.phase == Phase::NoticePending)
             && (files::any_exists(dir) || (reset && !earlier.is_empty()))
+            && needs_quarantine(dir, reset, !earlier.is_empty(), healthy.as_ref())?
         {
-            let damaged = reset || {
-                // Sidecars without a main file are quarantined too: a WAL
-                // can hold committed transactions.
-                !files::main_path(dir).exists() || files::diagnose(dir)? != Health::Healthy
-            };
-            if damaged {
-                earlier.extend(record.take().map(|r| r.paths).unwrap_or_default());
-                record = Some(files::begin(dir, now_secs, std::mem::take(&mut earlier))?);
-            }
+            earlier.extend(record.take().map(|r| r.paths).unwrap_or_default());
+            record = Some(files::begin(dir, now_secs, std::mem::take(&mut earlier))?);
         }
         if let Some(current) = record.take() {
             if current.phase == Phase::NoticePending {
@@ -237,7 +312,7 @@ impl SqliteStateStore {
                 files::sync_dir(dir)?;
                 record = Some(current);
             } else {
-                let (current, made) = advance(dir, current)?;
+                let (current, made) = advance(dir, now_secs, current)?;
                 fresh_made = fresh_made || made;
                 record = Some(current);
             }
@@ -250,14 +325,17 @@ impl SqliteStateStore {
                 // fails is an environment problem and is not moved.
                 Some(_) if !fresh_made => {
                     let started = begin(dir, now_secs, record.take())?;
-                    let (current, _) = advance(dir, started)?;
+                    let (current, _) = advance(dir, now_secs, started)?;
                     record = Some(current);
                     connect(&files::main_path(dir)).map_err(Failure::into_error)?
                 }
                 _ => return Err(failure.into_error()),
             },
         };
-        let notice = record.as_ref().map(|r| r.notice(dir));
+        let notice = match record {
+            Some(_) => files::pending_notice(dir)?,
+            None => None,
+        };
         Ok(StateOpened {
             store: Self::spawn(dir.to_path_buf(), conn, lock),
             notice,
@@ -540,17 +618,421 @@ fn begin(dir: &Path, now_secs: u64, earlier: Option<Record>) -> Result<Record, S
     files::begin(dir, now_secs, earlier.map(|r| r.paths).unwrap_or_default())
 }
 
+/// Rechecks under the store lock: a launch-time refusal may have cleared.
+/// An unusable record still requires a choice; orphan sidecars may hold data.
+/// `healthy` holds the files this start already found healthy, if it did.
+fn needs_quarantine(
+    dir: &Path,
+    reset: bool,
+    record_unusable: bool,
+    healthy: Option<&ActiveFiles>,
+) -> Result<bool, StateError> {
+    if (reset && record_unusable) || !files::main_path(dir).exists() {
+        return Ok(true);
+    }
+    if !reset && healthy.is_some_and(|files| files.unchanged(dir)) {
+        return Ok(false);
+    }
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) if reset => Err(StateError::Unavailable(
+            "the workspace can be opened again; quit and reopen Tauminus to use it".into(),
+        )),
+        Ok(health) => Ok(health != Health::Healthy),
+        Err(
+            StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. },
+        ) if reset => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_observed_choice(
+    dir: &Path,
+    expected: Option<&str>,
+    refusal: Option<&StateError>,
+) -> Result<(), StateError> {
+    if let Some(expected) = expected
+        && files::recovery_generation(dir)? != expected
+    {
+        // Preserve a useful read-only diagnosis, such as a restored healthy
+        // workspace. Even an identical refusal cannot authorize changed files.
+        if let Some(refusal) = refusal {
+            recheck_choice(dir, refusal)?;
+        }
+        return Err(StateError::Unavailable(
+            "the workspace files changed; quit and restart Tauminus to review them before choosing Start empty again".into()
+        ));
+    }
+    Ok(())
+}
+
+/// Also returns the active files when they were diagnosed as healthy, so an
+/// unchanged workspace is not diagnosed again.
+fn prepare_existing_record(
+    dir: &Path,
+    now_secs: u64,
+    record: Option<Record>,
+    reset: bool,
+) -> Result<(Option<Record>, Option<ActiveFiles>), StateError> {
+    let Some(record) = record else {
+        return Ok((None, None));
+    };
+    if record.phase == Phase::Creating {
+        check_creating_sidecars(dir)?;
+    }
+    let healthy = if matches!(record.phase, Phase::Creating | Phase::NoticePending)
+        && !reset
+        && files::main_path(dir).exists()
+    {
+        refuse_unusable_version_or_size(dir)?
+    } else {
+        None
+    };
+    let record = prepare_completed_record(dir, now_secs, record)?;
+    Ok((Some(record), healthy))
+}
+
+/// A refused workspace stays as it is, and so does its record. Any other
+/// failure is left to the later diagnosis.
+fn refuse_unusable_version_or_size(dir: &Path) -> Result<Option<ActiveFiles>, StateError> {
+    // Observed first, so a change during the diagnosis is noticed too.
+    let active = ActiveFiles::observe(dir);
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) => Ok(active),
+        Err(
+            error @ (StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }),
+        ) => Err(error),
+        _ => Ok(None),
+    }
+}
+
+/// Recheck completed archives without authorizing changes to the active state.
+fn prepare_completed_record(
+    dir: &Path,
+    now_secs: u64,
+    record: Record,
+) -> Result<Record, StateError> {
+    if record.phase == Phase::NoticePending
+        || (record.phase == Phase::Creating && files::main_path(dir).exists())
+    {
+        match files::prepare_notice_archives(dir, now_secs, record.clone()) {
+            Ok(prepared) => Ok(prepared),
+            // Finished archives say nothing about the active database, which
+            // is diagnosed on its own. Its recovery carries their warnings on.
+            Err(StateError::Quarantine(_))
+                if record.phase == Phase::NoticePending && files::main_path(dir).exists() =>
+            {
+                Ok(record)
+            }
+            Err(error) => {
+                keep_healthy_workspace(dir, error)?;
+                Ok(files::read_record(dir)?.unwrap_or(record))
+            }
+        }
+    } else {
+        Ok(record)
+    }
+}
+
+/// Archive ownership is required before recovery can use those files. It
+/// is independent of the installed workspace's ability to open and save.
+fn keep_healthy_workspace(dir: &Path, archive_error: StateError) -> Result<(), StateError> {
+    if matches!(files::diagnose(dir), Ok(Health::Healthy)) {
+        tracing::warn!(%archive_error, "keeping an unresolved archive warning beside a healthy workspace");
+        Ok(())
+    } else {
+        Err(archive_error)
+    }
+}
+
+/// A schema or size refusal must not hide a missing recovery member. Keep
+/// both reasons so the prompt names the newer schema and the missing files.
+fn prefer_member_warning(dir: &Path, record: &Record, error: StateError) -> StateError {
+    if matches!(
+        error,
+        StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }
+    ) && let Err(partial) = files::check_members(dir, record)
+    {
+        let warning = match partial {
+            StateError::Quarantine(text) | StateError::Corrupt(text) => text,
+            other => other.to_string(),
+        };
+        return match error {
+            StateError::NewerVersion { found, supported } => StateError::NewerVersionWithWarning {
+                found,
+                supported,
+                warning,
+            },
+            StateError::TooLarge { file, bytes, max } => StateError::TooLargeWithWarning {
+                file,
+                bytes,
+                max,
+                warning,
+            },
+            other => other,
+        };
+    }
+    error
+}
+
+/// A pending move cannot establish that the current source is still damaged.
+fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), StateError> {
+    if record.phase != Phase::Renaming {
+        return Ok(());
+    }
+    if let Err(error) = files::check_diagnosable(dir, record) {
+        let error = prefer_member_warning(dir, record, error);
+        // A fresh explicit choice can retarget the changed set. Ordinary
+        // startup must not diagnose it using another database's sidecars.
+        return if reset
+            && matches!(
+                error,
+                StateError::Quarantine(_)
+                    | StateError::Corrupt(_)
+                    | StateError::NewerVersion { .. }
+                    | StateError::NewerVersionWithWarning { .. }
+                    | StateError::TooLarge { .. }
+                    | StateError::TooLargeWithWarning { .. }
+            ) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    if !files::main_path(dir).exists() {
+        return Ok(());
+    }
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) => Err(StateError::Unavailable(
+            "state.db can be read, but an earlier state.db.quarantine record is still present; the files were left unchanged for recovery".into(),
+        )),
+        Ok(Health::Corrupt(_)) => Ok(()),
+        Err(error @ (StateError::NewerVersion { .. } | StateError::NewerVersionWithWarning { .. } | StateError::TooLarge { .. } | StateError::TooLargeWithWarning { .. })) => {
+            let error = prefer_member_warning(dir, record, error);
+            if reset
+                && matches!(
+                    error,
+                    StateError::Quarantine(_)
+                        | StateError::Corrupt(_)
+                        | StateError::NewerVersion { .. } | StateError::NewerVersionWithWarning { .. }
+                        | StateError::TooLarge { .. } | StateError::TooLargeWithWarning { .. }
+                )
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Preserve the paths recorded before and during an interrupted reset.
+fn carry_forward(dir: &Path, current: &Record, earlier: &mut Vec<String>) {
+    // A partial journal may not yet list the files it already moved. Keep
+    // those names as well as prior notices when replacing the journal.
+    let mut seen: std::collections::HashSet<String> = earlier.iter().cloned().collect();
+    for path in current
+        .paths
+        .iter()
+        .cloned()
+        .chain(files::archived_paths(dir, current))
+    {
+        if seen.insert(path.clone()) {
+            earlier.push(path);
+        }
+    }
+}
+
+/// Starting empty can clear malformed or oversized records only after
+/// checking the choice. A temporary read failure says nothing about their
+/// contents and must not authorize replacing the workspace.
+fn prepare_record(
+    dir: &Path,
+    now_secs: u64,
+    reset: bool,
+    expected: Option<&StateError>,
+) -> Result<(Option<Record>, Vec<String>), StateError> {
+    if let Some(expected) = expected {
+        recheck_choice(dir, expected)?;
+    }
+    match files::read_record(dir) {
+        Ok(record) => Ok((record, Vec::new())),
+        Err(
+            StateError::Quarantine(_)
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. },
+        ) if reset => Ok((None, vec![files::archive_record(dir, now_secs)?])),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check that the displayed refusal still stands and that the choice can be
+/// applied: an interrupted move runs the same archive check again later.
+fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
+    recheck_refusal(dir, expected)?;
+    match files::read_record(dir) {
+        Ok(Some(record)) if record.phase == Phase::Renaming => files::check_choice(dir, &record),
+        _ => Ok(()),
+    }
+}
+
+/// Check before archiving even the record: an old prompt is not authority
+/// to clear a new malformed record over a replacement workspace.
+fn recheck_refusal(dir: &Path, expected: &StateError) -> Result<(), StateError> {
+    let current = match files::read_record(dir) {
+        Err(
+            error @ (StateError::Quarantine(_)
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }),
+        ) => error,
+        Err(error) => return Err(error),
+        Ok(Some(record)) if record.phase != Phase::NoticePending => {
+            if record.phase == Phase::Creating
+                && let Err(current) = check_creating_sidecars(dir)
+            {
+                return if &current == expected {
+                    Err(current)
+                } else {
+                    Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    ))
+                };
+            }
+            if record.phase == Phase::Renaming
+                && let Err(current) = files::check_diagnosable(dir, &record)
+            {
+                let current = prefer_member_warning(dir, &record, current);
+                return if &current == expected {
+                    Ok(())
+                } else {
+                    Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    ))
+                };
+            }
+            // Keep the journal of a partial reset, but a restored source
+            // that now requires consent must match the displayed refusal.
+            if !files::main_path(dir).exists() {
+                match files::check_pending(dir, &record) {
+                    Ok(()) => return Ok(()),
+                    Err(current) if &current == expected => {
+                        // Do not offer a phase 2 choice that the same pending
+                        // check would refuse when it is applied.
+                        if record.phase == Phase::Creating {
+                            files::check_choice(dir, &record)?;
+                        }
+                        return Ok(());
+                    }
+                    Err(_) => return Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    )),
+                }
+            }
+            match files::diagnose(dir) {
+                Err(
+                    error @ (StateError::NewerVersion { .. }
+                    | StateError::NewerVersionWithWarning { .. }
+                    | StateError::TooLarge { .. }
+                    | StateError::TooLargeWithWarning { .. }),
+                ) => prefer_member_warning(dir, &record, error),
+                Ok(Health::Corrupt(_)) if record.phase == Phase::Creating => {
+                    StateError::Quarantine(
+                        "the fresh state.db is unusable; starting empty sets it aside".into(),
+                    )
+                }
+                Ok(Health::Corrupt(_)) => match files::check_pending(dir, &record) {
+                    Err(error) => error,
+                    Ok(()) => {
+                        return Err(StateError::Unavailable(
+                            "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                        ));
+                    }
+                },
+                Ok(Health::Healthy) => {
+                    return Err(StateError::Unavailable(
+                        "the workspace can be opened again; quit and reopen Tauminus to use it"
+                            .into(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(_) => match files::diagnose(dir) {
+            Ok(Health::Healthy) => {
+                return Err(StateError::Unavailable(
+                    "the workspace can be opened again; quit and reopen Tauminus to use it".into(),
+                ));
+            }
+            Ok(Health::Corrupt(reason)) => StateError::Corrupt(reason),
+            Err(
+                error @ (StateError::NewerVersion { .. }
+                | StateError::NewerVersionWithWarning { .. }
+                | StateError::TooLarge { .. }
+                | StateError::TooLargeWithWarning { .. }),
+            ) => error,
+            Err(error) => return Err(error),
+        },
+    };
+    if &current != expected {
+        return Err(StateError::Unavailable(
+            "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Drives a record to phase 3: finishes the renames (phase 1), creates the
 /// fresh database (phase 2) and records that the notice is pending. Returns
 /// whether this call created the fresh database.
-fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError> {
+fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, bool), StateError> {
     let mut made = false;
+    // Once the fresh database is in place only the notice is left to record.
+    // Reading an archive may change it by then, which must not block a start.
+    if record.phase == Phase::Renaming {
+        files::check_archive_groups(dir, &record)?;
+    } else if !files::main_path(dir).exists() {
+        files::check_pending(dir, &record)?;
+    }
     if record.phase == Phase::Renaming {
         record = files::finish_renames(dir, record)?;
     }
     if record.phase == Phase::Creating {
-        // The phase 2 record must be durable before a fresh state.db can
-        // appear beside the moved files.
+        // An existing active database is diagnosed before an unchanged
+        // journal is rewritten.
+        if files::main_path(dir).exists() {
+            check_creating_sidecars(dir)?;
+            if let Health::Corrupt(_) = files::diagnose(dir)? {
+                return Err(StateError::Quarantine(
+                    "the fresh state.db is unusable; starting empty sets it aside".into(),
+                ));
+            }
+        }
+        let before = record.clone();
+        // Persist the verified members and their proofs before a missing
+        // fresh database is installed, so a restart can still verify them.
+        match files::prepare_notice_archives(dir, now_secs, record.clone()) {
+            Ok(prepared) => record = prepared,
+            Err(error) => {
+                keep_healthy_workspace(dir, error)?;
+                record = files::read_record(dir)?.unwrap_or(record);
+            }
+        }
+        let warnings = files::record_warnings(dir, &record)?;
+        files::merge_saved_warnings(dir, &mut record.warnings, &warnings, true);
+        if record != before {
+            // The phase 2 record must be durable before a fresh state.db can
+            // appear beside the moved files, with its warnings already saved.
+            files::save_record(dir, &mut record)?;
+        }
         files::sync_dir(dir)?;
         made = create_fresh(dir)?;
         record = files::notice_pending(dir, record)?;
@@ -566,6 +1048,7 @@ fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError>
 /// whether a database was created.
 fn create_fresh(dir: &Path) -> Result<bool, StateError> {
     let main = files::main_path(dir);
+    check_creating_sidecars(dir)?;
     if main.exists() {
         files::remove_stray_creating(dir);
         return match files::diagnose(dir)? {
@@ -589,6 +1072,17 @@ fn create_fresh(dir: &Path) -> Result<bool, StateError> {
         StateError::Quarantine("the fresh state.db could not be put in place".into())
     })?;
     Ok(true)
+}
+
+fn check_creating_sidecars(dir: &Path) -> Result<(), StateError> {
+    for suffix in ["-wal", "-shm"] {
+        if files::lexists(&dir.join(format!("state.db{suffix}"))) {
+            return Err(StateError::Unavailable(format!(
+                "state.db{suffix} is not part of the installed fresh database; keep it separately before restarting recovery"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `path` with every link in its folder's path resolved and its own name
@@ -1912,15 +2406,11 @@ impl StateStore for SqliteStateStore {
 
     fn pending_notice(&self) -> BoxFuture<'_, Result<Option<QuarantineNotice>, StateError>> {
         let dir = self.dir.clone();
-        self.run(move |_| {
-            Ok(files::read_record(&dir)?
-                .filter(|r| r.phase == Phase::NoticePending)
-                .map(|r| r.notice(&dir)))
-        })
+        self.run(move |_| files::pending_notice(&dir))
     }
 
-    fn dismiss_notice(&self) -> BoxFuture<'_, Result<(), StateError>> {
+    fn dismiss_notice(&self, generation: String) -> BoxFuture<'_, Result<(), StateError>> {
         let dir = self.dir.clone();
-        self.run(move |_| files::done(&dir))
+        self.run(move |_| files::done(&dir, &generation))
     }
 }

@@ -83,14 +83,17 @@ fn queued_exit_follows_the_complete_final_read() {
         panic!("missing second output");
     };
     received.extend(bytes);
-    tx.try_send(TerminalEvent::Exited { code: Some(0) })
-        .unwrap();
+    tx.try_send(TerminalEvent::Exited {
+        code: Some(0),
+        signal: None,
+    })
+    .unwrap();
     go.send(()).unwrap();
     loop {
         let event = rx.try_recv().unwrap();
         match event {
             TerminalEvent::Output(chunk) => received.extend(chunk),
-            TerminalEvent::Exited { code: Some(0) } => break,
+            TerminalEvent::Exited { code: Some(0), .. } => break,
             other => panic!("unexpected PTY event: {other:?}"),
         }
     }
@@ -120,7 +123,7 @@ async fn collect_until_exit(events: &mut mpsc::Receiver<TerminalEvent>) -> (Vec<
         loop {
             match events.recv().await {
                 Some(TerminalEvent::Output(chunk)) => output.extend(chunk),
-                Some(TerminalEvent::Exited { code }) => return code,
+                Some(TerminalEvent::Exited { code, .. }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
                 Some(
@@ -1364,7 +1367,7 @@ mod windows {
                         }
                         output.extend(chunk);
                     }
-                    Some(TerminalEvent::Exited { code }) => return code,
+                    Some(TerminalEvent::Exited { code, .. }) => return code,
                     Some(TerminalEvent::Closed) => return None,
                     Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
                     Some(
@@ -2244,9 +2247,9 @@ fi
     /// of is drawn, and checks that the prompt, from its start (A) to its
     /// input's (B), reports that folder and no other, where the app takes it.
     /// zsh draws the line it accepts again first, which does not count.
-    async fn read_folder(handle: &mut TerminalStream, name: &str, shell: &str) {
+    /// `seen` is what came already.
+    async fn read_folder(handle: &mut TerminalStream, name: &str, shell: &str, mut seen: Vec<u8>) {
         let report = format!("/{name}\x07");
-        let mut seen = Vec::new();
         read_to(handle, report.as_bytes(), &mut seen).await;
         let at = find(&seen, report.as_bytes()).unwrap();
         let mut rest = seen.split_off(at);
@@ -2389,10 +2392,14 @@ fi
                     .send(TerminalInput::Data(line.as_bytes().to_vec()))
                     .await
                     .unwrap();
+                let mut seen = Vec::new();
                 if let Some(first) = first {
-                    read_to(&mut handle, first.as_bytes(), &mut Vec::new()).await;
+                    read_to(&mut handle, first.as_bytes(), &mut seen).await;
+                    // The prompt may have come with it.
+                    let end = find(&seen, first.as_bytes()).unwrap() + first.len();
+                    seen.drain(..end);
                 }
-                read_folder(&mut handle, name, &program).await;
+                read_folder(&mut handle, name, &program, seen).await;
             }
             // A prompt fish's user defines later has none of the marks, but
             // the folder is still reported, after the command's end.

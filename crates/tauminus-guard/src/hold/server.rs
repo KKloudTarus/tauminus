@@ -937,9 +937,12 @@ impl Holder {
         }
         if signals.terminate {
             // The machine goes down, or someone stops this. The user is told
-            // when the app comes back.
-            self.record.stopped = true;
-            let _ = self.place.files.write_record(&self.record);
+            // when the app comes back. There is nothing to tell of a program
+            // that never ran, and a stop would take the record for a lost one.
+            if !matches!(self.program, Program::Waiting(_)) {
+                self.record.stopped = true;
+                let _ = self.place.files.write_record(&self.record);
+            }
             self.finish(now);
         }
     }
@@ -1289,6 +1292,10 @@ impl Holder {
         let Program::Waiting(launch) = &self.program else {
             return Ok(());
         };
+        // It was asked to end in this turn, and its record goes with it.
+        if self.done.is_some() {
+            return Err(StartFailure::Other);
+        }
         // First: with nothing written down it could run a second time.
         self.record.started = now_ms();
         self.place

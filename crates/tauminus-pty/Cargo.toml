@@ -51,9 +51,11 @@ xattr = "1.6.1"
 # Reads what the vendored portable-pty logs. Already locked through it.
 log = "0.4"
 tauminus-app = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+# Existing portable-pty dependency, MIT; reads WSL registration without starting a VM.
+winreg = "=0.10.1"
 # Sockets of the processes that hold a shell (ADR 0053), as the guard helper
 # opens them. Already in the tree at this version through tauminus-guard;
 # MIT, from github.com/haraldh/rust_uds_windows.
@@ -76,8 +78,9 @@ tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 filedescriptor = "0.8.3"
-# The observer lab reads its own process's memory (ProcessStatus).
-windows-sys = { version = "0.101", features = ["Win32_System_ProcessStatus"] }
+# The observer lab reads its own process's memory (ProcessStatus); the console
+# host tests ask which libraries are loaded (LibraryLoader).
+windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader", "Win32_System_ProcessStatus"] }
 
 [lints]
 workspace = true

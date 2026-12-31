@@ -7,7 +7,8 @@
 //! These views are the whole of what an observed run may tell the webview:
 //! the fields of [`OBSERVED_AGENT_FIELDS`] and nothing else. No process id,
 //! path, argument, environment, transcript or message text has a field
-//! here or in the app-level row they are made from. They are desktop-local:
+//! here or in the app-level row they are made from; a screen rule is named
+//! by its id and version. They are desktop-local:
 //! never synced, never sent to a paired phone, never stored.
 //!
 //! An `observationId` is opaque and is not an `AgentKeyView`: it reaches no
@@ -21,7 +22,7 @@
 //! The view subscribes with [`observed_agents_watch`] before it loads
 //! [`observed_agents_snapshot`], as the stream contract requires, and ends
 //! the subscription with [`observed_agents_release`]; a reload ends them
-//! all. Each wake of the stream sends what is waiting as one event: nothing
+//! all. [`observed_agent_seen`] records that this device showed a result. Each wake of the stream sends what is waiting as one event: nothing
 //! polls, and an idle hub sends nothing. [`observed_agents_capability`] and
 //! [`observed_agents_detector`] say why a host or pane is not observed,
 //! outside any row.
@@ -46,7 +47,7 @@ use tauminus_app::observer::{
     ObservationSnapshot, ObservationStream, Observations, ObserverMode, PaneBadge, STREAM_CAPACITY,
     StreamItem,
 };
-use tauminus_app::ports::{ForegroundProbe, ObserverCapability, UnsupportedReason};
+use tauminus_app::ports::{ForegroundProbe, ObserverCapability, ScreenModel, UnsupportedReason};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
 use tauri::State;
@@ -68,9 +69,10 @@ pub(crate) fn start_observer(
     sessions: &SessionManager,
     hub: &Arc<ObservationHub>,
     probe: Arc<dyn ForegroundProbe>,
+    screens: Arc<dyn ScreenModel>,
 ) {
     if OBSERVER_MODE == ObserverMode::Passive {
-        tauri::async_runtime::spawn(producer(sessions, hub, probe));
+        tauri::async_runtime::spawn(producer(sessions, hub, probe, screens));
     }
 }
 
@@ -81,11 +83,14 @@ fn producer(
     sessions: &SessionManager,
     hub: &Arc<ObservationHub>,
     probe: Arc<dyn ForegroundProbe>,
+    screens: Arc<dyn ScreenModel>,
 ) -> impl Future<Output = ()> + Send + 'static {
     hub.register_backend(HostRef::Local, probe.capability());
     let (feed, queues) = Feed::new(Arc::clone(hub));
     sessions.set_observer_feed(Arc::new(feed));
-    Driver::new(Arc::clone(hub), probe, queues).run()
+    Driver::new(Arc::clone(hub), probe, queues)
+        .with_screens(screens)
+        .run()
 }
 
 /// Subscriptions the view may hold at once: one store per window, and
@@ -97,21 +102,25 @@ const MAX_BATCH: usize = STREAM_CAPACITY;
 
 /// Every key an [`ObservedAgentView`] serializes, and the only ones it may.
 #[cfg(test)]
-pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 10] = [
+pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 14] = [
     "observationId",
     "sessionId",
     "generation",
+    "startOrder",
     "cliId",
     "activity",
     "inputKind",
     "result",
+    "resultSerial",
+    "unseen",
     "source",
+    "rule",
     "stale",
     "revision",
 ];
 
-/// One agent run found in an ordinary terminal pane. It supports focus and
-/// the explanation of its source only.
+/// One agent run found in an ordinary terminal pane. It supports focus, the
+/// seen mark and the explanation of its source only.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObservedAgentView {
@@ -122,19 +131,37 @@ pub(crate) struct ObservedAgentView {
     /// The observer's epoch for the pane binding.
     #[specta(type = u32)]
     generation: u64,
+    /// Stable chronological sort key, compared lexically. The same format as
+    /// a managed session's `startOrder`.
+    start_order: String,
     /// The product catalog's id for the CLI.
     cli_id: String,
     activity: ActivityView,
     input_kind: Option<InputKindView>,
     /// How the last turn ended; `null` is not known, never success.
     result: Option<TurnResultView>,
+    /// The exact turn-end serial, encoded as decimal for JavaScript.
+    result_serial: String,
+    /// A result, other than a cancel, this device has not shown.
+    unseen: bool,
     /// The source of the latest evidence for the activity.
     source: Option<EvidenceSourceView>,
+    /// The screen rule behind the activity, when the screen gave it.
+    rule: Option<ObservedRuleView>,
     /// Kept through a transient failure or a disconnect; it may have ended.
     stale: bool,
     /// Counts this observation's upserts, from 1.
     #[specta(type = u32)]
     revision: u64,
+}
+
+/// A screen rule by name, never any text of the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObservedRuleView {
+    id: String,
+    /// The version of its rule set.
+    version: String,
 }
 
 /// One numbered change of the observed runs. Apply in order; see
@@ -229,8 +256,12 @@ pub(crate) enum PaneDetectorView {
     Managed,
 }
 
-fn observation_id(id: ObservationId) -> String {
+pub(crate) fn observation_id(id: ObservationId) -> String {
     format!("o{}", id.get())
+}
+
+fn parse_observation_id(text: &str) -> Option<ObservationId> {
+    text.strip_prefix('o')?.parse().ok().map(ObservationId::new)
 }
 
 impl TryFrom<&Observation> for ObservedAgentView {
@@ -242,11 +273,18 @@ impl TryFrom<&Observation> for ObservedAgentView {
             observation_id: observation_id(row.id),
             session_id: row.session.into(),
             generation: row.generation.get(),
+            start_order: row.start_order.clone(),
             cli_id: status.cli.as_str().to_owned(),
             activity: activity(status.activity),
             input_kind: status.input_kind.map(input_kind),
             result: status.result.map(turn_result),
+            result_serial: status.result_serial.to_string(),
+            unseen: row.unseen(),
             source: status.source.map(Into::into),
+            rule: status.rule.as_ref().map(|rule| ObservedRuleView {
+                id: rule.rule.clone(),
+                version: rule.version.clone(),
+            }),
             stale: status.stale,
             revision: row.revision,
         })
@@ -352,6 +390,11 @@ struct Streams {
 }
 
 impl ObservedAgents {
+    /// What the notices follow (#1182).
+    pub(crate) fn observations(&self) -> Arc<dyn Observations> {
+        Arc::clone(&self.observations)
+    }
+
     pub(crate) fn new(observations: Arc<dyn Observations>) -> Self {
         Self {
             observations,
@@ -496,6 +539,29 @@ pub(crate) fn observed_agents_snapshot(
     observed: State<'_, ObservedAgents>,
 ) -> Result<ObservedAgentSnapshotView, CommandError> {
     (&observed.observations.snapshot()).try_into()
+}
+
+/// This device showed the result numbered `serial` of an observed run. A
+/// serial no longer on show, or a run that ended, changes nothing.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn observed_agent_seen(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
+    observed: State<'_, ObservedAgents>,
+    observation_id: String,
+    serial: String,
+) -> Result<(), CommandError> {
+    let invalid = |what: &str| CommandError::new(ErrorCode::InvalidArgument, what.to_owned());
+    let id =
+        parse_observation_id(&observation_id).ok_or_else(|| invalid("invalid observed run"))?;
+    let serial = serial
+        .parse()
+        .map_err(|_| invalid("invalid agent result serial"))?;
+    if let Some(session) = observed.observations.seen(id, serial) {
+        notices.observed_seen(observed.observations.as_ref(), session, id, serial);
+    }
+    Ok(())
 }
 
 /// Ends a subscription; an unknown number is no error.

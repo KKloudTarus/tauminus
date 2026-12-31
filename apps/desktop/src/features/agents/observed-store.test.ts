@@ -10,6 +10,7 @@ import type {
   ObservedAgentEventView,
   ObservedAgentView,
 } from "@/ipc/index.ts";
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { FakeObservedSessions } from "@/ipc/fake-observed-sessions.ts";
 import { OBSERVED_AGENT_FIXTURES } from "@/ipc/observed-agent-fixtures.ts";
 
@@ -30,9 +31,13 @@ function row(
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision,
+    startOrder: fakeStartOrder(Number(observationId.replace(/^o/u, ""))),
   };
 }
 
@@ -454,4 +459,10 @@ describe("ObservedAgentsStore (#1047)", () => {
     expect(next.store.pane("5".padStart(32, "0"))?.kind).toBe("run");
     expect(next.store.rows()).toHaveLength(1);
   });
+});
+
+it("hands a seen mark to the backend as it is", async () => {
+  const backend = new FakeObservedSessions();
+  await new ObservedAgentsStore(backend).seen("o7", "3");
+  expect(backend.seenCalls).toEqual([["o7", "3"]]);
 });

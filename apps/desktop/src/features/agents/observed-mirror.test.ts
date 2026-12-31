@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ObservedAgentChangeView, ObservedAgentView } from "@/ipc/index.ts";
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { OBSERVED_AGENT_FIXTURES } from "@/ipc/observed-agent-fixtures.ts";
 
 import { ObservedMirror } from "./observed-mirror.ts";
@@ -25,9 +26,13 @@ function row(
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision,
+    startOrder: fakeStartOrder(Number(observationId.replace(/^o/u, ""))),
   };
 }
 

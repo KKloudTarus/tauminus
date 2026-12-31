@@ -445,7 +445,9 @@ describe("TabStrip", () => {
     const id = app.workspace.activeTab!.id;
     await show(app);
     const status = () => document.getElementById(`tab-agent-status-${id}`);
-    await vi.waitFor(() => expect(status()?.textContent).toBe("Starting"));
+    // Starting is Working; the tooltip says which.
+    await vi.waitFor(() => expect(status()?.textContent).toBe("Working"));
+    expect(status()?.getAttribute("data-tip")).toBe("Starting");
     const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
     expect(app.workspace.terminal(tab.focused)?.getStatus().kind).toBe("starting");
 
@@ -1908,17 +1910,31 @@ describe("New tab launcher", () => {
 });
 
 describe("file tabs", () => {
+  it("step back for a terminal picked by name, not for a project or a preview", async () => {
+    const { app, home } = await setup();
+    const [terminal] = open(app, home, 1);
+    const behind = () => app.getState().filesBehind.has(home.id);
+    app.tabs.fileTab(home.id, "notes.md", "keep");
+    app.tabs.setFileBehind(home.id, false);
+    app.tabs.selectProject(home);
+    expect(app.workspace.activeTab?.id).toBe(terminal);
+    expect(behind()).toBe(false);
+    app.tabs.openPreview(home);
+    expect(app.workspace.activeTab?.kind).toBe("preview");
+    expect(behind()).toBe(false);
+    app.tabs.showTab(terminal!);
+    expect(behind()).toBe(true);
+  });
+
   it("follow the terminal tabs, select in their place, and close their files", async () => {
     const { app, home } = await setup();
     const [first, second] = open(app, home, 2);
     const onShow = vi.fn<(path: string) => void>();
-    const onHide = vi.fn<() => void>();
     const onClose = vi.fn<(path: string) => void>();
     const onKeep = vi.fn<(path: string) => void>();
     const files = (tabs: FileTabView[]): FileTabsView => ({
       tabs,
       onShow,
-      onHide,
       onClose,
       onKeep,
     });
@@ -1950,8 +1966,9 @@ describe("file tabs", () => {
     expect(onShow).toHaveBeenCalledWith("src/app.ts");
 
     // Picking a terminal tab sends the file behind it.
+    app.tabs.setFileBehind(home.id, false);
     tabEl(first!)?.click();
-    expect(onHide).toHaveBeenCalledOnce();
+    expect(app.getState().filesBehind.has(home.id)).toBe(true);
     await view.rerender(
       <TabStrip
         shell={app}

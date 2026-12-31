@@ -2,10 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use tauminus_domain::agent_status::{Activity, InputKind, Source, TurnResult};
-use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport, StatusState};
+use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
+use tauminus_domain::agent_status::{
+    Activity, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
+};
+use tauminus_domain::osc_status::{
+    OscScanner, OscSignal, StatusChange, StatusRecords, StatusReport, StatusState,
+};
 use tauminus_domain::{HostId, HostRef, SessionId};
 
 use super::fake::{
@@ -13,11 +18,13 @@ use super::fake::{
     status,
 };
 use super::*;
+use crate::agents::{AgentRow, AgentSessions, StartRequest};
 use crate::ports::{
     Candidate, CliId, ConnectionInstance, ExitWatchError, ForegroundProbe, ForegroundRead,
     ObserverCapability, PaneBinding, ProbeRoot, ReadFailure, RunGeneration, StablePane,
     Unavailable, UnsupportedReason,
 };
+use crate::{SessionConfig, SessionManager};
 
 fn sid(n: u64) -> SessionId {
     SessionId::new(n.into())
@@ -1657,4 +1664,536 @@ fn only_a_root_report_for_the_product_reaches_the_run_from_raw_output() {
             "{chunk}-byte chunks"
         );
     }
+}
+
+/// A turn of the found run in `session`, ending in `end`; `seq` numbers its
+/// two reports.
+fn turn(producer: &FakeProducer, generation: RunGeneration, seq: u64, end: StatusState) {
+    for (seq, state) in [(seq, StatusState::Working), (seq + 1, end)] {
+        producer
+            .status_report(1, generation, 7, &report("codex", state), seq)
+            .unwrap();
+    }
+}
+
+fn mark(hub: &ObservationHub) -> (u64, u64, bool) {
+    let row = &hub.snapshot().rows[0];
+    (row.status.result_serial, row.seen_serial, row.unseen())
+}
+
+#[test]
+fn a_turn_the_screen_rules_saw_end_is_a_new_unseen_result() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    let screen = |seq, report| {
+        let stamp = Stamp {
+            seq,
+            at: HostTime(seq),
+        };
+        hub.batch(|b| b.screen_report(sid(1), generation, identity(7), report, stamp, None))
+    };
+    screen(1, ScreenReport::Working).unwrap();
+    assert_eq!(screen(2, ScreenReport::TurnEnded), Ok(true));
+    assert_eq!(mark(&hub), (1, 0, true));
+    hub.seen(id, 1).unwrap();
+    assert_eq!(screen(3, ScreenReport::TurnEnded), Ok(false));
+    assert_eq!(mark(&hub), (1, 1, false));
+    screen(4, ScreenReport::Working).unwrap();
+    screen(5, ScreenReport::TurnEnded).unwrap();
+    assert_eq!(mark(&hub), (2, 1, true));
+}
+
+#[test]
+fn a_seen_mark_takes_only_the_serial_on_show() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    assert_eq!(mark(&hub), (1, 0, true));
+    let mut stream = hub.subscribe();
+    for serial in [0, 2] {
+        assert_eq!(hub.seen(id, serial), None, "serial {serial}");
+    }
+    assert_eq!(changes(&mut stream), []);
+    // A change of the mark alone is published.
+    assert_eq!(hub.seen(id, 1), Some(sid(1)));
+    assert_eq!(changes(&mut stream).len(), 1);
+    assert_eq!(mark(&hub), (1, 1, false));
+    assert_eq!(hub.seen(id, 1), Some(sid(1)));
+    assert_eq!(changes(&mut stream), []);
+    // The next result is new, and the old serial no longer counts.
+    turn(&producer, generation, 3, StatusState::Error);
+    assert_eq!(mark(&hub), (2, 1, true));
+    assert_eq!(hub.seen(id, 1), None);
+    assert_eq!(mark(&hub), (2, 1, true));
+    producer.exited(1, generation, 7).unwrap();
+    assert_eq!(hub.seen(id, 2), None, "the run ended");
+}
+
+/// A late turn end repeats everything but the serial.
+#[test]
+fn a_new_result_that_reads_as_the_last_one_is_published() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    hub.batch(|b| b.status_gap(sid(1), generation, identity(7)))
+        .unwrap();
+    let mut stream = hub.subscribe();
+    assert_eq!(
+        producer.status_report(1, generation, 7, &report("codex", StatusState::Done), 3),
+        Ok(true)
+    );
+    assert_eq!(changes(&mut stream).len(), 1);
+    assert_eq!(mark(&hub).0, 2);
+}
+
+#[test]
+fn a_run_on_a_new_session_keeps_its_result_serial_and_seen_mark() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach_as(in_pane(1, 1));
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    hub.seen(id, 1).unwrap();
+    producer.rebind_to(1, in_pane(2, 1)).unwrap();
+    assert_eq!(hub.snapshot().rows[0].session, sid(2));
+    assert_eq!(mark(&hub), (1, 1, false));
+}
+
+/// The records three real CLIs sent leave the rows the view reads: the same
+/// file drives the words in `agents-list.test.ts`.
+#[test]
+fn the_recorded_cli_sequences_leave_the_listed_rows() {
+    let sequences: serde_json::Value =
+        serde_json::from_str(include_str!("cli-sequences.json")).unwrap();
+    for sequence in sequences.as_array().unwrap() {
+        let cli = sequence["cli"].as_str().unwrap();
+        let producer = FakeProducer::new();
+        let generation = producer.attach(1);
+        let id = producer.found(1, generation, cli, 7).unwrap();
+        let mut records = StatusRecords::default();
+        records.expect(cli);
+        let mut seq = 0;
+        for (at, step) in (1..).zip(sequence["steps"].as_array().unwrap()) {
+            let record = &step["record"];
+            let kind = match record["kind"].as_str() {
+                Some("permission") => Some(InputKind::Permission),
+                Some(other) => panic!("kind {other}"),
+                None => None,
+            };
+            let state = match record["state"].as_str().unwrap() {
+                "idle" => StatusState::Idle,
+                "working" => StatusState::Working,
+                "done" => StatusState::Done,
+                "blocked" => StatusState::Blocked(kind),
+                "clear" => StatusState::Clear,
+                other => panic!("state {other}"),
+            };
+            let report = StatusReport {
+                id: record["id"].as_str().map(str::to_owned),
+                ..report(cli, state)
+            };
+            records.apply(report, HostTime(at));
+            for change in records.drain() {
+                if let StatusChange::Report { report, .. } = change {
+                    seq += 1;
+                    producer
+                        .status_report(1, generation, 7, &report, seq)
+                        .unwrap();
+                }
+            }
+            let shown = &producer.hub.snapshot().rows[0];
+            let row = serde_json::json!({
+                "activity": match shown.status.activity {
+                    Activity::Starting => "starting",
+                    Activity::Working => "working",
+                    Activity::NeedsInput => "needsInput",
+                    Activity::Idle => "idle",
+                    Activity::Unknown => "unknown",
+                },
+                "inputKind": shown.status.input_kind.map(|kind| match kind {
+                    InputKind::Permission => "permission",
+                    InputKind::Question => "question",
+                    InputKind::SignIn => "signIn",
+                }),
+                "result": shown.status.result.map(|result| match result {
+                    TurnResult::Completed => "completed",
+                    TurnResult::Failed => "failed",
+                    TurnResult::Cancelled => "cancelled",
+                    TurnResult::Interrupted => "interrupted",
+                    TurnResult::Unconfirmed => "unconfirmed",
+                }),
+                "unseen": shown.unseen(),
+            });
+            assert_eq!(row, step["row"], "{cli} step {at}: {}", step["note"]);
+        }
+        let row = &producer.hub.snapshot().rows[0];
+        producer.hub.seen(id, row.status.result_serial).unwrap();
+        assert!(!producer.hub.snapshot().rows[0].unseen(), "{cli} viewed");
+    }
+}
+
+/// A report as a pane's records give it: of the root record.
+fn said(state: StatusState, app: Option<&str>) -> StatusReport {
+    StatusReport {
+        state,
+        question: None,
+        app: app.map(str::to_owned),
+        id: None,
+    }
+}
+
+fn followed(
+    hub: &ObservationHub,
+    session: u64,
+    generation: RunGeneration,
+    report: &StatusReport,
+    seq: u64,
+) -> Result<RunGeneration, Rejected> {
+    let stamp = Stamp {
+        seq,
+        at: HostTime(seq),
+    };
+    hub.batch(|batch| batch.followed_report(sid(session), generation, report, stamp, false))
+}
+
+#[test]
+fn a_pane_known_by_its_reports_opens_continues_and_replaces_its_run() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    // The view keeps the path it had: no process is read.
+    assert_eq!(
+        p.hub.detector(sid(1)),
+        Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
+    );
+    let claude = said(StatusState::Working, Some("claude-code"));
+    // Neither an unknown program nor a nameless report opens a run, and a
+    // `clear` withdraws only what is there.
+    for app in [Some("htop"), None] {
+        let report = said(StatusState::Working, app);
+        assert_eq!(followed(&p.hub, 1, g, &report, 1), Err(Rejected::Unbound));
+    }
+    let clear = said(StatusState::Clear, Some("claude-code"));
+    assert_eq!(followed(&p.hub, 1, g, &clear, 2), Err(Rejected::NoRun));
+    assert_eq!(p.hub.snapshot().rows, []);
+
+    assert_eq!(followed(&p.hub, 1, g, &claude, 3), Ok(g));
+    let first = p.hub.snapshot().rows[0].clone();
+    assert_eq!(first.status.cli.as_str(), "claude-code");
+    assert_eq!(first.status.activity, Activity::Working);
+    assert_eq!(first.status.source, Some(Source::Osc7501));
+
+    let done = said(StatusState::Done, Some("claude-code"));
+    assert_eq!(followed(&p.hub, 1, g, &done, 4), Ok(g));
+    let row = p.hub.snapshot().rows[0].clone();
+    assert_eq!((row.id, row.status.result_serial), (first.id, 1));
+    assert!(row.unseen());
+
+    let nameless = said(StatusState::Clear, None);
+    assert_eq!(followed(&p.hub, 1, g, &nameless, 5), Ok(g));
+    assert_eq!(p.hub.snapshot().rows[0].status.activity, Activity::Unknown);
+    // Another program's `clear` takes nothing back.
+    let other = said(StatusState::Clear, Some("codex"));
+    assert_eq!(followed(&p.hub, 1, g, &other, 6), Err(Rejected::NoRun));
+
+    let codex = said(StatusState::Working, Some("codex"));
+    let next = followed(&p.hub, 1, g, &codex, 7).unwrap();
+    assert_ne!(next, g);
+    let rows = p.hub.snapshot().rows;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0].id, first.id);
+    assert_eq!(rows[0].status.cli.as_str(), "codex");
+    assert_eq!(rows[0].status.result_serial, 0);
+    assert_eq!(
+        followed(&p.hub, 1, g, &claude, 8),
+        Err(Rejected::StaleGeneration)
+    );
+
+    p.hub.release(sid(1));
+    assert_eq!(p.hub.sizes(), [0; 6]);
+}
+
+#[test]
+fn a_report_only_run_and_a_process_run_never_replace_each_other() {
+    let p = FakeProducer::new();
+    let local_g = p.attach(1);
+    let remote_g = p.hub.claim_reports(ssh(2).binding, false).unwrap();
+    let claude = said(StatusState::Working, Some("claude-code"));
+    // A pane with a probe root takes no report without its process, run or not.
+    assert_eq!(
+        followed(&p.hub, 1, local_g, &claude, 1),
+        Err(Rejected::OtherKind)
+    );
+    p.found(1, local_g, "codex", 10).unwrap();
+    assert_eq!(
+        followed(&p.hub, 1, local_g, &claude, 2),
+        Err(Rejected::OtherKind)
+    );
+    assert_eq!(p.hub.claim_reports(local(1).binding, false), None);
+    assert_eq!(p.hub.snapshot().rows[0].status.cli.as_str(), "codex");
+
+    // A pane without one takes no process.
+    for _ in 0..2 {
+        assert_eq!(p.found(2, remote_g, "codex", 11), Err(Rejected::OtherKind));
+        let badge = p
+            .hub
+            .batch(|b| b.recognize(sid(2), remote_g, CliId::new("codex")));
+        assert_eq!(badge, Err(Rejected::OtherKind));
+        let exit = p.hub.batch(|b| b.exited(sid(2), remote_g, identity(11)));
+        assert_eq!(exit, Err(Rejected::OtherKind));
+        followed(&p.hub, 2, remote_g, &claude, 3).unwrap();
+    }
+    assert_eq!(p.hub.snapshot().rows.len(), 2);
+}
+
+#[test]
+fn a_report_only_claim_follows_the_switch_the_launch_and_the_platform() {
+    let off = ObservationHub::new(ObserverMode::Legacy);
+    assert_eq!(off.claim_reports(ssh(1).binding, false), None);
+    assert_eq!(off.sizes(), [0; 6]);
+
+    let p = FakeProducer::new();
+    assert_eq!(p.hub.claim_reports(ssh(1).binding, true), None);
+    assert_eq!(p.hub.detector(sid(1)), Some(DetectorClaim::Managed));
+
+    let mac = ObservationHub::new(ObserverMode::Passive);
+    let platform = ObserverCapability::Unsupported(UnsupportedReason::Platform);
+    mac.register_backend(HostRef::Local, platform);
+    assert!(mac.claim_reports(local(2).binding, false).is_some());
+    assert_eq!(
+        mac.detector(sid(2)),
+        Some(DetectorClaim::Legacy(UnsupportedReason::Platform))
+    );
+}
+
+#[test]
+fn a_report_only_run_is_stale_while_its_link_is_down_and_a_picture_is_not_news() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    let done = said(StatusState::Done, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(1),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(1), g, &done, stamp, true))
+        .unwrap();
+    let row = p.hub.snapshot().rows[0].clone();
+    assert_eq!((row.status.result_serial, row.seen_serial), (1, 1));
+    assert!(!row.unseen(), "a holder's picture announces nothing");
+
+    p.hub.batch(|b| b.mark_stale(sid(1), g)).unwrap();
+    assert!(p.hub.snapshot().rows[0].status.stale);
+    p.hub.batch(|b| b.reports_back(sid(1), g)).unwrap();
+    let back = p.hub.snapshot().rows[0].clone();
+    assert_eq!((back.id, back.status.stale), (row.id, false));
+}
+
+/// A notice tells each request once (#1183): a report-only run counts them
+/// as a run with a process does.
+#[test]
+fn a_report_only_run_counts_each_request() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    let request = || p.hub.snapshot().rows[0].request;
+    let blocked = said(StatusState::Blocked(None), Some("claude-code"));
+    followed(&p.hub, 1, g, &blocked, 1).unwrap();
+    assert_eq!(request(), 1);
+    followed(&p.hub, 1, g, &blocked, 2).unwrap();
+    assert_eq!(request(), 1, "the same request again");
+    let working = said(StatusState::Working, Some("claude-code"));
+    followed(&p.hub, 1, g, &working, 3).unwrap();
+    followed(&p.hub, 1, g, &blocked, 4).unwrap();
+    assert_eq!(request(), 2, "asked again after working");
+    let asks = StatusReport {
+        question: Some(AgentQuestion {
+            text: "Run ls?".to_owned(),
+            keys: Vec::new(),
+        }),
+        ..blocked.clone()
+    };
+    followed(&p.hub, 1, g, &asks, 5).unwrap();
+    assert_eq!(request(), 3, "another question");
+    // A `clear` with nothing to release is none.
+    let clear = said(StatusState::Clear, Some("claude-code"));
+    followed(&p.hub, 1, g, &clear, 6).unwrap();
+    assert_eq!(p.hub.snapshot().rows[0].status.activity, Activity::Unknown);
+    followed(&p.hub, 1, g, &blocked, 7).unwrap();
+    assert_eq!(request(), 4, "asked after a clear");
+}
+
+/// A hub on a test's clock, with the local probe supported.
+fn producer_at(clock: &Arc<AtomicU64>) -> FakeProducer {
+    let clock = Arc::clone(clock);
+    let hub = ObservationHub::with_clock(ObserverMode::Passive, move || {
+        HostTime(clock.load(Ordering::SeqCst))
+    });
+    hub.register_backend(HostRef::Local, ObserverCapability::Supported);
+    FakeProducer::over(Arc::new(hub))
+}
+
+/// A managed record made now, with launch key `n`.
+fn managed_now(agents: &AgentSessions, n: u8) -> AgentRow {
+    let launch = LaunchToken::from_bytes([n; 16]);
+    let key = agents.reserve_plain(&HostRef::Local, &launch);
+    let request = StartRequest {
+        host: HostRef::Local,
+        cli: AgentCli::ClaudeCode,
+        mode: AgentMode::Normal,
+        args: Vec::new(),
+        project: None,
+        folder: None,
+        executable: None,
+    };
+    let key = agents
+        .record_plain(request, key, launch, None, None)
+        .unwrap();
+    agents.row(&key).unwrap()
+}
+
+#[test]
+fn an_observed_run_takes_its_start_order_from_the_host_clock_and_keeps_it() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let p = producer_at(&clock);
+    let g = p.attach_as(in_pane(1, 1));
+    clock.store(1000, Ordering::SeqCst);
+    p.found(1, g, "claude-code", 10).unwrap();
+    let first = p.hub.snapshot().rows[0].clone();
+
+    // Output and status updates change the row and its revision, not its order.
+    clock.store(1500, Ordering::SeqCst);
+    let working = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(9),
+    };
+    p.hub
+        .batch(|b| b.status_report(sid(1), g, identity(10), &working, stamp))
+        .unwrap();
+    p.stale(1, g).unwrap();
+    let changed = p.hub.snapshot().rows[0].clone();
+    assert_eq!(changed.id, first.id);
+    assert!(changed.revision > first.revision);
+    assert_eq!(changed.start_order, first.start_order);
+
+    // Reattachment to the same run keeps its value.
+    clock.store(2500, Ordering::SeqCst);
+    let rebound = p.rebind_to(1, in_pane(2, 1)).unwrap();
+    let reattached = p.hub.snapshot().rows[0].clone();
+    assert_eq!((reattached.id, reattached.session), (first.id, sid(2)));
+    assert_eq!(reattached.start_order, first.start_order);
+    clock.store(3000, Ordering::SeqCst);
+    p.found(2, rebound, "claude-code", 10).unwrap();
+    assert_eq!(p.hub.snapshot().rows[0].start_order, first.start_order);
+
+    // A replacement gets a new value. Its process started earlier than the
+    // first one, so the order cannot be sorting on the process's own time.
+    clock.store(4000, Ordering::SeqCst);
+    let next = p.exited(2, rebound, 10).unwrap();
+    p.found(2, next, "codex", 2).unwrap();
+    let replaced = p.hub.snapshot().rows[0].clone();
+    assert_ne!(replaced.id, first.id);
+    assert!(replaced.start_order > first.start_order);
+    assert!(identity(2).started() < identity(10).started());
+}
+
+#[test]
+fn a_report_only_run_keeps_its_start_order_and_a_replacement_gets_a_new_one() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let p = producer_at(&clock);
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    clock.store(1000, Ordering::SeqCst);
+    let working = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(9_000_000),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(1), g, &working, stamp, false))
+        .unwrap();
+    let first = p.hub.snapshot().rows[0].clone();
+
+    clock.store(1500, Ordering::SeqCst);
+    let done = said(StatusState::Done, Some("claude-code"));
+    followed(&p.hub, 1, g, &done, 2).unwrap();
+    p.hub.batch(|b| b.mark_stale(sid(1), g)).unwrap();
+    p.hub.batch(|b| b.reports_back(sid(1), g)).unwrap();
+    let updated = p.hub.snapshot().rows[0].clone();
+    assert_eq!(updated.id, first.id);
+    assert!(updated.revision > first.revision);
+    assert_eq!(updated.start_order, first.start_order);
+
+    clock.store(2000, Ordering::SeqCst);
+    let codex = said(StatusState::Working, Some("codex"));
+    let next = followed(&p.hub, 1, g, &codex, 3).unwrap();
+    assert_ne!(next, g);
+    let replaced = p.hub.snapshot().rows[0].clone();
+    assert_ne!(replaced.id, first.id);
+    assert!(replaced.start_order > first.start_order);
+}
+
+#[test]
+fn managed_and_observed_start_orders_share_the_host_clock_and_format() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let tick = {
+        let clock = Arc::clone(&clock);
+        move || HostTime(clock.load(Ordering::SeqCst))
+    };
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let agents = AgentSessions::new(Arc::clone(&sessions), tick.clone());
+    let hub = ObservationHub::with_clock(ObserverMode::Passive, tick);
+    assert!(hub.register_backend(HostRef::Local, ObserverCapability::Supported));
+    let p = FakeProducer::over(Arc::new(hub));
+
+    clock.store(1000, Ordering::SeqCst);
+    let managed = managed_now(&agents, 1);
+    clock.store(2000, Ordering::SeqCst);
+    let g = p.attach_as(in_pane(1, 1));
+    p.found(1, g, "codex", 10).unwrap();
+    let observed = p.hub.snapshot().rows[0].clone();
+
+    // A report-only run at 3000 ms, even though its own report stamp says 1.
+    clock.store(3000, Ordering::SeqCst);
+    let g = p.hub.claim_reports(ssh(2).binding, false).unwrap();
+    let report = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(1),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(2), g, &report, stamp, false))
+        .unwrap();
+    let report_only = p
+        .hub
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|r| r.session == sid(2))
+        .unwrap();
+
+    clock.store(4000, Ordering::SeqCst);
+    let managed_after = managed_now(&agents, 2);
+
+    assert!(managed.order < observed.start_order);
+    assert!(observed.start_order < report_only.start_order);
+    assert!(report_only.start_order < managed_after.order);
+
+    clock.store(5000, Ordering::SeqCst);
+    let found = p.attach_as(in_pane(3, 1));
+    p.found(3, found, "claude-code", 11).unwrap();
+    let observed_first = p
+        .hub
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|r| r.session == sid(3))
+        .unwrap();
+    clock.store(6000, Ordering::SeqCst);
+    let managed_last = managed_now(&agents, 3);
+    assert!(observed_first.start_order < managed_last.order);
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tauminus_domain::agent_call_wire::valid_task_name as task_name;
 use tauminus_domain::git_status::{DiffScope, FileDiff};
-use tauminus_domain::{HostPath, HostRef, ProjectId};
+use tauminus_domain::{HostPath, HostRef, Project, ProjectId};
 use thiserror::Error;
 
 use super::{Projects, ProjectsError};
@@ -26,6 +26,13 @@ pub struct TaskWorktree {
     pub branch: String,
     pub path: HostPath,
     pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWorktree {
+    pub project: ProjectId,
+    pub tree: TaskWorktree,
+    pub base: String,
 }
 
 /// A Git view scoped to one verified, registered checkout on the selected host.
@@ -288,6 +295,14 @@ pub enum TaskWorktreeError {
     Occupied,
     #[error("The task branch already exists. Inspect it in Git or choose a different task name.")]
     BranchExists,
+    #[error("Remove the stale Git section branch.{branch} before creating this agent task.")]
+    StaleBranchConfig { branch: String },
+    #[error("No saved project on this computer has the Git repository of this folder.")]
+    NoProject,
+    #[error(
+        "Several saved projects share the Git repository of this folder. Keep one of them saved and try again."
+    )]
+    SeveralProjects,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -421,6 +436,101 @@ impl Projects {
         Ok(root.root)
     }
 
+    pub async fn create_agent_worktree(
+        &self,
+        folder: &HostPath,
+        name: Option<&str>,
+        digits: &str,
+    ) -> Result<AgentWorktree, TaskWorktreeError> {
+        let name = name.unwrap_or(digits);
+        if !task_name(name) {
+            return Err(TaskWorktreeError::Name);
+        }
+        let bound = self
+            .exec
+            .bind(&HostRef::Local, false)
+            .await
+            .map_err(TaskWorktreeError::Execution)?;
+        let bound = bound.as_ref();
+        let (caller, mut pins) = caller_checkout(bound, folder).await?;
+        let repository = directory_identity(bound, &caller.common_dir).await?;
+        let project = self.repository_project(repository, bound).await?;
+        let root = self
+            .local_task_root(&project.id, Some(project.path.as_str()))
+            .await?;
+        let (target, target_pins) = linkage(bound, &root).await?;
+        if directory_identity(bound, &target.common_dir).await? != repository {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        pins.extend(target_pins);
+        // Naming the pinned Git directory keeps a repository that appears in `folder` out.
+        let head = pinned_read(
+            bound,
+            folder,
+            &[
+                "--git-dir",
+                caller.git_dir.as_str(),
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
+            ],
+            256,
+            &pins,
+        )
+        .await
+        .map_err(|_| TaskWorktreeError::Create)?;
+        let base = object_id(&head.stdout)
+            .ok_or(TaskWorktreeError::Create)?
+            .to_owned();
+        let tree = self
+            .add_task_checkout(
+                &project.id,
+                &HostRef::Local,
+                &root,
+                (name, &base),
+                &pins,
+                bound,
+            )
+            .await?;
+        Ok(AgentWorktree {
+            project: project.id,
+            tree,
+            base,
+        })
+    }
+
+    // Git and the project list can spell the same directory differently.
+    async fn repository_project(
+        &self,
+        repository: DirIdentity,
+        bound: &dyn BoundHostExec,
+    ) -> Result<Project, TaskWorktreeError> {
+        self.refresh().await?;
+        let mut found = None;
+        for project in self.snapshot().iter() {
+            if project.host != HostRef::Local {
+                continue;
+            }
+            // A saved subfolder can share the repository without being a checkout.
+            let Ok(dot_git) = project.path.join(".git") else {
+                continue;
+            };
+            if !matches!(bound.path_absent(dot_git.as_str()).await, Ok(false)) {
+                continue;
+            }
+            let Some(other) = git_directory(bound, &project.path, "--git-common-dir", &[]).await?
+            else {
+                continue;
+            };
+            if matches!(bound.dir_identity(other.as_str()).await, Ok(Some(id)) if id == repository)
+                && found.replace(project.clone()).is_some()
+            {
+                return Err(TaskWorktreeError::SeveralProjects);
+            }
+        }
+        found.ok_or(TaskWorktreeError::NoProject)
+    }
+
     /// Creates a new branch and sibling checkout without reusing an existing branch.
     pub async fn create_task_worktree(
         &self,
@@ -448,8 +558,15 @@ impl Projects {
             .bind(&HostRef::Local, false)
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        self.add_task_checkout(id, &HostRef::Local, &root, name, origin, bound.as_ref())
-            .await
+        self.add_task_checkout(
+            id,
+            &HostRef::Local,
+            &root,
+            (name, "HEAD"),
+            origin,
+            bound.as_ref(),
+        )
+        .await
     }
 
     async fn add_task_checkout(
@@ -457,7 +574,7 @@ impl Projects {
         id: &ProjectId,
         host: &HostRef,
         root: &HostPath,
-        name: &str,
+        (name, start): (&str, &str),
         origin: &[PathPin],
         bound: &dyn BoundHostExec,
     ) -> Result<TaskWorktree, TaskWorktreeError> {
@@ -474,8 +591,7 @@ impl Projects {
         if !saved.is_some_and(|project| project.host == *host && project.path == *root) {
             return Err(TaskWorktreeError::ProjectChanged);
         }
-        checkout::register(bound, root, &tree, origin).await?;
-        tree.identity = task_agent_identity(bound, &tree.path).await;
+        tree.identity = checkout::register(bound, root, &tree, start, origin).await?;
         Ok(tree)
     }
 
@@ -1068,12 +1184,7 @@ impl WorktreeRecovery {
             &pins,
         )
         .await?;
-        let oid = std::str::from_utf8(&tip.stdout)
-            .map_err(|_| TaskWorktreeError::Selection)?
-            .trim_end_matches(['\r', '\n']);
-        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(TaskWorktreeError::Selection);
-        }
+        let oid = object_id(&tip.stdout).ok_or(TaskWorktreeError::Selection)?;
 
         // Detach only this checkout's HEAD. Keeping its registration preserves
         // the index, including stage-only writes, and reserves its Git directory.
@@ -1103,6 +1214,96 @@ impl WorktreeRecovery {
         }
         Ok(())
     }
+}
+
+fn object_id(stdout: &[u8]) -> Option<&str> {
+    let id = std::str::from_utf8(stdout)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    (matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+async fn git_directory(
+    bound: &dyn BoundHostExec,
+    folder: &HostPath,
+    which: &str,
+    pins: &[PathPin],
+) -> Result<Option<HostPath>, TaskWorktreeError> {
+    let mut request = crate::project_git::request(
+        folder,
+        &["rev-parse", "--path-format=absolute", which],
+        16_384,
+        Duration::from_secs(15),
+    );
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.map_err(exec_failure)?;
+    Ok(std::str::from_utf8(&output.stdout)
+        .ok()
+        .filter(|_| output.code == Some(0) && !output.truncated)
+        .and_then(|text| text.lines().next())
+        .and_then(|line| super::parse_root(folder.family(), line)))
+}
+
+async fn linkage(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+) -> Result<(WorktreeRepository, Vec<PathPin>), TaskWorktreeError> {
+    let (_, mut pins) = setup::source_pins(bound, root).await?;
+    let repository = worktree_repository(bound, root, &pins, None).await?;
+    if repository.git_dir != repository.common_dir {
+        for name in ["gitdir", "commondir"] {
+            let path = git_path(&repository.git_dir, name)?;
+            pins.push(file_pin(&path, &inspect_git_file(bound, &path).await?));
+        }
+    }
+    Ok((repository, pins))
+}
+
+async fn caller_checkout(
+    bound: &dyn BoundHostExec,
+    folder: &HostPath,
+) -> Result<(WorktreeRepository, Vec<PathPin>), TaskWorktreeError> {
+    let mut pins = vec![
+        directory_pin(bound, folder)
+            .await
+            .map_err(|_| TaskWorktreeError::NoProject)?,
+    ];
+    let top = git_directory(bound, folder, "--show-toplevel", &pins)
+        .await?
+        .ok_or(TaskWorktreeError::NoProject)?;
+    let (repository, linked) = linkage(bound, &top).await?;
+    pins.extend(linked);
+    Ok((repository, pins))
+}
+
+async fn symbolic_branch(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    reference: &str,
+    pins: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let mut request = crate::project_git::request(
+        root,
+        &["symbolic-ref", "-q", reference],
+        4096,
+        Duration::from_secs(15),
+    );
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.map_err(exec_failure)?;
+    match output.code {
+        Some(0) => Ok(true),
+        Some(1) if output.post_pin_error.is_none() => Ok(false),
+        _ => Err(TaskWorktreeError::Check),
+    }
+}
+
+fn missing_setting(output: &ExecOutput) -> bool {
+    output.code == Some(1)
+        && output.post_pin_error.is_none()
+        && output.stderr.is_empty()
+        && output.stdout.is_empty()
+        && !output.truncated
+        && !output.stopped_at_cap
 }
 
 /// A busy SSH connection refused the command before the host ran it. Report that

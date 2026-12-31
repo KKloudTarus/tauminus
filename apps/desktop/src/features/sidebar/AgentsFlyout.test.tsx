@@ -18,6 +18,8 @@ import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import type { LiveSessionView } from "@/ipc/index.ts";
+import type { SessionClient } from "@/ipc/sessions.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
@@ -65,6 +67,7 @@ interface SetupOptions {
   readonly links?: HostLinkClient;
   /** Give the saved host a project, so it has a rail button (default true). */
   readonly hostProject?: boolean;
+  readonly sessions?: SessionClient;
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -79,7 +82,7 @@ async function setup(options: SetupOptions = {}) {
   if (withProject) await projects.add({ host: saved.id, path: "/srv/api", name: "api" });
   const agents = fakeAgents;
   const app = new Workbench({
-    sessions: fakeSessions,
+    sessions: options.sessions ?? fakeSessions,
     projects,
     hosts,
     agentSessions: agents,
@@ -167,12 +170,12 @@ describe("Rail Agents button and badge", () => {
     const a = agents.openPlain(startRequest);
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await waitFor(() => expect(badge()?.textContent).toBe("1"));
-    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 1 needs input");
+    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 1 needs attention");
 
     const b = agents.openPlain(startRequest);
     agents.report(b, { activity: "needsInput", inputKind: "question" });
     await waitFor(() => expect(badge()?.textContent).toBe("2"));
-    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 2 need input");
+    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 2 need attention");
 
     // Both stop needing input: the badge goes away.
     agents.report(a, { activity: "working" });
@@ -190,7 +193,7 @@ describe("Rail Agents button and badge", () => {
     await expect.element(flyout()).toBeVisible();
     expect(button.element().getAttribute("aria-expanded")).toBe("true");
     // The same group and row the sidebar region shows.
-    await expect.element(flyout().getByRole("region", { name: "In progress (1)" })).toBeVisible();
+    await expect.element(flyout().getByRole("region", { name: "Working (1)" })).toBeVisible();
     expect(focusedLabel()).not.toBe("");
     expect(document.activeElement?.closest(".tm-flyout")).not.toBeNull();
     await userEvent.keyboard("{Escape}");
@@ -221,6 +224,8 @@ describe("Rail Agents button and badge", () => {
     expect(flyoutEl()).toBeNull();
   });
 });
+
+const done = async () => {};
 
 describe("opening a row from the Agents flyout", () => {
   it("keeps a session accessible when Settings turns off pinning to the sidebar", async () => {
@@ -259,7 +264,7 @@ describe("opening a row from the Agents flyout", () => {
     await vi.waitFor(() => expect(flyoutEl()).toBeNull());
   });
 
-  it("keeps the flyout open and says so when the agent's terminal is closed", async () => {
+  it("keeps the flyout open and says so when no terminal of the agent is found", async () => {
     const { app, agents, host } = await setup({ hostProject: false });
     agents.openPlain({ ...startRequest, hostId: host.id });
     await show(app);
@@ -268,11 +273,61 @@ describe("opening a row from the Agents flyout", () => {
     await expect.element(fly).toBeVisible();
     const toasts: string[] = [];
     const off = app.onToast((m) => toasts.push(m));
-    await fly.getByRole("button", { name: /^pty/ }).click();
+    await fly.getByRole("button", { name: /^Claude Code\./u }).click();
     await settle();
     off();
-    expect(toasts).toEqual(["This agent's terminal is closed."]);
+    expect(toasts).toEqual(["No running terminal was found for this agent."]);
     await expect.element(flyout()).toBeVisible();
+  });
+
+  it("closes only once the session of an agent with no pane is open", async () => {
+    let answer!: (list: LiveSessionView[] | Error) => void;
+    let held = false;
+    const list = () =>
+      !held
+        ? Promise.resolve([])
+        : new Promise<LiveSessionView[]>((resolve, reject) => {
+            answer = (result) => (result instanceof Error ? reject(result) : resolve(result));
+          });
+    const attached: string[] = [];
+    const attach: NonNullable<SessionClient["attach"]> = async (id) => {
+      attached.push(id);
+      return { id, write: done, writeBytes: done, resize: done, acknowledge: done, close: done };
+    };
+    const { app, agents } = await setup({
+      hostProject: false,
+      sessions: { ...fakeSessions, list, attach },
+    });
+    held = true;
+    const key = agents.openPlain(startRequest);
+    await show(app);
+    await userEvent.click(agentsButton().element());
+    const fly = flyout();
+    await expect.element(fly).toBeVisible();
+    const toasts: string[] = [];
+    const off = app.onToast((m) => toasts.push(m));
+    await fly.getByRole("button", { name: /^Claude Code\./u }).click();
+    answer(new Error("The list did not come."));
+    await vi.waitFor(() => expect(toasts).toEqual(["The list did not come."]));
+    await expect.element(flyout()).toBeVisible();
+    await fly.getByRole("button", { name: /^Claude Code\./u }).click();
+    await expect.element(flyout()).toBeVisible();
+    answer([
+      {
+        id: "session-1",
+        kind: "local",
+        hostId: null,
+        outlives: false,
+        runsAgent: true,
+        agent: { key, cli: "claude-code", project: null, conversation: null },
+        end: null,
+        seen: false,
+      },
+    ]);
+    await vi.waitFor(() => expect(flyoutEl()).toBeNull());
+    off();
+    expect(app.workspace.activeTab?.kind).toBe("agent");
+    await vi.waitFor(() => expect(attached).toEqual(["session-1"]));
   });
 
   it("shows a row's menu button on hover or focus, as the reference does", async () => {
@@ -313,6 +368,24 @@ describe("opening a row from the Agents flyout", () => {
     await settle();
     // The flyout stayed open through the menu.
     await expect.element(flyout()).toBeVisible();
+  });
+
+  it("closes with a row's menu when a notice gives the keyboard to an agent", async () => {
+    const { app, key, tabId, pane } = await hostRow();
+    app.workspace.newTab(HOME_TERMINAL);
+    expect(app.workspace.activeTab?.id).not.toBe(tabId);
+    await userEvent.click(agentsButton().element());
+    await flyout()
+      .getByRole("button", { name: /^Actions for/ })
+      .click();
+    await expect.element(page.getByRole("menu")).toBeVisible();
+    app.agentActivity.queueNotification(key);
+    await waitFor(() => expect(flyoutEl()).toBeNull());
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(app.workspace.activeTab?.id).toBe(tabId);
+    await waitFor(() =>
+      expect(document.activeElement?.closest(`[data-pane-id="${pane}"]`)).not.toBeNull(),
+    );
   });
 
   it("pins the tree open with the Agents region expanded", async () => {

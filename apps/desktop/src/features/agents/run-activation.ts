@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { Workbench } from "@/app/workbench.ts";
+import { stillAtPick } from "@/design/focus.ts";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import type { RunTarget } from "./live-runs.ts";
 
@@ -35,12 +36,13 @@ function runPlace(
  * replacement run in the same pane is never taken for the one picked.
  */
 export function activateRun(shell: Workbench, target: RunTarget): boolean {
+  // A run that is gone is still the newest pick.
+  shell.savedWorkspaces.supersede();
   const place = runPlace(shell, target);
   if (!place?.live) {
     shell.toast(place ? RUN_RECONNECTING : RUN_GONE);
     return false;
   }
-  shell.tabs.showTab(place.tabId);
-  shell.workspace.focusPane(place.pane);
+  shell.savedWorkspaces.showAgentPane(place.tabId, place.pane, stillAtPick());
   return true;
 }

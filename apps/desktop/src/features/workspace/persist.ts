@@ -189,21 +189,32 @@ export class WorkspaceSaver {
   readonly #client: WorkspacesClient;
   readonly #current: () => WorkspaceSpec;
   readonly #onFailure: (error: unknown) => void;
+  readonly #onSaved: () => void;
   #failed = false;
   #queued = false;
   #sending: Promise<void> = Promise.resolve();
+  #saved = false;
 
+  /** `onSaved` runs each time {@link saved} becomes true. */
   constructor(
     client: WorkspacesClient,
     current: () => WorkspaceSpec,
     onFailure: (error: unknown) => void,
+    onSaved: () => void = () => {},
   ) {
     this.#client = client;
     this.#current = current;
     this.#onFailure = onFailure;
+    this.#onSaved = onSaved;
+  }
+
+  /** Whether the backend took the last change. False while one is on its way, or was refused. */
+  get saved(): boolean {
+    return this.#saved;
   }
 
   changed(): void {
+    this.#saved = false;
     if (this.#queued) return;
     this.#queued = true;
     queueMicrotask(() => {
@@ -225,7 +236,7 @@ export class WorkspaceSaver {
   #send(): void {
     this.#queued = false;
     const workspace = this.#current();
-    this.#sending = this.#sending.then(async () => {
+    const sending = this.#sending.then(async () => {
       try {
         await this.#client.save(workspace);
         this.#failed = false;
@@ -234,8 +245,13 @@ export class WorkspaceSaver {
         // Focus and layout changes can retry the same rejected tree many times.
         if (!this.#failed) this.#onFailure(error);
         this.#failed = true;
+        return;
       }
+      if (this.#queued || this.#sending !== sending) return;
+      this.#saved = true;
+      this.#onSaved();
     });
+    this.#sending = sending;
   }
 }
 
