@@ -41,7 +41,9 @@ pub fn parse(text: &str) -> Result<Limits, LimitsError> {
 fn is_empty(text: &str) -> bool {
     // A second `---` starts another document, and an indented one is a value.
     let mut started = false;
-    text.trim_start_matches('\u{feff}').lines().all(|line| {
+    // YAML also ends a line at a lone CR.
+    let mut lines = text.trim_start_matches('\u{feff}').split(['\n', '\r']);
+    lines.all(|line| {
         let line = match line.strip_prefix("---") {
             Some(rest) if !started && (rest.is_empty() || rest.starts_with([' ', '\t'])) => {
                 started = true;
@@ -175,6 +177,7 @@ mod tests {
                 max_children: Some(4)
             })
         );
+        assert_eq!(parse("# limits\rmax_depth: 0\r").unwrap().max_depth, 0);
         assert_eq!(
             parse("max_children: 0"),
             Ok(Limits {

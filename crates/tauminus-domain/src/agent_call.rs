@@ -526,7 +526,8 @@ impl AgentNode {
 
     fn ended(&mut self, reason: Reason, now_ms: u64) -> Change {
         if self.state != CallState::Idle {
-            self.stopped_ms = Some(now_ms);
+            // A question between turns has the time of the last stop.
+            self.stopped_ms.get_or_insert(now_ms);
         }
         self.state = CallState::Ended;
         let mut report = StopReport::new(reason, self.answer.as_deref());

@@ -303,7 +303,10 @@ async fn silent_and_slow_callers_hold_up_nobody_and_are_dropped() {
     assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(rest(&mut silent).await, b"");
     assert_eq!(rest(&mut half).await, b"");
-    assert!(started.elapsed() >= Duration::from_millis(500));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(500));
+    // Well before the 5 s a request has in the app.
+    assert!(took < Duration::from_secs(4), "{took:?}");
     assert_eq!(server.fake.calls.lock().unwrap().len(), 1);
 }
 
@@ -360,11 +363,9 @@ async fn connections_over_the_limit_wait_for_one_to_end() {
     let started = Instant::now();
     let reply = ask(&server, &line(&request("ls"))).await;
     assert_eq!(parsed(&reply)["agents"], json!([]));
-    assert!(
-        started.elapsed() >= Duration::from_millis(300),
-        "{:?}",
-        started.elapsed()
-    );
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 #[tokio::test]

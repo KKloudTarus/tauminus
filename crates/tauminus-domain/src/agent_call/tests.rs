@@ -226,10 +226,15 @@ fn an_end_reports_the_latest_answer_and_drops_held_messages() {
 
 #[test]
 fn an_end_between_turns_keeps_the_time_of_the_last_stop() {
-    let mut node = working();
-    node.apply(stopped("BLUE"), 3_000);
-    node.apply(AgentEvent::Ended(Reason::ClosedByUser), 9_000);
-    assert_eq!(node.stopped_ms, Some(3_000));
+    for asks in [false, true] {
+        let mut node = working();
+        node.apply(stopped("BLUE"), 3_000);
+        if asks {
+            node.apply(AgentEvent::Asking, 4_000);
+        }
+        node.apply(AgentEvent::Ended(Reason::ClosedByUser), 9_000);
+        assert_eq!(node.stopped_ms, Some(3_000), "asks: {asks}");
+    }
 }
 
 #[test]
