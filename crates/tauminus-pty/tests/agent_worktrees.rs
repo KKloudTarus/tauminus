@@ -291,7 +291,7 @@ impl BoundHostExec for WatchedBound {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
         (self.hook)(&ExecRequest::new(vec![
             REMOVING.into(),
             removal.folder.into(),
@@ -313,11 +313,7 @@ impl BoundHostExec for WatchedBound {
             tokio::task::yield_now().await;
             let request = locally_pinned(request);
             let renamed = renaming(&request);
-            let refill = has(&request, "checkout-index");
             let output = self.inner.run_cancellable(request, cancel).await?;
-            if refill {
-                (self.hook)(&ExecRequest::new(vec!["refilled".into()]));
-            }
             if renamed {
                 (self.hook)(&ExecRequest::new(vec!["renamed".into()]));
                 tokio::task::yield_now().await;
@@ -586,6 +582,7 @@ async fn a_saved_host_names_the_new_folder_when_its_source_switched() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn an_ignored_file_written_as_the_removal_starts_keeps_the_checkout() {
     let f = fixture(|request| {
         if has(request, "move") {
@@ -692,6 +689,7 @@ async fn a_branch_checked_out_under_another_case_is_kept() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_switch_before_rename_keeps_both_checkouts_at_the_original_commit() {
     let f = fixture(|request| {
         if renaming(request) {
@@ -764,6 +762,7 @@ fn folder_of(request: &ExecRequest) -> PathBuf {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn an_ignored_file_written_at_any_step_of_the_removal_survives() {
     type Step = fn(&ExecRequest) -> bool;
     let steps: [(&str, Step); 8] = [
@@ -833,6 +832,7 @@ async fn an_ignored_file_written_at_any_step_of_the_removal_survives() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_checkout_without_work_is_removed_whatever_its_files_are_like() {
     for format in ["sha1", "sha256"] {
         let f = fixture_of(format, |_| {}).await;
@@ -903,6 +903,7 @@ async fn a_file_in_a_submodule_folder_keeps_the_checkout() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_branch_moved_back_just_before_its_deletion_is_kept() {
     let f = fixture_with_history(|request| {
         if let Some(private) = deleting_private(request) {
@@ -964,6 +965,7 @@ fn link_folder(target: &Path, link: &Path) {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("checkout");
@@ -990,6 +992,7 @@ async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
             pins,
         })
         .await
+        .1
     };
     let identity = host.dir_identity(path).await.unwrap().unwrap();
     let another = host
@@ -1068,6 +1071,7 @@ async fn fixture_with_history(hook: impl Fn(&ExecRequest) + Send + Sync + 'stati
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_change_staged_after_the_files_are_compared_keeps_the_checkout() {
     let state = Arc::new(AtomicUsize::new(0));
     let folder = Arc::new(Mutex::new(PathBuf::new()));
@@ -1112,6 +1116,7 @@ async fn a_change_staged_after_the_files_are_compared_keeps_the_checkout() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn nothing_can_be_staged_while_the_checkout_is_removed() {
     let armed = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(Mutex::new(String::new()));
@@ -1188,6 +1193,7 @@ async fn a_branch_moved_before_its_checkout_is_made_stops_both_callers() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_branch_bisected_just_before_its_deletion_is_kept() {
     let f = fixture_with_history(|request| {
         if let Some(private) = deleting_private(request) {
@@ -1213,6 +1219,7 @@ async fn a_branch_bisected_just_before_its_deletion_is_kept() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_branch_switched_to_whose_name_cannot_come_back_keeps_its_commit() {
     let f = fixture(|request| {
         if let Some(private) = deleting_private(request) {
@@ -1277,6 +1284,7 @@ async fn a_new_task_of_the_same_name_inherits_no_branch_config() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn b1228_a_private_branch_renamed_away_before_its_check_is_reported_where_it_is() {
     let state = Arc::new(AtomicUsize::new(0));
     let repo = Arc::new(Mutex::new(PathBuf::new()));
@@ -1339,6 +1347,7 @@ async fn b1228_a_private_branch_renamed_away_before_its_check_is_reported_where_
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn b1228_a_private_branch_checked_out_before_its_deletion_is_kept() {
     let armed = Arc::new(AtomicBool::new(false));
     let repo = Arc::new(Mutex::new(PathBuf::new()));
@@ -1384,6 +1393,7 @@ async fn b1228_a_private_branch_checked_out_before_its_deletion_is_kept() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn an_edited_notes_merge_can_be_committed_in_the_kept_checkout() {
     for step in ["before", "index-checked", REMOVING] {
         notes_merge_is_kept(step).await;
@@ -1457,6 +1467,7 @@ async fn notes_merge_is_kept(step: &'static str) {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn unexpected_admin_files_are_kept_at_each_check() {
     for step in ["before", "moved", "renamed"] {
         let admin = Arc::new(Mutex::new(PathBuf::new()));
@@ -1566,6 +1577,7 @@ async fn removing_the_checkout_with_git_leaves_only_the_branch() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_commit_after_the_private_tip_read_is_kept() {
     let pending = Mutex::new(None::<String>);
     let f = fixture(move |request| {
@@ -1602,6 +1614,7 @@ async fn a_commit_after_the_private_tip_read_is_kept() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_switch_with_the_private_ref_locked_preserves_head() {
     let f = fixture(|request| {
         if let Some(private) = deleting_private(request) {
@@ -1627,6 +1640,7 @@ async fn a_switch_with_the_private_ref_locked_preserves_head() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn git_cannot_remove_a_recreated_sibling_when_it_drops_the_record() {
     let emptied = Arc::new(Mutex::new(PathBuf::new()));
     let observed = Arc::clone(&emptied);
@@ -1658,6 +1672,7 @@ async fn git_cannot_remove_a_recreated_sibling_when_it_drops_the_record() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn cancelling_cleanup_lists_the_artifact_and_releases_our_index_lock() {
     for step in [
         "moved",
@@ -1680,7 +1695,7 @@ async fn cancelling_cleanup_lists_the_artifact_and_releases_our_index_lock() {
                 }
                 _ => has(request, step),
             };
-            if stop || has(request, "refilled") {
+            if stop {
                 signal.notify_one();
             }
         })
@@ -1699,9 +1714,13 @@ async fn cancelling_cleanup_lists_the_artifact_and_releases_our_index_lock() {
             result = f.projects.finish_agent_worktree(&made) => panic!("{step}: {result:?}"),
         }
         if step == "index-checked" {
-            tokio::time::timeout(std::time::Duration::from_secs(15), reached.notified())
-                .await
-                .unwrap();
+            // The step still held our lock, which goes with the detached work.
+            for _ in 0..1500 {
+                if !admin.join("index.lock").exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
         let rows = f.projects.task_worktrees(&f.project).await.unwrap();
         assert_eq!(rows.len(), 1, "{step}: {rows:?}");
@@ -1820,6 +1839,7 @@ async fn interrupted_checkout_and_private_branch_are_listed_without_actions() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn b1228_a_ref_in_the_way_of_the_private_name_leaves_the_task_branch() {
     let f = fixture(|_| {}).await;
     let made = f.create("cart").await;
@@ -1840,6 +1860,7 @@ async fn b1228_a_ref_in_the_way_of_the_private_name_leaves_the_task_branch() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn b1228_a_lock_held_by_someone_else_is_left_to_them() {
     let armed = Arc::new(AtomicBool::new(false));
     let lock = Arc::new(Mutex::new(PathBuf::new()));
@@ -1875,6 +1896,7 @@ async fn b1228_a_lock_held_by_someone_else_is_left_to_them() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn b1228_a_removal_that_keeps_the_checkout_gives_back_the_index_lock() {
     let armed = Arc::new(AtomicBool::new(false));
     let hook = {
@@ -1940,6 +1962,7 @@ async fn b1228_a_checkout_detached_at_its_commit_is_not_reported_made() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_branch_renamed_during_the_removal_is_listed_with_its_folder() {
     let f = fixture(|request| {
         if has(request, "branch") && has(request, "-m") {
@@ -1964,6 +1987,7 @@ async fn a_branch_renamed_during_the_removal_is_listed_with_its_folder() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_folder_left_without_its_link_is_reported_with_its_branch() {
     let f = fixture(|request| {
         if has(request, REMOVING) {
@@ -2043,6 +2067,7 @@ async fn upstream_settings_only_the_new_branch_includes_stop_an_agent() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn an_edit_saved_while_the_files_are_deleted_survives() {
     let saved = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
     let f = {
@@ -2090,6 +2115,7 @@ async fn an_edit_saved_while_the_files_are_deleted_survives() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn an_edit_with_the_old_size_and_time_keeps_the_checkout() {
     let f = fixture(|_| {}).await;
     git(&f.repo, &["config", "core.trustctime", "false"]).await;
@@ -2124,6 +2150,7 @@ async fn an_edit_with_the_old_size_and_time_keeps_the_checkout() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn only_worktree_settings_the_agent_changed_keep_the_checkout() {
     let f = fixture(|_| {}).await;
     git(&f.repo, &["config", "extensions.worktreeConfig", "true"]).await;
@@ -2213,4 +2240,123 @@ async fn a_checkout_switched_as_its_settings_are_read_is_not_reported_made() {
     let kept = Path::new(&path);
     assert!(registered(&f.repo, kept).await);
     assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_save_through_a_file_opened_earlier_survives() {
+    for (name, early) in [("early", true), ("late", false)] {
+        let open = Arc::new(Mutex::new(None::<std::fs::File>));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let options = || std::fs::File::options().write(true).clone();
+        let f = {
+            let (open, done, writer) = (Arc::clone(&open), Arc::clone(&done), Arc::clone(&writer));
+            fixture(move |request| {
+                if has(request, REMOVING) {
+                    let path = Path::new(&request.argv[1]).join("large.bin");
+                    let opened = open.lock().unwrap().take();
+                    let mut file = opened.unwrap_or_else(|| options().open(&path).unwrap());
+                    let done = Arc::clone(&done);
+                    *writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                        // Its first bytes are read again as soon as it has its private name.
+                        while path.exists() && !done.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        std::io::Write::write_all(&mut file, b"edited").unwrap();
+                        file.sync_all().unwrap();
+                    }));
+                }
+            })
+            .await
+        };
+        std::fs::write(f.repo.join("large.bin"), vec![0; 32 << 20]).unwrap();
+        git(&f.repo, &["add", "."]).await;
+        git(&f.repo, &["commit", "-qm", "large"]).await;
+        let made = f.create(name).await;
+        if early {
+            let path = Path::new(made.tree.path.as_str()).join("large.bin");
+            *open.lock().unwrap() = Some(options().open(path).unwrap());
+        }
+
+        let end = f.projects.finish_agent_worktree(&made).await;
+
+        done.store(true, Ordering::SeqCst);
+        let started = writer.lock().unwrap().take();
+        if let Some(writer) = started {
+            writer.join().unwrap();
+        } else {
+            let mut file = open.lock().unwrap().take().unwrap();
+            std::io::Write::write_all(&mut file, b"edited").unwrap();
+        }
+        let AgentWorktreeEnd::Kept { path, .. } = end else {
+            panic!("{name}: {end:?}");
+        };
+        let kept = std::fs::read(Path::new(path.as_str()).join("large.bin")).unwrap();
+        assert_eq!((&kept[..6], kept.len()), (&b"edited"[..], 32 << 20));
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_file_someone_deletes_during_the_removal_stays_deleted() {
+    let f = fixture(|request| {
+        if has(request, REMOVING) {
+            std::fs::remove_file(Path::new(&request.argv[1]).join("file.txt")).unwrap();
+        }
+    })
+    .await;
+    let made = f.create("gone").await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Dirty), "{why}");
+    let status = git(Path::new(path.as_str()), &["status", "--porcelain"]).await;
+    // `.gitignore`, which the removal had deleted before it, is back.
+    assert_eq!(status, "D file.txt");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_branch_renamed_during_the_removal_does_not_keep_the_files_away() {
+    let f = fixture(|request| {
+        if has(request, REMOVING) {
+            std::fs::write(Path::new(&request.argv[1]).join(".env"), "late").unwrap();
+        }
+        if has(request, "checkout-index") {
+            git_sync(&folder_of(request), &["branch", "-m", "mine"]);
+        }
+    })
+    .await;
+    let made = f.create("cart").await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { path, branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "mine");
+    let status = git(
+        Path::new(path.as_str()),
+        &["status", "--porcelain", "--ignored"],
+    );
+    assert_eq!(status.await, "!! .env");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_clean_checkout_stays_where_no_call_excludes_writers() {
+    let f = fixture(|_| {}).await;
+    let made = f.create("clean").await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { path, branch, why } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!((path, branch), (made.tree.path, made.tree.branch));
+    assert!(why.to_string().contains("cannot tell"), "{why}");
 }

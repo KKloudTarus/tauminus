@@ -346,6 +346,8 @@ pub enum TaskWorktreeError {
     },
     #[error("Git deleted the branch but could not clear the section branch.{name}.")]
     BranchConfig { name: String },
+    #[error("{why} Git could not restore every file it had deleted. {error}")]
+    Restore { why: String, error: String },
     #[error(
         "Could not confirm the checkout location. Last known folder {path}, branch {branch}. {reason}"
     )]
@@ -734,7 +736,7 @@ impl Projects {
         pins.extend_from_slice(&fixed);
         pin_selected_head(bound, &checkout, admin, &tree.branch, &mut pins).await?;
         only_user(bound, common, tree, &pins).await?;
-        self.verify_left_nothing(id, bound, (&checkout, &repository), base, &pins)
+        self.verify_left_nothing(id, bound, (tree, &repository), base, &pins)
             .await?;
         idle_checkout(bound, admin, settings).await?;
 
@@ -746,7 +748,7 @@ impl Projects {
             .map_err(TaskWorktreeError::Execution)?;
         last.path = hidden;
         let mut pins = pins_at(bound, last, checkout_id, &repository, &fixed).await?;
-        self.verify_left_nothing(id, bound, (&last.path, &repository), base, &pins)
+        self.verify_left_nothing(id, bound, (last, &repository), base, &pins)
             .await?;
         idle_checkout(bound, admin, settings).await?;
 
@@ -761,8 +763,8 @@ impl Projects {
         let files = bound
             .checkout_files(waiting.as_str(), listed.stdout)
             .await
-            .map_err(exec_failure)?;
-        self.verify_left_nothing(id, bound, (waiting, &repository), base, &pins)
+            .map_err(not_removed)?;
+        self.verify_left_nothing(id, bound, (last, &repository), base, &pins)
             .await?;
         idle_checkout(bound, admin, settings).await?;
         let place = (waiting, admin);
@@ -786,10 +788,11 @@ impl Projects {
         &self,
         id: &ProjectId,
         bound: &dyn BoundHostExec,
-        (place, repository): (&HostPath, &WorktreeRepository),
+        (tree, repository): (&TaskWorktree, &WorktreeRepository),
         base: &str,
         pins: &[PathPin],
     ) -> Result<(), TaskWorktreeError> {
+        let place = &tree.path;
         let head = pinned_read(
             bound,
             place,
@@ -1932,7 +1935,15 @@ async fn checkout_write(
     args: &[&str],
     pins: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
-    let mut request = crate::project_git::request(path, args, 16_384, Duration::from_secs(120));
+    let request = crate::project_git::request(path, args, 16_384, Duration::from_secs(120));
+    pinned_write(bound, request, pins).await
+}
+
+async fn pinned_write(
+    bound: &dyn BoundHostExec,
+    mut request: ExecRequest,
+    pins: &[PathPin],
+) -> Result<(), TaskWorktreeError> {
     request.dispatch_pins = pins.to_vec();
     let out = bound
         .run(request.with_stderr(4096))
@@ -1946,7 +1957,7 @@ async fn checkout_write(
     }
     let detail = String::from_utf8_lossy(&out.stderr);
     Err(TaskWorktreeError::Remove(if detail.trim().is_empty() {
-        format!("The {} command failed.", args[0])
+        "Git gave no reason.".to_owned()
     } else {
         detail.trim().to_owned()
     }))
@@ -1964,14 +1975,16 @@ async fn idle_checkout(
     admin: &HostPath,
     settings: Option<&str>,
 ) -> Result<(), TaskWorktreeError> {
-    if matches!(
-        bound.idle_checkout(admin.as_str(), settings).await,
-        Ok(true)
-    ) {
-        Ok(())
-    } else {
-        Err(TaskWorktreeError::Operation)
+    match bound.idle_checkout(admin.as_str(), settings).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(TaskWorktreeError::Operation),
+        Err(error) => Err(not_removed(error)),
     }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
+fn not_removed(error: ExecError) -> TaskWorktreeError {
+    TaskWorktreeError::Remove(format!("{error}."))
 }
 
 // Cancellation must not strand a scratch index or leave tracked files missing.
@@ -1986,7 +1999,7 @@ async fn empty_checkout(
     let host = Arc::clone(host);
     let place = place.clone();
     let base = base.to_owned();
-    let mut pins = pins.to_vec();
+    let pins = pins.to_vec();
     let lock = git_path(admin, "index.lock")?;
     let id = admin.file_name().ok_or(TaskWorktreeError::Selection)?;
     let records = admin.parent().ok_or(TaskWorktreeError::Selection)?;
@@ -2000,7 +2013,8 @@ async fn empty_checkout(
         if owner.is_closed() {
             return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
         }
-        let result = async {
+        let mut deleted = 0;
+        let mut result = async {
             same_content(bound, &place, &scratch, &base, &pins).await?;
             let guard = hold_clean_index(bound, &place, &lock, &base, &pins).await?;
             if owner.is_closed() {
@@ -2014,36 +2028,60 @@ async fn empty_checkout(
                 settings: settings.as_deref(),
                 pins: &pins,
             };
-            match bound.remove_checkout(removal).await {
+            let (count, gone) = bound.remove_checkout(removal).await;
+            deleted = count;
+            match gone {
                 Ok(true) => Ok(guard),
                 Ok(false) => {
                     drop(guard);
                     idle_checkout(bound, &admin, settings.as_deref()).await?;
                     Err(TaskWorktreeError::Dirty)
                 }
-                Err(error) => Err(TaskWorktreeError::Execution(error)),
+                Err(error) => Err(not_removed(error)),
             }
         }
         .await;
-        if result.is_err() {
-            // Restoring .git changes its file identity. Never overwrite a late file.
-            let link = git_path(&place, ".git")?;
-            if let Ok(file) = inspect_git_file(bound, &link).await {
-                for pin in &mut pins {
-                    if let PathPin::FileSnapshot { path, id, sha256 } = pin
-                        && path == link.as_str()
-                        && *sha256 == sha256_hex(&file.bytes)
-                    {
-                        *id = file.id;
-                    }
-                }
-                let _ = checkout_write(bound, &place, &["checkout-index", "-a", "-q"], &pins).await;
-            }
+        if let Err(why) = &result
+            && let Err(error) = restore(bound, &place, &files[..deleted], &pins).await
+        {
+            result = Err(TaskWorktreeError::Restore {
+                why: why.to_string(),
+                error: error.to_string(),
+            });
         }
         result.map(|guard| (guard, writers))
     })
     .await
     .map_err(|error| TaskWorktreeError::Remove(error.to_string()))?
+}
+
+/// Brings back the files the removal deleted, and never over a late one.
+async fn restore(
+    bound: &dyn BoundHostExec,
+    place: &HostPath,
+    files: &[(Vec<u8>, String)],
+    pins: &[PathPin],
+) -> Result<(), TaskWorktreeError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // The link can be a new file with the old content, and the branch can have another name.
+    let link = git_path(place, ".git")?;
+    let file = inspect_git_file(bound, &link).await?;
+    let mut pins = pins.to_vec();
+    pins.retain_mut(|pin| match pin {
+        PathPin::FileSnapshot { path, id, .. } if path == link.as_str() => {
+            *id = file.id;
+            true
+        }
+        PathPin::FileSnapshot { .. } => false,
+        _ => true,
+    });
+    let args = ["checkout-index", "-z", "--stdin"];
+    let mut request = crate::project_git::request(place, &args, 16_384, Duration::from_secs(120));
+    let names = files.iter().flat_map(|(name, _)| [name.as_slice(), b"\0"]);
+    request.stdin = Some(names.collect::<Vec<_>>().concat());
+    pinned_write(bound, request, &pins).await
 }
 
 /// Compares every tracked file with `base`. The checkout's own index can take a changed file

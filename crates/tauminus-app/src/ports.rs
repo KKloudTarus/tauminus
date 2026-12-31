@@ -4256,7 +4256,7 @@ impl ExecError {
 pub type LocalSetupDispatch =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<StoreLock, ExecError>> + Send>;
 
-/// Files as (path relative to the checkout, digest of kind, mode and content).
+/// Files as (path relative to the checkout, digest of identity, kind, mode and content).
 pub type CheckoutFiles = Vec<(Vec<u8>, String)>;
 
 #[derive(Debug, Clone, Copy)]
@@ -4360,7 +4360,8 @@ pub trait BoundHostExec: Send + Sync + 'static {
 
     /// Whether the checkout's Git directory holds only what an idle checkout has: no lock,
     /// no operation in progress and nothing unknown. `settings` is the SHA-256 of the
-    /// `config.worktree` it was made with.
+    /// `config.worktree` it was made with. An error when a program can still write to one of
+    /// its files, or when this host cannot tell.
     fn idle_checkout<'a>(
         &'a self,
         _admin: &'a str,
@@ -4369,7 +4370,8 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
-    /// The state of each file in `listed`, the output of `git ls-files -z` in `folder`.
+    /// The state of each file in `listed`, the output of `git ls-files -z` in `folder`. An error
+    /// when a program can still write to one of them.
     fn checkout_files<'a>(
         &'a self,
         _folder: &'a str,
@@ -4385,15 +4387,15 @@ pub trait BoundHostExec: Send + Sync + 'static {
     /// Removes a checkout with its unchanged files, `.git` link and empty folders, and leaves
     /// its Git directory under another name, where no other command writes. `false` when a
     /// file changed, the folder holds any other file or the Git directory an operation: they,
-    /// the link and the Git directory stay. Files already deleted are the caller's to restore.
+    /// the link and the Git directory stay. Also returns how many of the files it deleted, from
+    /// the first on. When the checkout stays, they are the caller's to restore.
     fn remove_checkout<'a>(
         &'a self,
         _removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
         Box::pin(async {
-            Err(ExecError::Unresolved(
-                "guarded checkout removal unavailable".into(),
-            ))
+            let error = "guarded checkout removal unavailable".into();
+            (0, Err(ExecError::Unresolved(error)))
         })
     }
 

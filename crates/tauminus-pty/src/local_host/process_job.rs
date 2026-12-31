@@ -361,14 +361,71 @@ pub(super) fn open_pinned_file(
     path: &Path,
     update: bool,
 ) -> io::Result<(std::fs::File, DirIdentity)> {
+    open_checked(
+        std::fs::OpenOptions::new().read(true).write(update),
+        path,
+        update,
+    )
+}
+
+/// Fails while another handle can write to the file, and keeps new ones from it.
+pub(super) fn open_unwritten_file(path: &Path) -> io::Result<(std::fs::File, DirIdentity)> {
     use std::os::windows::fs::OpenOptionsExt as _;
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const DIRECTORY_OR_REPARSE_POINT: u32 = 0x10 | 0x400;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(update)
-        .custom_flags(OPEN_REPARSE_POINT)
+    const SHARE_READ_AND_DELETE: u32 = 1 | 4;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(SHARE_READ_AND_DELETE);
+    let opened = open_checked(&mut options, path, false)?;
+    if is_remote(&opened.0)? {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(opened)
+}
+
+/// Windows does not see who has a file open on another system, WSL included.
+fn is_remote(file: &std::fs::File) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRemoteProtocolInfo, GetFileInformationByHandleEx,
+    };
+    // Room for FILE_REMOTE_PROTOCOL_INFO, which Windows refuses unless it is aligned to 8 bytes.
+    let mut info = [0_u64; 16];
+    let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    let to = (&raw mut info).cast();
+    // SAFETY: the handle is open, and the buffer has the size given.
+    if unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileRemoteProtocolInfo, to, size)
+    } != 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok() {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+pub(super) fn link_identity(path: &Path) -> io::Result<DirIdentity> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let link = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
         .open(path)?;
+    created_file_id(&link)
+}
+
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn open_checked(
+    options: &mut std::fs::OpenOptions,
+    path: &Path,
+    update: bool,
+) -> io::Result<(std::fs::File, DirIdentity)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const DIRECTORY_OR_REPARSE_POINT: u32 = 0x10 | 0x400;
+    let file = options.custom_flags(OPEN_REPARSE_POINT).open(path)?;
     let (info, id) = file_identity(file.as_raw_handle())?;
     if info.attributes & DIRECTORY_OR_REPARSE_POINT != 0 || !file.metadata()?.is_file() {
         return Err(io::Error::other("expected a regular file"));

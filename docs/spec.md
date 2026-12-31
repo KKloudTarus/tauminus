@@ -1617,10 +1617,14 @@ The app can update itself. It only checks agent CLIs on a host.
 - Removing a worktree asks first and states whether its branch and changes
   are kept. An agent starts at the caller's commit without an upstream or
   setup commands. Stale branch settings block creation. On exit the app
-  removes an unchanged checkout and its branch. Changes, ignored files or
-  unfinished operations stop cleanup. Each file is compared once more under a
-  private name before it is deleted, so an edit made meanwhile stops cleanup
-  too. After a move the checkout stays at its hidden path if cleanup stops.
+  removes an unchanged checkout and its branch. Changes, ignored files
+  or unfinished operations stop cleanup.
+  Each file is compared once more under a private name before it is deleted,
+  so an edit made meanwhile stops cleanup too, and so does a program that can
+  still write to a file. Linux and Windows say whether one can on a local
+  disk. macOS, network and FUSE file systems and, from Windows, the files of
+  WSL do not, so the checkout stays there.
+  After a move the checkout stays at its hidden path if cleanup stops.
   Task worktrees lists hidden checkouts and private branches with their
   commits, also when a private branch was renamed since. A branch that could
   not be deleted keeps its private name. An uncertain location is marked as

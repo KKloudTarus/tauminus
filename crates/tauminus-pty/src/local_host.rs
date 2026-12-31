@@ -258,7 +258,7 @@ impl BoundHostExec for LocalBoundExec {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
         let CheckoutRemoval {
             folder,
             admin,
@@ -269,18 +269,21 @@ impl BoundHostExec for LocalBoundExec {
         let files = removal.files.clone();
         let settings = removal.settings.map(str::to_owned);
         let pins = removal.pins.to_vec();
+        let all = files.len();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                remove_checkout(
+                let mut deleted = 0;
+                let gone = remove_checkout(
                     &folder,
                     (&admin, &aside),
-                    &files,
+                    (&files, &mut deleted),
                     settings.as_deref(),
                     &pins,
-                )
+                );
+                (deleted, gone)
             })
             .await
-            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+            .unwrap_or_else(|error| (all, Err(ExecError::ScopeChanged(error.to_string()))))
         })
     }
 
@@ -396,6 +399,12 @@ fn idle_checkout(
             if entry.path().extension().is_some_and(|end| end == "lock") || kind.is_symlink() {
                 return Ok(false);
             }
+            // It goes with the record, and so would what a program still writes to it.
+            let _unwritten = if kind.is_file() {
+                Some(removal::unwritten(&entry.path())?)
+            } else {
+                None
+            };
             if folder == admin {
                 match name {
                     "logs" | "refs" if kind.is_dir() => folders.push(entry.path()),
@@ -425,6 +434,7 @@ fn idle_checkout(
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 fn only_idle_worktree_metadata_allows_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let admin = temp.path();
@@ -477,7 +487,7 @@ fn only_idle_worktree_metadata_allows_cleanup() {
 fn remove_checkout(
     folder: &Path,
     (admin, aside): (&Path, &Path),
-    files: &[(Vec<u8>, String)],
+    (files, deleted): (&[(Vec<u8>, String)], &mut usize),
     settings: Option<&str>,
     pins: &[PathPin],
 ) -> Result<bool, ExecError> {
@@ -497,7 +507,7 @@ fn remove_checkout(
     }
     verify_pins(pins)?;
     let held = folder.join(aside.file_name().ok_or_else(changed)?);
-    if !removal::remove_files(folder, files, &held).map_err(not_removed)? {
+    if !removal::remove_files(folder, files, &held, deleted).map_err(not_removed)? {
         return Ok(false);
     }
     for entry in std::fs::read_dir(folder).map_err(not_removed)? {
@@ -626,7 +636,7 @@ fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
 
 #[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
 fn not_removed(error: std::io::Error) -> ExecError {
-    ExecError::ScopeChanged(format!("could not remove the checkout: {error}"))
+    ExecError::ScopeChanged(error.to_string())
 }
 
 #[cfg(windows)]

@@ -2631,7 +2631,7 @@ impl BoundHostExec for FaultyCheckout {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
         self.inner.remove_checkout(removal)
     }
 
@@ -3479,10 +3479,9 @@ fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
 }
 
 #[test]
-fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
+fn a_file_deleted_before_git_fails_is_not_put_back() {
     let f = AgentFixture::new("agent-worktree-index-held");
     let made = f.create("cart");
-    // An open index on Windows can make the final write fail after the files are gone.
     f.break_git(|request| {
         has_words(request, &COMPARING).then(|| {
             std::fs::remove_file(folder_of(request).join("tracked.txt")).unwrap();
@@ -3507,8 +3506,10 @@ fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
         "{why:?}"
     );
     let path = Path::new(path.as_str());
-    assert_eq!(std::fs::read(path.join("tracked.txt")).unwrap(), b"base");
-    assert_eq!(git_text(path, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_text(path, &["status", "--porcelain"]).trim(),
+        "D tracked.txt"
+    );
 }
 
 #[test]

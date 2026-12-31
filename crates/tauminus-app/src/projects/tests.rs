@@ -1855,8 +1855,8 @@ impl crate::ports::BoundHostExec for WorktreeGit {
     fn remove_checkout<'a>(
         &'a self,
         _: crate::ports::CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        Box::pin(async { Ok(true) })
+    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
+        Box::pin(async { (0, Ok(true)) })
     }
 
     fn remove_lock_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
