@@ -10,4 +10,4 @@ and tauri.conf.json bundles this folder's files as resources. This file only
 keeps the folder in the repository, so a build without the helpers still has a
 folder to bundle.
 
-The Windows x64 desktop bundles tauminus-guard-x86_64-pc-windows.exe, which tells its version and is the `tauminus` command of a local terminal; it keeps no terminals there yet. The Windows release build places the native helper here before compiling its SHA-256 into the desktop. This executable is never installed on a saved host.
+The Windows x64 desktop bundles tauminus-guard-x86_64-pc-windows.exe, which tells its version, keeps local terminals (the `hold` modes, ADR 0053) and is the `tauminus` command of a local terminal. The Windows release build places the native helper here before compiling its SHA-256 into the desktop. This executable is never installed on a saved host.
