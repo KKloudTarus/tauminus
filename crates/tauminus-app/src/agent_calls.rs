@@ -333,8 +333,8 @@ struct Entry {
     exited: bool,
     /// A later run of a headless worker is starting.
     resuming: bool,
-    /// The first task, until it is delivered.
-    task: Option<String>,
+    /// While present, the first held text belongs to this run alone.
+    task: Option<oneshot::Sender<Result<Sent, CallError>>>,
     /// The CLI reported its conversation.
     started: bool,
     /// Why the app is closing the terminal.
@@ -345,7 +345,9 @@ struct Entry {
     turns: u64,
     /// Hooks that ended a turn: each one took what was held.
     stop_hooks: u64,
-    /// The turns of this run that hooks ended, as the adapter names them. Any
+    /// A named turn may stop outside the hook before its hook arrives.
+    active_turn: Option<String>,
+    /// The turns of this run that ended, as the adapter names them. Any
     /// of them may be heard of again, so none is dropped before the run is.
     ended_turns: HashSet<String>,
     linked: bool,
@@ -372,6 +374,7 @@ impl Entry {
             hook_result: None,
             turns: 0,
             stop_hooks: 0,
+            active_turn: None,
             ended_turns: HashSet::new(),
             linked: true,
             kept: true,
@@ -385,6 +388,20 @@ impl Entry {
     /// Ended, or about to: it takes no more work.
     fn over(&self) -> bool {
         self.ended() || self.closing.is_some()
+    }
+
+    fn running(&self) -> bool {
+        self.open && !self.exited && !self.over()
+    }
+
+    fn discard_task(&mut self) {
+        if self.task.take().is_some() {
+            self.node.held.remove(0);
+        }
+    }
+
+    fn finish_turn(&mut self) {
+        self.ended_turns.extend(self.active_turn.take());
     }
 
     fn link(&self) -> AgentLinkRecord {
@@ -468,6 +485,9 @@ struct Run {
 
 /// Held messages, and the worker whose next run takes them.
 type HeldFor = (LaunchToken, Vec<String>);
+
+/// The result of a task sent separately from the launch arguments.
+type Receipt = oneshot::Receiver<Result<Sent, CallError>>;
 
 /// How a link write ended.
 type Saved = oneshot::Receiver<Result<(), StateError>>;
@@ -949,7 +969,7 @@ impl AgentCalls {
         let (session, debt) = {
             let mut book = self.lock();
             let entry = book.agent(id, caller)?;
-            if entry.ended() {
+            if entry.over() {
                 return Err(CallError::NotRunning);
             }
             let session = entry.node.session;
@@ -999,12 +1019,15 @@ impl AgentCalls {
             let order = Arc::clone(&entry.order);
             let queue = order.try_lock();
             // A headless worker takes its held messages in its next run.
-            let held: &[String] =
-                if entry.node.headless || entry.closing.is_some() || queue.is_err() {
-                    &[]
-                } else {
-                    &entry.node.held
-                };
+            let held: &[String] = if entry.node.headless
+                || !entry.running()
+                || entry.task.is_some()
+                || queue.is_err()
+            {
+                &[]
+            } else {
+                &entry.node.held
+            };
             let Ok((reply, taken)) = fitted_reply(entry.adapter.as_ref(), hook, &entry.intro, held)
             else {
                 warn!(cli, "a hook could not be read");
@@ -1014,23 +1037,29 @@ impl AgentCalls {
                 return reply;
             };
             let stops = matches!(event, AgentEvent::Stopped(..));
+            let activity = matches!(event, AgentEvent::Working | AgentEvent::Asking);
             let mut unseen = false;
             if let Some(turn) = &reply.turn {
                 // A late or repeated hook must not touch the turn that came after.
                 if entry.ended_turns.contains(turn) {
                     return HookReply::default();
                 }
+                let current = entry.active_turn.as_ref() == Some(turn);
                 if stops {
                     entry.ended_turns.insert(turn.clone());
                     // Its start is late, or was lost. Esc with no turn to end
                     // is no stop.
-                    unseen = entry.node.state == CallState::Idle
+                    unseen = !current
+                        && entry.node.state == CallState::Idle
                         && !entry.node.headless
                         && entry.closing.is_none()
                         && !matches!(event, AgentEvent::Stopped(Reason::Esc, _));
+                } else if activity && current && entry.node.state == CallState::Idle {
+                    return HookReply::default();
                 }
             }
             if stops {
+                entry.finish_turn();
                 entry.stop_hooks += 1;
             }
             // A stop whose output carries held messages delivered them.
@@ -1042,10 +1071,17 @@ impl AgentCalls {
                 drop(self.apply(&mut book, session, AgentEvent::Working));
             }
             let debt = self.observe(&mut book, session, event);
+            if activity
+                && let Some(turn) = &reply.turn
+                && let Some(entry) = book.agents.get_mut(&session)
+                && entry.active_turn.as_ref() != Some(turn)
+            {
+                entry.finish_turn();
+                entry.active_turn = Some(turn.clone());
+            }
             if delivered {
                 drop(self.apply(&mut book, session, AgentEvent::Working));
             }
-            self.deliver_task(&mut book, session);
             (reply, debt)
         };
         drop(debt);
@@ -1099,9 +1135,7 @@ impl AgentCalls {
     pub fn report(&self, session: SessionId, event: AgentEvent) {
         let debt = {
             let mut book = self.lock();
-            let debt = self.observe(&mut book, session, event);
-            self.deliver_task(&mut book, session);
-            debt
+            self.observe(&mut book, session, event)
         };
         drop(debt);
     }
@@ -1254,8 +1288,11 @@ impl AgentCalls {
             .agents
             .get_mut(&session)
             .filter(|entry| !entry.exited)?;
-        if matches!(event, AgentEvent::Started(_)) {
+        if matches!(event, AgentEvent::Started(_)) && !entry.started {
             entry.started = true;
+            if entry.task.is_some() {
+                self.deliver_task(entry);
+            }
         }
         let event = match (event, &entry.closing) {
             // The turn a CLI reports as it is closed is part of the end.
@@ -1283,6 +1320,13 @@ impl AgentCalls {
     fn apply(&self, book: &mut Book, session: SessionId, event: AgentEvent) -> Option<Arc<Debt>> {
         let now = self.now();
         let entry = book.agents.get_mut(&session)?;
+        // A reported stop can still have a hook to collect its texts, but
+        // only until the next turn starts, even when that turn has no name.
+        if entry.node.state == CallState::Idle
+            && matches!(event, AgentEvent::Working | AgentEvent::Asking)
+        {
+            entry.finish_turn();
+        }
         let change = entry.node.apply(event, now);
         match change {
             Change::Unchanged => return None,
@@ -1379,6 +1423,7 @@ impl AgentCalls {
             let ended = AgentEvent::Ended(Reason::Exited(code));
             return (self.apply(book, session, ended), None);
         }
+        entry.discard_task();
         if entry.node.state == CallState::Idle {
             return (None, None);
         }
@@ -1480,7 +1525,10 @@ impl AgentCalls {
                 return Err(CallError::NotRunning);
             }
             if !entry.node.headless {
-                Some((Arc::clone(&entry.adapter), Arc::clone(&entry.order)))
+                if !entry.open || entry.task.is_some() {
+                    return hold(entry, text);
+                }
+                Some((entry.node.session, Arc::clone(&entry.order)))
             } else if !between_runs(entry) {
                 return queue(entry, text);
             } else if entry.node.conversation.is_none() {
@@ -1493,71 +1541,85 @@ impl AgentCalls {
         let (calls, token) = (self.clone(), token.clone());
         // Once accepted, it finishes even if the client disconnects: nobody
         // else could tell whether a text it was handing over has arrived.
-        let task = if let Some((adapter, order)) = channel {
+        let task = if let Some((session, order)) = channel {
             let order = order.lock_owned().await;
             tokio::spawn(async move {
                 let _order = order;
-                calls.deliver(&token, adapter.as_ref(), text).await
+                calls.deliver(session, Some(text)).await
             })
         } else {
-            tokio::spawn(async move {
-                let resumed = calls.resume(&token, vec![text], false).await;
-                resumed.map(|()| Sent::Delivered)
-            })
+            tokio::spawn(async move { calls.resume(&token, vec![text], false).await })
         };
         task.await
             .map_err(|error| CallError::Failed(error.to_string()))?
     }
 
-    /// Offers the agent the messages it holds, then `text`, each as it was
-    /// accepted: together they can be more than one delivery carries. A held
-    /// one leaves the queue once the CLI has it. The caller has `order`.
-    async fn deliver(
-        &self,
-        token: &LaunchToken,
-        adapter: &dyn AgentAdapter,
-        text: String,
-    ) -> Result<Sent, CallError> {
-        let mut emptying = false;
+    /// Drain startup or earlier held texts before a new send. The caller owns
+    /// this session's order lock, including across retries after a Stop hook.
+    async fn deliver(&self, session: SessionId, text: Option<String>) -> Result<Sent, CallError> {
+        let mut emptying = text.is_none();
         loop {
-            let (turns, stop_hooks, held) = {
+            let (adapter, turns, stop_hooks, held) = {
                 let mut book = self.lock();
-                let entry = book.find_mut(token).filter(|entry| !entry.over());
-                let entry = entry.ok_or(CallError::NotRunning)?;
-                // Behind what a reply had no room for, while the turn that
-                // will take both goes on. A turn that ended without taking
-                // them, as at Esc, left them: they go first.
-                if !emptying && !entry.node.held.is_empty() && entry.node.state != CallState::Idle {
+                let entry = book
+                    .agents
+                    .get_mut(&session)
+                    .filter(|entry| entry.running())
+                    .ok_or(CallError::NotRunning)?;
+                if !emptying
+                    && !entry.node.held.is_empty()
+                    && entry.node.state != CallState::Idle
+                    && let Some(text) = text
+                {
                     return hold(entry, text);
                 }
-                let held = entry.node.held.first().cloned();
-                (entry.turns, entry.stop_hooks, held)
+                (
+                    Arc::clone(&entry.adapter),
+                    entry.turns,
+                    entry.stop_hooks,
+                    entry.node.held.first().cloned(),
+                )
             };
-            let delivery = adapter.deliver(held.as_ref().unwrap_or(&text)).await;
+            let Some(next) = held.as_ref().or(text.as_ref()) else {
+                return Ok(Sent::Delivered);
+            };
+            let delivery = adapter.deliver(next).await;
             let mut book = self.lock();
-            let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
+            let entry = book
+                .agents
+                .get_mut(&session)
+                .filter(|entry| entry.running())
+                .ok_or(CallError::NotRunning)?;
             let same_turn = entry.turns == turns;
             match delivery.map_err(CallError::CannotReceive)? {
                 Delivery::Delivered => {
-                    // An end has emptied the queue.
-                    if held.is_some() && !entry.ended() {
+                    if held.is_some() {
                         entry.node.held.remove(0);
                     }
+                    if let Some(done) = entry.task.take() {
+                        let _ = done.send(Ok(Sent::Delivered));
+                    }
+                    let finished = entry.node.headless || held.is_none();
                     if same_turn && entry.node.state == CallState::Idle {
-                        let session = entry.node.session;
                         drop(self.apply(&mut book, session, AgentEvent::Working));
                     }
-                    if held.is_none() {
+                    if finished {
                         return Ok(Sent::Delivered);
                     }
                     emptying = true;
                 }
-                Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
-                Delivery::Hold if same_turn && entry.stop_hooks == stop_hooks => {
-                    return hold(entry, text);
+                // A hook that could have taken the text ran during delivery.
+                Delivery::Hold if !same_turn || entry.stop_hooks != stop_hooks => {}
+                Delivery::Hold => {
+                    if let Some(text) = text {
+                        return hold(entry, text);
+                    }
+                    check_hold(next)?;
+                    if let Some(done) = entry.task.take() {
+                        let _ = done.send(Ok(Sent::Held));
+                    }
+                    return Ok(Sent::Held);
                 }
-                // The hook that would have taken it has run: offer it again.
-                Delivery::Hold => emptying = false,
             }
         }
     }
@@ -1570,7 +1632,7 @@ impl AgentCalls {
         token: &LaunchToken,
         texts: Vec<String>,
         held: bool,
-    ) -> Result<(), CallError> {
+    ) -> Result<Sent, CallError> {
         let task = texts.join("\n");
         let held = if held { texts } else { Vec::new() };
         let (conversation, cli) = {
@@ -1613,8 +1675,11 @@ impl AgentCalls {
             };
             let before = entry.node.clone();
             entry.adapter = Arc::clone(&adapter);
-            // The new run has not exited.
             entry.exited = false;
+            entry.started = false;
+            entry.hook_result = None;
+            entry.active_turn = None;
+            entry.ended_turns.clear();
             let intro = entry.intro.clone();
             let run = Run {
                 cli: before.cli,
@@ -1631,45 +1696,48 @@ impl AgentCalls {
             (slot, run, before)
         };
         let session = slot.session();
-        let opened = self.open(slot, run).await;
-        let (debt, result) = {
+        let unopened = match self.open(slot, run).await {
+            Ok(receipt) => {
+                if let Some(entry) = self
+                    .lock()
+                    .agents
+                    .get_mut(&session)
+                    .filter(|entry| !entry.exited)
+                {
+                    entry.resuming = false;
+                }
+                return match receipt {
+                    None => Ok(Sent::Delivered),
+                    Some(done) => done.await.unwrap_or(Err(CallError::NotRunning)),
+                };
+            }
+            Err(unopened) => unopened,
+        };
+        let (error, cause): (fn(String) -> CallError, String) = match unopened {
+            Unopened::Adapter(cause) => (CallError::CannotReceive, cause),
+            Unopened::Terminal(cause) => (CallError::Failed, cause),
+        };
+        let debt = {
             let mut book = self.lock();
-            let Some(entry) = book.find_mut(token) else {
-                return Ok(());
-            };
-            match opened {
-                // This run has exited, or a newer one has the worker: the
-                // reservation and the turn are no longer this run's.
-                opened if entry.node.session != session || entry.exited => {
-                    let failed = |unopened: Unopened| CallError::Failed(unopened.cause());
-                    (None, opened.map_err(failed))
-                }
-                Ok(()) => {
-                    entry.resuming = false;
-                    (None, Ok(()))
-                }
-                Err(unopened) if !entry.ended() => {
-                    let (error, cause): (fn(String) -> CallError, String) = match unopened {
-                        Unopened::Adapter(cause) => (CallError::CannotReceive, cause),
-                        Unopened::Terminal(cause) => (CallError::Failed, cause),
-                    };
-                    let debt = self.abort_resume(
-                        &mut book,
-                        token,
-                        held,
-                        cause.clone(),
-                        Some((session, &before)),
-                    );
-                    (debt, Err(error(cause)))
-                }
-                Err(unopened) => {
-                    entry.resuming = false;
-                    (None, Err(CallError::Failed(unopened.cause())))
-                }
+            // A run that already exited no longer owns the reservation.
+            if book
+                .agents
+                .get(&session)
+                .is_some_and(|entry| !entry.exited && !entry.ended())
+            {
+                self.abort_resume(
+                    &mut book,
+                    token,
+                    held,
+                    cause.clone(),
+                    Some((session, &before)),
+                )
+            } else {
+                None
             }
         };
         drop(debt);
-        result
+        Err(error(cause))
     }
 
     /// Undoes a headless resume that could not start, waking waits and telling
@@ -1685,6 +1753,7 @@ impl AgentCalls {
         let entry = book.find_mut(token)?;
         entry.resuming = false;
         let closing = entry.closing.take();
+        entry.discard_task();
         entry.node.held.splice(..0, held);
         let session = if let Some((from, before)) = rekeyed {
             entry.node.restore_turn(before);
@@ -1730,7 +1799,11 @@ impl AgentCalls {
     }
 
     /// Opens one run in the slot's session.
-    async fn open(&self, slot: Box<dyn WorkerSlot>, run: Run) -> Result<(), Unopened> {
+    async fn open(
+        &self,
+        slot: Box<dyn WorkerSlot>,
+        run: Run,
+    ) -> Result<Option<Receipt>, Unopened> {
         let session = slot.session();
         link_saved(run.link).await.map_err(Unopened::Terminal)?;
         let program = slot.program(run.cli, &run.host, &run.folder).await;
@@ -1748,17 +1821,26 @@ impl AgentCalls {
             resume: run.resume,
         };
         let parts = run.adapter.launch(&ctx).await.map_err(Unopened::Adapter)?;
+        let mut receipt = None;
         let debt = {
             let mut book = self.lock();
-            let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
-                return Ok(());
+            let Some(entry) = book
+                .agents
+                .get_mut(&session)
+                .filter(|entry| !entry.ended() && !entry.exited)
+            else {
+                return Err(Unopened::Terminal(CallError::NotRunning.to_string()));
             };
-            entry.exited = false;
-            entry.started = false;
-            entry.hook_result = None;
-            entry.ended_turns.clear();
-            // Also one that an earlier run never took goes.
-            entry.task = ctx.task.clone().filter(|_| !parts.task_in_args);
+            // Sends during launch are already held. No hook or sender may
+            // take them before the launch task reaches the channel.
+            if !parts.task_in_args
+                && let Some(task) = &ctx.task
+            {
+                let (done, result) = oneshot::channel();
+                entry.node.held.insert(0, task.clone());
+                entry.task = Some(done);
+                receipt = Some(result);
+            }
             // A headless run works as soon as its process starts.
             if run.headless {
                 self.apply(&mut book, session, AgentEvent::Working)
@@ -1775,76 +1857,36 @@ impl AgentCalls {
                 .get_mut(&session)
                 .filter(|entry| !entry.exited && !entry.ended())
             else {
-                return Ok(());
+                return Ok(receipt);
             };
             entry.open = true;
-            let close = entry.closing.is_some();
-            self.deliver_task(&mut book, session);
-            close
+            if entry.started || entry.task.is_none() {
+                self.deliver_task(entry);
+            }
+            entry.closing.is_some()
         };
         // The close was asked for while it opened.
         if close {
             self.shared.terminals.close(session);
         }
-        Ok(())
+        Ok(receipt)
     }
 
-    /// Delivers a first task that is not among the arguments, once the
-    /// terminal is open and its CLI has started.
-    fn deliver_task(&self, book: &mut Book, session: SessionId) {
-        let Some(entry) = book.agents.get_mut(&session) else {
-            return;
-        };
-        if !(entry.open && entry.started) || entry.over() {
+    /// The later of open and `SessionStart` releases the startup queue.
+    fn deliver_task(&self, entry: &Entry) {
+        if !entry.running()
+            || entry.node.held.is_empty()
+            || (entry.node.headless && entry.task.is_none())
+        {
             return;
         }
-        let Some(task) = entry.task.take() else {
-            return;
-        };
-        let adapter = Arc::clone(&entry.adapter);
+        let session = entry.node.session;
         let order = Arc::clone(&entry.order);
         let calls = self.clone();
         tokio::spawn(async move {
             let _order = order.lock().await;
-            loop {
-                let progress = |entry: &Entry| (entry.turns, entry.stop_hooks);
-                let before = calls.lock().agents.get(&session).map(progress);
-                let Some((turns, stop_hooks)) = before else {
-                    return;
-                };
-                let delivery = adapter.deliver(&task).await;
-                let mut book = calls.lock();
-                let run = book.agents.get_mut(&session);
-                let Some(entry) = run.filter(|entry| !entry.exited && !entry.over()) else {
-                    return;
-                };
-                match delivery {
-                    Ok(Delivery::Delivered) => {
-                        // The hook that starts its turn may be yet to come. A
-                        // turn that ended meanwhile may have been this one.
-                        if entry.turns == turns && entry.node.state == CallState::Idle {
-                            let debt = calls.apply(&mut book, session, AgentEvent::Working);
-                            drop(book);
-                            drop(debt);
-                        }
-                        return;
-                    }
-                    // The hook that would have taken it has run: offer it again.
-                    Ok(Delivery::Hold) if entry.stop_hooks != stop_hooks => {}
-                    Ok(Delivery::Hold) => {
-                        let held = hold(entry, task);
-                        drop(book);
-                        if let Err(error) = held {
-                            calls.fail_launch(session, error.to_string());
-                        }
-                        return;
-                    }
-                    Err(cause) => {
-                        drop(book);
-                        calls.fail_launch(session, cause);
-                        return;
-                    }
-                }
+            if let Err(error) = calls.deliver(session, None).await {
+                calls.fail_launch(session, error);
             }
         });
     }
@@ -1864,13 +1906,20 @@ impl AgentCalls {
 
     /// Closes the terminal of a worker whose task did not arrive. The end is
     /// reported once it is confirmed.
-    fn fail_launch(&self, session: SessionId, cause: String) {
+    fn fail_launch(&self, session: SessionId, error: CallError) {
+        let cause = error.to_string();
         {
             let mut book = self.lock();
             let run = book.agents.get_mut(&session);
-            let Some(entry) = run.filter(|entry| !entry.exited && !entry.ended()) else {
+            let Some(entry) = run.filter(|entry| entry.running()) else {
                 return;
             };
+            // A follow-up that failed stays held for its Stop hook.
+            let Some(done) = entry.task.take() else {
+                return;
+            };
+            entry.node.held.remove(0);
+            let _ = done.send(Err(error));
             entry.closing = Some(Reason::Error(cause.clone()));
         }
         if !self.shared.terminals.close(session) {
@@ -1904,11 +1953,16 @@ fn reply_fits(stdout: &str) -> bool {
 /// Queues `text` for the hook that ends the turn, unless no reply could carry
 /// it: the hook prints it as a JSON string, which the reply line escapes again.
 fn hold(entry: &mut Entry, text: String) -> Result<Sent, CallError> {
-    let printed = serde_json::to_string(&text).map_or(usize::MAX, |json| json_len(&json));
+    check_hold(&text)?;
+    queue(entry, text)
+}
+
+fn check_hold(text: &str) -> Result<(), CallError> {
+    let printed = serde_json::to_string(text).map_or(usize::MAX, |json| json_len(&json));
     if printed.saturating_add(ADAPTER_ROOM) > MAX_LINE {
         return Err(CallError::TooLarge);
     }
-    queue(entry, text)
+    Ok(())
 }
 
 /// Queues `text` for the end of the turn, unless the worker holds as many

@@ -2702,8 +2702,12 @@ async fn a_first_task_failure_that_comes_after_its_run_exited_leaves_the_worker(
     settle().await;
     assert!(lock(&world.terminals.closed).is_empty());
     assert_eq!(world.state(shell, &id).await, CallState::Idle);
-    let sent = world.calls.send(shell, &id, "second").await;
-    assert_eq!(sent, Ok(Sent::Delivered));
+    let sent = world.sending(shell, &id, "second").await;
+    world.works(&id).await;
+    world.adapters.deliver_gate.holds(2).await;
+    world.adapters.deliver_gate.release(1);
+    assert_eq!(sent.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(texts(&world), ["first", "second"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3073,10 +3077,11 @@ async fn a_task_its_run_never_took_does_not_go_to_the_next_run() {
     world.exits(&id, 0).await;
     let not_in_args = &world.adapters.task_not_in_args;
     not_in_args.store(true, Ordering::SeqCst);
-    let sent = world.calls.send(shell, &id, "second").await;
-    assert_eq!(sent, Ok(Sent::Delivered));
+    let sent = world.sending(shell, &id, "second").await;
+    assert!(!sent.is_finished());
     // Before its CLI has started.
     world.exits(&id, 1).await;
+    assert_eq!(sent.await.unwrap(), Err(CallError::NotRunning));
     not_in_args.store(false, Ordering::SeqCst);
     let sent = world.calls.send(shell, &id, "third").await;
     assert_eq!(sent, Ok(Sent::Delivered));
@@ -3173,4 +3178,215 @@ async fn an_end_during_a_delivery_counts_what_was_not_delivered() {
     let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
     assert_eq!(status.report.unwrap().dropped, 1);
     assert_eq!(texts(&world), ["one"], "nothing goes to an ended worker");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_send_follows_the_task_into_the_stop_hook() {
+    let world = world();
+    let shell = world.shell();
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    lock(&world.adapters.replies).extend([Ok(Delivery::Hold), Ok(Delivery::Hold)]);
+    let id = world.start(shell, "FIRST").await;
+    assert_eq!(world.calls.send(shell, &id, "SECOND").await, Ok(Sent::Held));
+    world.works(&id).await;
+    let reply = world.stops(&id, "typed").await;
+    assert_eq!(
+        reply.stdout,
+        "[tauminus from a0000000]\nFIRST\n[tauminus from a0000000]\nSECOND"
+    );
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_while_launching_cannot_overtake_the_task() {
+    for in_args in [false, true] {
+        let world = world();
+        let shell = world.shell();
+        world
+            .adapters
+            .task_not_in_args
+            .store(!in_args, Ordering::SeqCst);
+        world.adapters.launch_gate.close();
+        let id = world.start(shell, "FIRST").await;
+        world.adapters.launch_gate.holds(1).await;
+        let sent = world.sending(shell, &id, "SECOND").await;
+        assert!(world.delivered().is_empty());
+        world.launcher.open_gate.close();
+        world.adapters.launch_gate.release(1);
+        world.launcher.open_gate.holds(1).await;
+        world.works(&id).await;
+        assert!(world.delivered().is_empty());
+        world.launcher.open_gate.release(1);
+        settle().await;
+        assert_eq!(sent.await.unwrap(), Ok(Sent::Held));
+        let expected = if in_args {
+            &["SECOND"][..]
+        } else {
+            &["FIRST", "SECOND"]
+        };
+        assert_eq!(texts(&world), expected);
+        assert_eq!(world.stops(&id, "done").await.stdout, "");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_waiting_for_delivery_never_starts_after_stop_or_exit() {
+    for stop in [true, false] {
+        let world = world();
+        let shell = world.shell();
+        world
+            .adapters
+            .task_not_in_args
+            .store(true, Ordering::SeqCst);
+        let id = world.start(shell, "FIRST").await;
+        let session = world.session(&id);
+        let order = Arc::clone(&world.calls.lock().agents[&session].order);
+        let guard = order.lock().await;
+        world.works(&id).await;
+        if stop {
+            world.calls.stop(shell, &id).await.unwrap();
+        } else {
+            world.exits(&id, 0).await;
+        }
+        drop(guard);
+        settle().await;
+        assert!(world.delivered().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_turn_stopped_by_report_cannot_take_the_next_turns_messages() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "FIRST").await;
+    let session = world.session(&id);
+    world
+        .hook(session, "UserPromptSubmit", json!({"turn":"t1"}))
+        .await;
+    world.calls.report(
+        session,
+        AgentEvent::Stopped(Reason::Finished, Some("BLUE".into())),
+    );
+    world
+        .hook(session, "UserPromptSubmit", json!({"turn":"t2"}))
+        .await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(root, &id, "SECOND").await, Ok(Sent::Held));
+    assert_eq!(stops_turn(&world, &id, "t1", "OLD").await, "");
+    assert_eq!(world.state(root, &id).await, CallState::Working);
+    assert_eq!(
+        stops_turn(&world, &id, "t2", "GREEN").await,
+        "[tauminus from e0e0e0e0]\nSECOND"
+    );
+    assert_eq!(results(&world), ["BLUE", "GREEN"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_task_outside_the_arguments_waits_for_the_channel() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "x").await;
+    world.works(&id).await;
+    world.exits(&id, 0).await;
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    world.adapters.deliver_gate.close();
+    let sent = world.sending(shell, &id, "FIRST").await;
+    world.works(&id).await;
+    world.adapters.deliver_gate.holds(1).await;
+    assert!(!sent.is_finished());
+    assert_eq!(world.calls.send(shell, &id, "SECOND").await, Ok(Sent::Held));
+    world.adapters.deliver_gate.release(2);
+    assert_eq!(sent.await.unwrap(), Ok(Sent::Delivered));
+    world.exits(&id, 0).await;
+    world.works(&id).await;
+    assert_eq!(texts(&world), ["FIRST", "SECOND"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_headless_hold_keeps_the_task_ahead_of_the_next_message() {
+    let world = world();
+    let shell = world.shell();
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    let id = world.headless(shell, "FIRST").await;
+    assert_eq!(world.calls.send(shell, &id, "SECOND").await, Ok(Sent::Held));
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    world.works(&id).await;
+    world.exits(&id, 0).await;
+    assert_eq!(
+        world.tasks(),
+        ["FIRST", "FIRST\n[tauminus from a0000000]\nSECOND"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_stop_hook_after_a_report_only_takes_what_that_turn_held() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "FIRST").await;
+    let session = world.session(&id);
+    world
+        .hook(session, "UserPromptSubmit", json!({"turn":"t1"}))
+        .await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(root, &id, "SECOND").await, Ok(Sent::Held));
+    world.calls.report(
+        session,
+        AgentEvent::Stopped(Reason::Finished, Some("BLUE".into())),
+    );
+    assert_eq!(
+        stops_turn(&world, &id, "t1", "OLD").await,
+        "[tauminus from e0e0e0e0]\nSECOND"
+    );
+    assert_eq!(results(&world), ["BLUE"]);
+    assert_eq!(world.state(root, &id).await, CallState::Working);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_cannot_reopen_delivery_after_the_first_succeeded() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "FIRST").await;
+    world.works(&id).await;
+    world.calls.stop(shell, &id).await.unwrap();
+    lock(&world.terminals.live).remove(&world.session(&id));
+    assert_eq!(
+        world.calls.stop(shell, &id).await,
+        Err(CallError::NotRunning)
+    );
+    assert_eq!(
+        world.calls.send(shell, &id, "SECOND").await,
+        Err(CallError::NotRunning)
+    );
+    assert!(world.delivered().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_task_reports_a_hold_or_a_channel_error() {
+    for reply in [Ok(Delivery::Hold), Err("no channel".to_owned())] {
+        let world = world();
+        let shell = world.shell();
+        let id = world.headless(shell, "x").await;
+        world.works(&id).await;
+        world.exits(&id, 0).await;
+        world
+            .adapters
+            .task_not_in_args
+            .store(true, Ordering::SeqCst);
+        lock(&world.adapters.replies).push_back(reply.clone());
+        let sent = world.sending(shell, &id, "FIRST").await;
+        world.works(&id).await;
+        assert_eq!(
+            sent.await.unwrap(),
+            reply.map(|_| Sent::Held).map_err(CallError::CannotReceive)
+        );
+    }
 }
