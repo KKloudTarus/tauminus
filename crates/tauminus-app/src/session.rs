@@ -1348,11 +1348,11 @@ impl SessionManager {
         Ok(entry.picture_pending(&screen))
     }
 
-    /// The [`fingerprint`](crate::question::fingerprint) of what `id` shows.
+    /// The fingerprint of what `id` [shows](crate::question::shown).
     pub(crate) fn shown_question(&self, id: SessionId) -> Result<u64, SessionError> {
         let control = self.control(id)?;
         let text = lock(&control.screen).text();
-        Ok(crate::question::fingerprint(&text))
+        Ok(crate::question::shown(&text))
     }
 
     /// Hold every participating pane's output at one point through the
@@ -1388,7 +1388,7 @@ impl SessionManager {
                 return Err(Refusal::PromptMoved);
             }
             let confirmed = confirmed.filter(|_| id == target);
-            if confirmed.is_some_and(|it| it != crate::question::fingerprint(&screen.text())) {
+            if confirmed.is_some_and(|it| it != crate::question::shown(&screen.text())) {
                 return Err(Refusal::Changed);
             }
             let recent = lock(&entry.control.recent);

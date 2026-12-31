@@ -164,14 +164,91 @@ enum Replaced {
     AtTheWriter,
 }
 
+/// The screens of two questions, `rows` on an empty screen, that one could take
+/// for the same: where the active dialog, its answers or its rows end is not
+/// certain, or the command is not where the answers are.
+fn lookalikes() -> Vec<(AgentCli, String, String)> {
+    let title = "\x1b]2;[ . ] Action Required\x07";
+    let command = |cli, rows: &str| {
+        let screen = |command: &str| {
+            let title = if cli == AgentCli::Codex { title } else { "" };
+            format!("{title}\x1b[2J\x1b[H{}", rows.replace("{}", command))
+        };
+        (cli, screen("ping"), screen("date"))
+    };
+    let two = |before: &str, after: &str| {
+        let screen = |rows: &str| format!("\x1b[2J\x1b[H{rows}\r\n{NUMBERED}");
+        (AgentCli::GeminiCli, screen(before), screen(after))
+    };
+    let gemini = |rows: &str| command(AgentCli::GeminiCli, rows);
+    let old = "│ Previous question?\r\n│ 1. Yes\r\n";
+    let codex = "Would you like to run the following command?\r\n  $ {}\r\n\
+                 › 1. Yes, proceed (y)\r\n  2. No (esc)\r\nPress enter to confirm or esc to cancel";
+    let claude = "Bash command\r\n  {}\r\nDo you want to proceed?\r\n\
+                  ❯ 1. Yes\r\n  2. No\r\nEsc to cancel · Tab to amend";
+    let opencode = "┃ △ Permission required\r\n┃ $ {}\r\n┃ Allow once   Reject";
+    vec![
+        // An earlier box above a dialog that has none, or has other answers.
+        command(AgentCli::Codex, &format!("{old}\r\n{codex}")),
+        command(AgentCli::Codex, &format!("{old}Allow command? {{}} [y/n]")),
+        command(AgentCli::ClaudeCode, &format!("{old}\r\n{claude}")),
+        command(AgentCli::OpenCode, &format!("{old}\r\n{opencode}")),
+        gemini(&format!(
+            "│ Do you want to proceed?\r\n{NUMBERED}\r\n\r\n{{}}\r\n[y/n]"
+        )),
+        gemini(&format!(
+            "│ Do you want to proceed?\r\n{NUMBERED}\r\n╰──╯\r\n│ {{}}\r\n│ ● Approve\r\n│   Reject"
+        )),
+        // The command among the answers, around them or outside the box.
+        gemini(
+            "│ Do you want to proceed?\r\n│ Allow execution of: {}\r\n│ ● Yes, allow once\r\n│   No",
+        ),
+        gemini("│ Do you want to proceed?\r\n│ No such file: {}\r\n│   Yes\r\n│ ● No"),
+        gemini("│ Do you want to proceed?\r\n│ ● 1. Yes, allow {}\r\n│   2. No"),
+        gemini("│ Do you want to proceed?\r\n│ ● 1. Yes\r\n│   2. No\r\n│ Command: {}"),
+        gemini(&format!(
+            "$ {{}}\r\n│ Do you want to proceed?\r\n{NUMBERED}"
+        )),
+        gemini(&format!(
+            "│ Do you want to proceed?\r\n{NUMBERED}\r\n\r\nCommand: {{}}"
+        )),
+        // The same words, but not the same command.
+        two(
+            "│ Allow execution of: rm a b",
+            "│ Allow execution of: rm a\r\n│ b",
+        ),
+        two(
+            "│ Allow execution of: echo 'a b'",
+            "│ Allow execution of: echo 'a  b'",
+        ),
+        two(
+            "│ Allow execution of: tee\r\n│ no",
+            "│ Allow execution of: tee\r\n│ > no",
+        ),
+        two(
+            "│ Allow execution of: tee\r\n│ > no",
+            "│ Allow execution of: tee\r\n│ >> no",
+        ),
+        two(
+            "$ kill 1\r\n│ Allow execution?",
+            "$ kill 2\r\n│ Allow execution?",
+        ),
+    ]
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_confirmation_never_answers_another_question() {
     use Replaced::{After, AfterResize, AtTheWriter};
-    for cli in [AgentCli::GeminiCli, AgentCli::Codex] {
-        let ask = |command: &str| match cli {
-            AgentCli::Codex => codex(command),
-            _ => gemini(command, NUMBERED, 1),
-        };
+    let mut questions = lookalikes();
+    questions.extend([
+        (AgentCli::Codex, codex("ping"), codex("date")),
+        (
+            AgentCli::GeminiCli,
+            gemini("ping", NUMBERED, 1),
+            gemini("date", NUMBERED, 1),
+        ),
+    ]);
+    for (cli, first, second) in questions {
         for how in [
             After(200, 6200),
             After(200, 0),
@@ -183,17 +260,17 @@ async fn a_confirmation_never_answers_another_question() {
             AtTheWriter,
         ] {
             let mut agent = Agent::start(cli);
-            agent.shows(&ask("ping")).await;
+            agent.shows(&first).await;
             wait(if let After(200, _) = how { 200 } else { 2000 }).await;
             let offer = agent.offered();
             match how {
                 After(_, later) => {
-                    agent.shows(&ask("date")).await;
+                    agent.shows(&second).await;
                     wait(later.max(1)).await;
                 }
                 AfterResize => {
                     agent.resized(60).await;
-                    agent.shows(&ask("date")).await;
+                    agent.shows(&second).await;
                     wait(6200).await;
                 }
                 AtTheWriter => {
@@ -209,55 +286,91 @@ async fn a_confirmation_never_answers_another_question() {
                     };
                     agent
                         .output
-                        .send(TerminalEvent::Output(ask("date").into_bytes()))
+                        .send(TerminalEvent::Output(second.clone().into_bytes()))
                         .await
                         .unwrap();
                     wait(1).await;
-                    assert!(sent.at_writer().is_none(), "{cli:?} {how:?}");
+                    assert!(sent.at_writer().is_none(), "{cli:?} {how:?} {second:?}");
                     let refused = write.await.unwrap().unwrap_err();
-                    assert_eq!(refused.skip.refusal, Refusal::Changed, "{cli:?} {how:?}");
+                    assert_eq!(
+                        refused.skip.refusal,
+                        Refusal::Changed,
+                        "{cli:?} {how:?} {second:?}"
+                    );
                 }
             }
             assert_eq!(
                 agent.answers(&offer).await.err(),
                 Some(Refusal::Changed),
-                "{cli:?} {how:?}"
+                "{cli:?} {how:?} {second:?}"
             );
             // The question that shows now has its own confirmation.
             let next = agent.offered();
             assert_ne!(next, offer);
-            assert!(agent.answers(&next).await.is_ok(), "{cli:?} {how:?}");
+            assert!(
+                agent.answers(&next).await.is_ok(),
+                "{cli:?} {how:?} {second:?}"
+            );
+            let again = agent.answers(&next).await.err();
+            assert_eq!(again, Some(Refusal::Changed), "{cli:?} {how:?} {second:?}");
             agent.sessions.close(agent.id).unwrap();
         }
     }
 }
 
+/// The dialog as Gemini draws it, as wide as the pane.
+fn drawn(cols: usize, selected: usize) -> String {
+    let width = cols - 4;
+    let rule = "─".repeat(cols - 2);
+    let mark = |answer| if answer == selected { '●' } else { ' ' };
+    let rows = [
+        "?  Shell ping".to_owned(),
+        String::new(),
+        "Allow execution of: 'ping'?".to_owned(),
+        format!("{} Yes, allow once", mark(0)),
+        format!("{} No (esc)", mark(1)),
+    ];
+    let rows = rows.map(|row| format!("│ {row:width$} │\r\n")).concat();
+    format!("\x1b[2J\x1b[H> run ping\r\n╭{rule}╮\r\n{rows}╰{rule}╯\r\n\r\n~/work  sandbox")
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_question_takes_its_confirmation_once() {
+    let first = gemini("ping", NUMBERED, 1);
+    let mut cases = Vec::new();
     for redraw in [
-        None,
-        Some(gemini("ping", NUMBERED, 2)),
-        Some(gemini("ping", NUMBERED_NO, 2)),
+        "".into(),
+        gemini("ping", NUMBERED, 2),
+        gemini("ping", NUMBERED_NO, 2),
     ] {
-        for resized in [false, true] {
-            let mut agent = Agent::start(AgentCli::GeminiCli);
-            agent.shows(&gemini("ping", NUMBERED, 1)).await;
-            wait(200).await;
-            let offer = agent.offered();
-            if resized {
-                agent.resized(60).await;
-            }
-            if let Some(redraw) = &redraw {
-                agent.shows(redraw).await;
-            }
-            wait(1000).await;
-            let sent = agent.answers(&offer).await;
-            assert!(
-                matches!(&sent, Ok(TerminalInput::Text(text)) if text == "y"),
-                "{redraw:?} {resized}: {sent:?}"
-            );
-            assert_eq!(agent.answers(&offer).await.err(), Some(Refusal::Changed));
-            agent.sessions.close(agent.id).unwrap();
+        for cols in [None, Some(60)] {
+            cases.push((AgentCli::GeminiCli, first.clone(), cols, redraw.clone()));
         }
+    }
+    for (cols, redraw) in [(None, drawn(80, 1)), (Some(60), drawn(60, 0))] {
+        cases.push((AgentCli::GeminiCli, drawn(80, 0), cols, redraw));
+    }
+    for (cli, first, _) in lookalikes() {
+        for cols in [None, Some(60)] {
+            cases.push((cli, first.clone(), cols, first.clone()));
+        }
+    }
+    for (cli, first, cols, redraw) in cases {
+        let mut agent = Agent::start(cli);
+        agent.shows(&first).await;
+        wait(200).await;
+        let offer = agent.offered();
+        if let Some(cols) = cols {
+            agent.resized(cols).await;
+        }
+        agent.shows(&redraw).await;
+        wait(1000).await;
+        let sent = agent.answers(&offer).await;
+        assert!(
+            matches!(&sent, Ok(TerminalInput::Text(text)) if text == "y"),
+            "{first:?} {cols:?} {redraw:?}: {sent:?}"
+        );
+        assert_eq!(agent.answers(&offer).await.err(), Some(Refusal::Changed));
+        agent.sessions.close(agent.id).unwrap();
     }
 }

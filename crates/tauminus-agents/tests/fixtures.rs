@@ -2088,7 +2088,18 @@ fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
              │   the rest of this session\r\n│ {no} No, cancel"
         ))
     };
+    let unnumbered = |command: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Do you want to proceed?\r\n│ Allow execution of: {command}\r\n\
+             │ ● Yes, allow once\r\n│   No"
+        ))
+    };
     let cases = [
+        (
+            "a command that looks like an answer",
+            vec![(0, unnumbered("ping")), (900, unnumbered("date"))],
+            1,
+        ),
         (
             "replaced early",
             vec![(0, ask("ping")), (150, ask("date"))],

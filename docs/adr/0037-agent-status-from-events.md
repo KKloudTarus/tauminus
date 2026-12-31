@@ -642,9 +642,10 @@ They run on a timer, not on new output.
   starts the wait over. Working and Needs input count at once.
 - **Another question** under the rule that already asked needs its text to stay
   for 0.3 s, since a box can be drawn in parts. The text is what a bordered
-  dialog shows above its answers, so neither the selection nor a timer outside
-  the box counts. It is a new request. A dialog without a border, or with
-  unmarked answers, is told apart only by its rule. Text that only goes on from
+  dialog shows above its numbered answers, or all of it without numbers, so
+  neither the selection nor a timer outside the box counts. It is a new
+  request. A dialog without a border, or with unmarked answers, is told apart
+  only by its rule. Text that only goes on from
   the first one drawn, or from the one before a resize, is the same question.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
@@ -652,11 +653,14 @@ They run on a timer, not on new output.
   Unconfirmed. Only a match stops the clock, however much is printed. An agent
   started from the app never uses it: silence proves nothing for the send gate.
 
-A confirmation waits for none of these. It holds for what the terminal
-showed when it was offered: that question, or the whole text without such a
-dialog. The write compares it with the terminal at the first byte, with all
-output so far in it. Any difference sends nothing and needs a new
-confirmation.
+A confirmation waits for none of these. It holds for the whole text the
+terminal showed when it was offered, never for a part: which dialog is active
+and where its command ends is a guess. Only with a bordered dialog last do
+three things not count: which answer in the border is marked, a last row that
+says `Elapsed:` and a time, and the width of the border. The write compares it
+with the terminal at the first byte, with all output so far in it. Any other
+difference, text that wraps anew after a resize too, sends nothing and needs a
+new confirmation.
 
 ### What is read
 
