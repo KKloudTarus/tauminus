@@ -93,8 +93,8 @@ impl Agent {
         self.output.send(output).await.unwrap();
     }
 
-    async fn resized(&self, cols: u16) {
-        let size = TerminalSize::new(cols, 24).unwrap();
+    async fn resized(&self, cols: u16, rows: u16) {
+        let size = TerminalSize::new(cols, rows).unwrap();
         self.output
             .send(TerminalEvent::Resized(size))
             .await
@@ -240,6 +240,11 @@ fn lookalikes() -> Vec<(AgentCli, String, String)> {
 async fn a_confirmation_never_answers_another_question() {
     use Replaced::{After, AfterResize, AtTheWriter};
     let mut questions = lookalikes();
+    questions.push((
+        AgentCli::GeminiCli,
+        gemini("node first.js", NUMBERED, 1),
+        gemini("node first.js --verbose", NUMBERED, 1),
+    ));
     questions.extend([
         (AgentCli::Codex, codex("ping"), codex("date")),
         (
@@ -259,62 +264,227 @@ async fn a_confirmation_never_answers_another_question() {
             AfterResize,
             AtTheWriter,
         ] {
-            let mut agent = Agent::start(cli);
-            agent.shows(&first).await;
-            wait(if let After(200, _) = how { 200 } else { 2000 }).await;
-            let offer = agent.offered();
-            match how {
-                After(_, later) => {
-                    agent.shows(&second).await;
-                    wait(later.max(1)).await;
-                }
-                AfterResize => {
-                    agent.resized(60).await;
-                    agent.shows(&second).await;
-                    wait(6200).await;
-                }
-                AtTheWriter => {
-                    let write =
-                        agent
-                            .agents
-                            .write_input(agent.id, "y".into(), Some(&offer), Vec::new());
-                    tokio::pin!(write);
-                    let sent = tokio::select! {
-                        biased;
-                        early = &mut write => panic!("{early:?}"),
-                        sent = agent.input.recv() => sent.unwrap(),
-                    };
-                    agent
-                        .output
-                        .send(TerminalEvent::Output(second.clone().into_bytes()))
-                        .await
-                        .unwrap();
-                    wait(1).await;
-                    assert!(sent.at_writer().is_none(), "{cli:?} {how:?} {second:?}");
-                    let refused = write.await.unwrap().unwrap_err();
-                    assert_eq!(
-                        refused.skip.refusal,
-                        Refusal::Changed,
-                        "{cli:?} {how:?} {second:?}"
-                    );
-                }
-            }
-            assert_eq!(
-                agent.answers(&offer).await.err(),
-                Some(Refusal::Changed),
-                "{cli:?} {how:?} {second:?}"
-            );
-            // The question that shows now has its own confirmation.
-            let next = agent.offered();
-            assert_ne!(next, offer);
-            assert!(
-                agent.answers(&next).await.is_ok(),
-                "{cli:?} {how:?} {second:?}"
-            );
-            let again = agent.answers(&next).await.err();
-            assert_eq!(again, Some(Refusal::Changed), "{cli:?} {how:?} {second:?}");
-            agent.sessions.close(agent.id).unwrap();
+            check_replacement(cli, &first, &second, how).await;
         }
+    }
+}
+
+async fn check_replacement(cli: AgentCli, first: &str, second: &str, how: Replaced) {
+    use Replaced::{After, AfterResize, AtTheWriter};
+    let mut agent = Agent::start(cli);
+    agent.shows(first).await;
+    wait(if let After(200, _) = how { 200 } else { 2000 }).await;
+    let offer = agent.offered();
+    match how {
+        After(_, later) => {
+            agent.shows(second).await;
+            wait(later.max(1)).await;
+        }
+        AfterResize => {
+            agent.resized(60, 24).await;
+            agent.shows(second).await;
+            wait(6200).await;
+        }
+        AtTheWriter => {
+            let write = agent
+                .agents
+                .write_input(agent.id, "y".into(), Some(&offer), Vec::new());
+            tokio::pin!(write);
+            let sent = tokio::select! {
+                biased;
+                early = &mut write => panic!("{early:?}"),
+                sent = agent.input.recv() => sent.unwrap(),
+            };
+            agent
+                .output
+                .send(TerminalEvent::Output(second.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            wait(1).await;
+            assert!(sent.at_writer().is_none(), "{cli:?} {how:?} {second:?}");
+            let refused = write.await.unwrap().unwrap_err();
+            assert_eq!(
+                refused.skip.refusal,
+                Refusal::Changed,
+                "{cli:?} {how:?} {second:?}"
+            );
+        }
+    }
+    assert_eq!(
+        agent.answers(&offer).await.err(),
+        Some(Refusal::Changed),
+        "{cli:?} {how:?} {second:?}"
+    );
+    // The question that shows now has its own confirmation.
+    let next = agent.offered();
+    assert_ne!(next, offer);
+    assert!(
+        matches!(agent.answers(&next).await, Ok(TerminalInput::Text(text)) if text == "y"),
+        "{cli:?} {how:?} {second:?}"
+    );
+    let again = agent.answers(&next).await.err();
+    assert_eq!(again, Some(Refusal::Changed), "{cli:?} {how:?} {second:?}");
+    agent.sessions.close(agent.id).unwrap();
+}
+
+async fn changed(first: &str, second: &str, how: Replaced) {
+    check_replacement(AgentCli::Codex, first, second, how).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_glyph_counts_even_before_the_next_output() {
+    for how in [Replaced::After(2000, 6200), Replaced::AtTheWriter] {
+        for (before, after) in [("a", "b"), ("日", "月"), ("e", "e\u{301}")] {
+            let draw = |end: &str| format!("{}\x1b[3;7H{end}", codex("cmd"));
+            changed(&draw(before), &draw(after), how).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_write_checks_the_last_glyph_at_its_destination() {
+    let draw = |col| format!("{}\x1b[3;{col}Hx", codex("cmd"));
+    changed(&draw(8), &draw(9), Replaced::AtTheWriter).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_printed_space_is_not_an_erased_cell() {
+    for how in [Replaced::After(2000, 6200), Replaced::AtTheWriter] {
+        changed(&codex("cmd"), &codex("cmd "), how).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_literal_mark_in_a_command_never_moves_as_a_selection() {
+    let draw = |rows: &str| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: cat <<EOF\r\n{rows}\r\n│ EOF\r\n│ 1. Yes\r\n│ 2. No"
+        )
+    };
+    for how in [Replaced::AtTheWriter, Replaced::After(2000, 6200)] {
+        check_replacement(
+            AgentCli::GeminiCli,
+            &draw(NUMBERED),
+            &draw(NUMBERED_NO),
+            how,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_border_or_timer_can_be_literal_text() {
+    let draw =
+        |tail: &str| format!("\x1b[2J\x1b[H│ Allow execution of: ping?\r\n{NUMBERED}\r\n{tail}\r");
+    for how in [Replaced::After(2000, 6200), Replaced::AtTheWriter] {
+        for (before, after) in [
+            ("Elapsed: 01", "Elapsed: 02"),
+            ("╰──╯", "╰───╯"),
+            ("│ a │", "│ a  │"),
+        ] {
+            check_replacement(AgentCli::GeminiCli, &draw(before), &draw(after), how).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_buffer_or_wrap_is_a_different_display() {
+    let first = codex("cmd");
+    for how in [Replaced::AtTheWriter, Replaced::After(2000, 6200)] {
+        changed(&first, &format!("\x1b[?1049h{first}"), how).await;
+        let row = "a".repeat(80);
+        changed(
+            &codex(&format!("\r\n{row}b")),
+            &codex(&format!("\r\n{row}\r\nb")),
+            how,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_sequence_does_not_grant_a_confirmation() {
+    for partial in [b"\x1b[".as_slice(), b"\xe6\x97"] {
+        let mut agent = Agent::start(AgentCli::Codex);
+        agent.shows(&codex("cmd")).await;
+        wait(2000).await;
+        let offer = agent.offered();
+        agent
+            .output
+            .send(TerminalEvent::Output(partial.to_vec()))
+            .await
+            .unwrap();
+        wait(1).await;
+        assert_eq!(agent.answers(&offer).await.err(), Some(Refusal::Changed));
+        assert!(
+            agent
+                .agents
+                .gate_input(agent.id, None)
+                .unwrap_err()
+                .confirmation
+                .is_none()
+        );
+        agent.sessions.close(agent.id).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn moving_between_the_recorded_answers_keeps_the_confirmation() {
+    for (cli, screen, mark, last) in [
+        (
+            AgentCli::Codex,
+            include_str!("fixtures/codex/permission.screen"),
+            "›",
+            "3. No",
+        ),
+        (
+            AgentCli::ClaudeCode,
+            include_str!("fixtures/claude-code/permission.screen"),
+            "❯",
+            "4. No",
+        ),
+    ] {
+        let mut lines = screen.lines().skip(1);
+        let title = lines.next().unwrap().strip_prefix("title: ").unwrap();
+        let rows = lines.skip(1).collect::<Vec<_>>().join("\r\n");
+        let first = format!("\x1b]2;{title}\x07\x1b[2J\x1b[H{rows}");
+        let second = first
+            .replace(&format!("{mark} 1. Yes"), "  1. Yes")
+            .replace(&format!("  {last}"), &format!("{mark} {last}"));
+        assert_ne!(first, second);
+        let mut agent = Agent::start(cli);
+        agent.resized(200, 50).await;
+        agent.shows(&first).await;
+        wait(2000).await;
+        let offer = agent.offered();
+        agent.shows(&second).await;
+        wait(1000).await;
+        assert_eq!(offer, agent.offered(), "{cli:?}");
+        assert!(
+            matches!(agent.answers(&offer).await, Ok(TerminalInput::Text(text)) if text == "y")
+        );
+        assert_eq!(agent.answers(&offer).await.err(), Some(Refusal::Changed));
+        agent.sessions.close(agent.id).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redrawn_border_or_elapsed_time_needs_a_fresh_confirmation() {
+    check_replacement(
+        AgentCli::GeminiCli,
+        &drawn(80, 0),
+        &drawn(60, 0),
+        Replaced::AfterResize,
+    )
+    .await;
+    for answers in [NUMBERED, NUMBERED_NO] {
+        check_replacement(
+            AgentCli::GeminiCli,
+            &gemini("ping", NUMBERED, 1),
+            &gemini("ping", answers, 2),
+            Replaced::AtTheWriter,
+        )
+        .await;
     }
 }
 
@@ -340,16 +510,25 @@ async fn an_unchanged_question_takes_its_confirmation_once() {
     let mut cases = Vec::new();
     for redraw in [
         String::new(),
-        gemini("ping", NUMBERED, 2),
-        gemini("ping", NUMBERED_NO, 2),
+        gemini("ping", NUMBERED, 1),
+        gemini("ping", NUMBERED_NO, 1),
     ] {
         for cols in [None, Some(60)] {
             cases.push((AgentCli::GeminiCli, first.clone(), cols, redraw.clone()));
         }
     }
-    for (cols, redraw) in [(None, drawn(80, 1)), (Some(60), drawn(60, 0))] {
-        cases.push((AgentCli::GeminiCli, drawn(80, 0), cols, redraw));
-    }
+    cases.push((AgentCli::GeminiCli, drawn(80, 0), None, drawn(80, 1)));
+    // A cursor control commits the held glyph without changing the picture.
+    cases.push((AgentCli::Codex, codex("cmd"), None, "\x1b[?25h".into()));
+    // OpenCode highlights a button in place (recordings/opencode-answer).
+    let buttons = |yes: u8, no: u8| {
+        format!(
+            "\x1b[2J\x1b[H  ┃  △ Permission required\r\n  ┃  $ ping\r\n  ┃\r\n  ┃  \
+         \x1b[{yes}m Allow once \x1b[0m  Always allow  \x1b[{no}m Reject \x1b[0m\r\n  ┃  \
+         ctrl+f fullscreen  ⇆ select  enter confirm\r\n  ┃"
+        )
+    };
+    cases.push((AgentCli::OpenCode, buttons(44, 40), None, buttons(40, 44)));
     for (cli, first, _) in lookalikes() {
         for cols in [None, Some(60)] {
             cases.push((cli, first.clone(), cols, first.clone()));
@@ -361,7 +540,7 @@ async fn an_unchanged_question_takes_its_confirmation_once() {
         wait(200).await;
         let offer = agent.offered();
         if let Some(cols) = cols {
-            agent.resized(cols).await;
+            agent.resized(cols, 24).await;
         }
         agent.shows(&redraw).await;
         wait(1000).await;

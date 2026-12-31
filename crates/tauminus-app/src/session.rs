@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::Refusal;
+use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
     FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
@@ -25,6 +26,7 @@ use crate::ports::{
     Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
     TerminalEvent, TerminalInput, TerminalStream, Terminator, Told, TransferAnswer, TransferHost,
 };
+use crate::question::Shown;
 
 /// Limits and timings for terminal sessions.
 #[derive(Debug, Clone, Copy)]
@@ -1348,11 +1350,15 @@ impl SessionManager {
         Ok(entry.picture_pending(&screen))
     }
 
-    /// The fingerprint of what `id` [shows](crate::question::shown).
-    pub(crate) fn shown_question(&self, id: SessionId) -> Result<u64, SessionError> {
+    /// No confirmation while the terminal picture is incomplete.
+    pub(crate) fn shown_question(
+        &self,
+        id: SessionId,
+        cli: Option<AgentCli>,
+    ) -> Result<Option<Shown>, SessionError> {
         let control = self.control(id)?;
-        let text = lock(&control.screen).text();
-        Ok(crate::question::shown(&text))
+        let mut screen = lock(&control.screen);
+        Ok(screen.shown_question(cli))
     }
 
     /// Hold every participating pane's output at one point through the
@@ -1364,7 +1370,7 @@ impl SessionManager {
         target: SessionId,
         guards: &[crate::agents::InputGuard],
         source_echo: &[u8],
-        confirmed: Option<u64>,
+        confirmed: Option<Shown>,
         start: impl FnOnce() -> std::task::Poll<bool>,
     ) -> Result<(), Refusal> {
         let mut panes = Vec::with_capacity(guards.len() + 1);
@@ -1388,7 +1394,7 @@ impl SessionManager {
                 return Err(Refusal::PromptMoved);
             }
             let confirmed = confirmed.filter(|_| id == target);
-            if confirmed.is_some_and(|it| it != crate::question::shown(&screen.text())) {
+            if confirmed.is_some_and(|it| screen.shown_question(it.cli) != Some(it)) {
                 return Err(Refusal::Changed);
             }
             let recent = lock(&entry.control.recent);

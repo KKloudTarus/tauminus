@@ -3,7 +3,8 @@
 
 //! What a screen asks, to tell one question from another. No I/O.
 
-use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher, Hash, Hasher as _};
+use tauminus_domain::agent_launch::AgentCli;
 
 /// A fingerprint of the question in its box ([`boxed`]), or of the whole text
 /// of `screen` without one: whether an agent still asks what it did.
@@ -16,37 +17,164 @@ pub fn fingerprint(screen: &str) -> u64 {
     hasher.hash_one(lines)
 }
 
-/// A fingerprint of all that `screen` shows, for a confirmation: no row is left
-/// out, as the active dialog, its answers and its command can each be somewhere
-/// else than they seem. Only for a dialog in a box ([`boxed`]) it is the same
-/// with another answer marked, more time elapsed or a box of another width.
-pub fn shown(screen: &str) -> u64 {
-    let lines = screen.trim_end().lines();
-    let mut rows: Vec<String> = lines.map(|line| line.trim_end().to_owned()).collect();
-    let mut mark = String::new();
-    if boxed(screen).is_some() {
-        if rows.last().is_some_and(|row| elapsed(row)) {
-            rows.pop();
-            let end = rows.iter().rposition(|row| !row.is_empty());
-            rows.truncate(end.map_or(0, |last| last + 1));
-        }
-        for row in &mut rows {
-            if !row.is_empty() && row.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c)) {
-                "─".clone_into(row);
-            } else if bordered(row)
-                && let Some(text) = row.strip_suffix(['│', '┃'])
-            {
-                *row = format!("{} │", text.trim_end());
+/// A confirmation compares every cell in the active viewport. The passive
+/// reader's guesses about dialog boundaries must never authorize a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) cli: Option<AgentCli>,
+    fingerprint: u64,
+}
+
+impl Shown {
+    pub(crate) fn new(terminal: &avt::Terminal, cli: Option<AgentCli>) -> Self {
+        let mut hash = DefaultHasher::new();
+        let alternate = terminal.active_screen_kind() == avt::ScreenKind::Alternate;
+        (alternate, !alternate && terminal.first_row_continues()).hash(&mut hash);
+        let rows: Vec<_> = terminal.screen().visible_lines().collect();
+        let menu = cli.and_then(|cli| answer_slots(cli, &rows));
+        let buttons = if cli == Some(AgentCli::OpenCode) {
+            button_row(&rows)
+        } else {
+            None
+        };
+        (buttons, &menu).hash(&mut hash);
+        let mut slots = Vec::new();
+        for (row, line) in rows.iter().enumerate() {
+            line.is_wrapped().hash(&mut hash);
+            for col in 0..line.len() {
+                let cell = line.cell_at(col);
+                if let Some((ref answers, column)) = menu
+                    && column == col
+                    && answers.contains(&row)
+                {
+                    slots.push(cell);
+                } else if cell != avt::Cell::default() {
+                    // Erased padding can grow on resize. Printed spaces count.
+                    if buttons == Some(row) && (5..5 + BUTTONS.len()).contains(&col) {
+                        (row, col, cell.char()).hash(&mut hash);
+                    } else {
+                        (row, col, cell).hash(&mut hash);
+                    }
+                }
             }
         }
-        // With two marks, one can be part of a command.
-        let mut marked = rows.iter_mut().filter(|row| !selection(row).is_empty());
-        if let (Some(row), None) = (marked.next(), marked.next()) {
-            selection(row).clone_into(&mut mark);
-            *row = row.replacen(&mark, &" ".repeat(mark.chars().count()), 1);
+        // Keep even the mark and its padding. Only their order can change.
+        slots.sort_by_key(avt::Cell::char);
+        slots.hash(&mut hash);
+        Self {
+            cli,
+            fingerprint: hash.finish(),
         }
     }
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((mark, rows))
+}
+
+// OpenCode highlights one of these fixed buttons. Its key hints fit on
+// the same row in a wide pane and on the next one in a narrow pane.
+const BUTTONS: &str = " Allow once   Always allow   Reject ";
+
+fn button_row(rows: &[&avt::Line]) -> Option<usize> {
+    const HINTS: &str = "ctrl+f fullscreen  ⇆ select  enter confirm";
+    let mut row = rows.iter().rposition(|line| line.text_len() != 0)?;
+    if rows[row].text().trim() == "┃" {
+        row = row.checked_sub(1)?;
+    }
+    let footer = rows[row].text();
+    let before = footer.trim_end().strip_suffix(HINTS)?;
+    if before.trim() == "┃" {
+        row = row.checked_sub(1)?;
+    }
+    let text = rows[row].text();
+    let rest = text.strip_prefix("  ┃  ")?.strip_prefix(BUTTONS)?;
+    (rest.trim().is_empty() || rest.trim() == HINTS).then_some(row)
+}
+
+/// Only the selector column of a complete, trailing answer list can move.
+/// A mark in a command above it, even in a quoted list, stays literal.
+fn answer_slots(
+    cli: AgentCli,
+    rows: &[&avt::Line],
+) -> Option<(std::ops::RangeInclusive<usize>, usize)> {
+    let mut tail = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| row.text_len() != 0);
+    let (mut last, line) = tail.next()?;
+    let end = line.text();
+    let (prefix, mark, count) = match cli {
+        AgentCli::Codex | AgentCli::ClaudeCode => {
+            let (footer, prefix, mark) = if cli == AgentCli::Codex {
+                ("Press enter to confirm or esc to cancel", "", '›')
+            } else {
+                ("Esc to cancel · Tab to amend", " ", '❯')
+            };
+            if end.trim() != footer {
+                return None;
+            }
+            let (row, no) = tail.next()?;
+            last = row;
+            let count = no
+                .text()
+                .trim_start_matches([' ', mark])
+                .split_once(". No")?
+                .0
+                .parse::<usize>()
+                .ok()?;
+            if !(2..=4).contains(&count) {
+                return None;
+            }
+            (prefix, mark, count)
+        }
+        AgentCli::GeminiCli => {
+            if end.starts_with("Elapsed: ") {
+                last = tail.next()?.0;
+            } else if end.trim_end().ends_with("  sandbox") {
+                let (_, border) = tail.next()?;
+                if !border.text().starts_with("╰─") {
+                    return None;
+                }
+                last = tail.next()?.0;
+            }
+            let question = rows[last.checked_sub(2)?].text();
+            if !question.starts_with("│ Allow execution of: ") || !inner(&question).ends_with('?')
+            {
+                return None;
+            }
+            ("│ ", '●', 2)
+        }
+        _ => return None,
+    };
+    let first = last.checked_sub(count - 1)?;
+    let mut selected = 0;
+    for (index, row) in rows[first..=last].iter().enumerate() {
+        if row.is_wrapped() {
+            return None;
+        }
+        let text = row.text();
+        let mut chars = text.strip_prefix(prefix)?.chars();
+        match chars.next()? {
+            ' ' => (),
+            c if c == mark => selected += 1,
+            _ => return None,
+        }
+        let answer = chars.as_str().strip_prefix(' ')?;
+        if cli == AgentCli::GeminiCli {
+            let label = inner(answer);
+            if !matches!(
+                (index, label),
+                (0, "1. Yes, allow once" | "Yes, allow once")
+                    | (1, "2. No (esc)" | "2. No" | "No (esc)" | "No")
+            ) {
+                return None;
+            }
+        } else {
+            let expected = if index + 1 == count { "No" } else { "Yes" };
+            if !answer.starts_with(&format!("{}. {expected}", index + 1)) {
+                return None;
+            }
+        }
+    }
+    (selected == 1).then_some((first..=last, prefix.chars().count()))
 }
 
 /// The question in the box with the last marked or numbered answer, so neither
@@ -95,26 +223,8 @@ fn bordered(line: &str) -> bool {
     line.trim_start().starts_with(['│', '┃'])
 }
 
-/// A last row that only tells how long the question waits.
-fn elapsed(row: &str) -> bool {
-    row.trim_start()
-        .strip_prefix("Elapsed:")
-        .is_some_and(|time| time.chars().all(|c| " 0123456789:.hms".contains(c)))
-}
-
 fn unmarked(row: &str) -> &str {
     row.trim_start_matches(MARKS).trim_start()
-}
-
-/// The mark of a selected answer in a box, or nothing.
-fn selection(row: &str) -> &str {
-    let words = inner(row).trim_start();
-    let mark = words.len() - words.trim_start_matches(MARKS).len();
-    if bordered(row) && marked_answer(words) {
-        &words[..mark]
-    } else {
-        ""
-    }
 }
 
 fn marked_answer(line: &str) -> bool {

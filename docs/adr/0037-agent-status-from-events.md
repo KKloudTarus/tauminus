@@ -653,14 +653,17 @@ They run on a timer, not on new output.
   Unconfirmed. Only a match stops the clock, however much is printed. An agent
   started from the app never uses it: silence proves nothing for the send gate.
 
-A confirmation waits for none of these. It holds for the whole text the
-terminal showed when it was offered, never for a part: which dialog is active
-and where its command ends is a guess. Only with a bordered dialog last do
-three things not count: which answer in the border is marked, a last row that
-says `Elapsed:` and a time, and the width of the border. The write compares it
-with the terminal at the first byte, with all output so far in it. Any other
-difference, text that wraps anew after a resize too, sends nothing and needs a
-new confirmation.
+A confirmation waits for none of these. At the offer and again before the
+first byte, compare the active terminal screen, including the last glyph held
+for replay, cell positions, printed spaces and soft wraps. An incomplete
+picture, UTF-8 character or control sequence cannot authorize input. A resize
+that only adds or removes empty space beside the text changes nothing.
+
+Only the selector or button highlight in a recognized list at the end of the
+agent's permission dialog can move. Keep the answers and every other row.
+A mark in a multiline command, a line that looks like an elapsed time and a
+redrawn border can all be literal input. A change there sends nothing and
+requires a new confirmation, even when it would make no new notification.
 
 ### What is read
 

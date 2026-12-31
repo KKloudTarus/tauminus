@@ -54,7 +54,8 @@
 //! # Cost
 //!
 //! Records are in maps keyed by session key, launch key and stream id, so
-//! each update, gate check and attach is O(1) besides the key's own size.
+//! each update and attach is O(1) besides the key's own size. Checking a
+//! confirmation also reads the terminal grid.
 //! The list streams as changes: a subscriber gets every row once, then one
 //! change per update.
 
@@ -79,6 +80,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::ports::{AgentRuntimeError, CancelKey, OutputSink, PaneSignal, ScreenModel, SinkClosed};
+use crate::question::Shown;
 use crate::session::{SessionManager, TapKind};
 
 /// Changes a subscriber may fall behind by before it gets every row again.
@@ -274,7 +276,7 @@ struct PromptTicket {
     source: Source,
     /// What the pane showed: the status hears of another question late, and
     /// of one that looks the same to its rule not at once.
-    shown: u64,
+    shown: Shown,
 }
 
 /// The reason and, only for a live Needs input prompt, a one-use confirmation.
@@ -491,7 +493,7 @@ impl Book {
         key: &SessionKey,
         state: AgentState,
         source: Source,
-        shown: u64,
+        shown: Shown,
     ) -> InputConfirmation {
         self.next_ticket += 1;
         // A per-process salt prevents an offer surviving an app restart.
@@ -1203,10 +1205,14 @@ impl AgentSessions {
                 Ok(())
             };
         };
-        let shown = self
+        let Some(shown) = self
             .sessions
-            .shown_question(id)
-            .map_err(|_| refused(Refusal::Gone, None))?;
+            .shown_question(id, record.cli)
+            .map_err(|_| refused(Refusal::Gone, None))?
+        else {
+            book.prompt_tickets.remove(&id);
+            return Err(refused(Refusal::Changed, None));
+        };
         let same_prompt = book
             .prompt_tickets
             .get(&id)
