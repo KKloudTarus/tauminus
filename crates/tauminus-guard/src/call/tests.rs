@@ -285,6 +285,19 @@ fn replies_print_as_the_protocol_shows_them() {
     assert_eq!(parse_reply(br#"{"v":2,"agents":[]}"#), None);
 }
 
+/// `design/agent-text.md` of #1187 has this text and its last LF.
+#[test]
+fn the_guide_is_the_design_text_byte_for_byte() {
+    use sha2::{Digest as _, Sha256};
+    assert_eq!(GUIDE.len(), 4_001);
+    let digest = Sha256::digest(GUIDE);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        digest,
+        "fe3c5249e0a84bd8a5d1ac85fd4421d18f9e42bb0ef138b280992bf054867980"
+    );
+}
+
 #[test]
 fn a_request_line_is_the_protocols_object() {
     let session = "4f1c09a27be3d8560f1e2d3c4b5a6978";

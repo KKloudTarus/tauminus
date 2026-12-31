@@ -33,6 +33,6 @@ send <id> continues the same conversation. "delivered" means the text reached th
 
 A headless worker becomes idle when its process exits. Exit code 0 means finished and any other code means error. The worker keeps its ID and worktree. Sending to an idle headless worker starts a new run in the same conversation. If the CLI cannot resume, send returns an error.
 
-stop <id> requests that the worker end. This also works for an idle headless worker. The ID in [tauminus from ID] identifies the sending agent or terminal. Only Tauminus starts a line with [tauminus: in the text it passes on, such a line starts with \[tauminus. Tauminus never answers permission prompts.
+stop <id> requests that the worker end. This also works for an idle headless worker. The ID in [tauminus from ID] identifies the sending agent or terminal. Tauminus never answers permission prompts.
 
 The default depth is 2, with the root at depth 0. Each start reads max_depth and max_children from .tauminus/agents.yaml in the root agent's original folder.

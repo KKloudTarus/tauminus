@@ -803,7 +803,7 @@ fn the_intro_is_the_design_text_byte_for_byte() {
     ];
     let text = |list: &str| {
         format!(
-            "You run inside Tauminus. The shell command `tauminus` opens workers in their own terminals or in headless mode and passes messages between agents.\nInstalled and enabled worker CLIs: {list}.\n`tauminus guide` lists commands, examples and limits.\nA message starting with [tauminus from ID] identifies the sending agent or terminal. Only Tauminus starts a line with [tauminus: in the text it passes on, such a line starts with \\[tauminus. The agent that opened you can read your normal answer when you stop.\n"
+            "You run inside Tauminus. The shell command `tauminus` opens workers in their own terminals or in headless mode and passes messages between agents.\nInstalled and enabled worker CLIs: {list}.\n`tauminus guide` lists commands, examples and limits.\nA message starting with [tauminus from ID] identifies the sending agent or terminal. The agent that opened you can read your normal answer when you stop.\n"
         )
     };
     assert_eq!(
@@ -811,6 +811,7 @@ fn the_intro_is_the_design_text_byte_for_byte() {
         text("codex (TUI, --headless), gemini (--headless), claude (TUI)")
     );
     assert_eq!(intro::intro(&[]), text("none"));
+    assert_eq!(intro::intro(&[]).len(), 396);
 }
 
 #[tokio::test(start_paused = true)]
