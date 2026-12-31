@@ -47,8 +47,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::agent_call::{
-    AgentEvent, AgentNode, CallState, Change, IdError, LIMITS_FILE, Limits, Reason, StopReport,
-    TreeLimit, elapsed_text, find_id, marked, shown_id,
+    AgentEvent, AgentNode, CallState, Change, IdError, LIMITS_FILE, Limits, Reason, SHORT_ID,
+    StopReport, TreeLimit, elapsed_text, find_id, marked, shown_id,
 };
 use tauminus_domain::agent_call_wire::MAX_LINE;
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken, validate_arg_list};
@@ -613,12 +613,6 @@ impl Book {
         entry.seq = self.next;
         self.agents.insert(entry.node.session, entry);
     }
-
-    fn has_workers(&self, session: SessionId) -> bool {
-        self.agents
-            .values()
-            .any(|entry| entry.node.parent == Some(session))
-    }
 }
 
 fn reported(report: &StopReport, id: &str) -> Reported {
@@ -676,19 +670,40 @@ impl AgentCalls {
         self.caller(caller)?;
         let now = self.now();
         let book = self.lock();
+        let visible = book.visible_ids(Some(caller));
+        let mut prefixes = HashMap::new();
+        for (id, _) in &visible {
+            let full = id.as_str();
+            let unique = prefixes.entry(&full[..SHORT_ID]).or_insert(Some(full));
+            if *unique != Some(full) {
+                *unique = None;
+            }
+        }
+        let shown = |full: &str| {
+            let short = &full[..SHORT_ID];
+            match prefixes.get(short) {
+                None => short,
+                Some(Some(id)) if *id == full => short,
+                _ => full,
+            }
+            .to_owned()
+        };
         let mut entries: Vec<&Entry> = book.agents.values().filter(|entry| entry.kept).collect();
         entries.sort_unstable_by_key(|entry| entry.seq);
         Ok(entries
             .into_iter()
             .map(|entry| Listed {
-                id: book.shown(entry.node.token.as_str(), Some(caller)),
+                id: shown(entry.node.token.as_str()),
                 cli: entry.node.cli.command().unwrap_or(entry.node.cli.id()),
                 state: entry.node.state,
                 elapsed: entry.node.elapsed_ms(now).map(elapsed_text),
                 parent: entry
                     .node
                     .parent
-                    .map(|parent| book.name(parent, Some(caller))),
+                    .map(|parent| match book.agents.get(&parent) {
+                        Some(agent) => shown(agent.node.token.as_str()),
+                        None => shown(&parent.hex()),
+                    }),
             })
             .collect())
     }
@@ -1128,9 +1143,12 @@ impl AgentCalls {
         let (debt, held) = {
             let mut book = self.lock();
             book.senders.remove(&session);
-            let over = self.exited(&mut book, session, code, output);
-            self.prune(&mut book, Some(session));
-            over
+            // Agent ends prune in apply. A plain terminal has no node.
+            if !book.agents.contains_key(&session) {
+                self.prune(&mut book, Some(session));
+                return;
+            }
+            self.exited(&mut book, session, code, output)
         };
         drop(debt);
         if let Some((token, held)) = held {
@@ -1396,32 +1414,49 @@ impl AgentCalls {
     /// hangs from it, and its result once its opener is over too. `gone` is a
     /// session that has just ended.
     fn prune(&self, book: &mut Book, gone: Option<SessionId>) {
-        // Links, from the leaves up.
-        while let Some(session) = book.agents.iter().find_map(|(session, entry)| {
-            let needed = book
-                .agents
-                .values()
-                .any(|worker| worker.linked && worker.node.parent == Some(*session));
-            (entry.linked && entry.ended() && !needed).then_some(*session)
-        }) {
-            if let Some(entry) = book.agents.get_mut(&session) {
-                entry.linked = false;
+        // Count each link once. Removing a leaf can free only its parent.
+        let mut children = HashMap::new();
+        let mut ended = Vec::new();
+        for entry in book.agents.values() {
+            if entry.linked
+                && let Some(parent) = entry.node.parent
+            {
+                *children.entry(parent).or_insert(0usize) += 1;
             }
-            drop(self.write(LinkWrite::Delete(session.hex())));
+            if entry.ended() {
+                ended.push(entry.node.session);
+            }
         }
-        while let Some(session) = book.agents.iter().find_map(|(session, entry)| {
-            let over = entry.ended()
-                && (entry.kept || !book.has_workers(*session))
-                && self.opener_over(book, entry.node.parent, gone);
-            over.then_some(*session)
-        }) {
-            if !book.has_workers(session) {
-                book.agents.remove(&session);
-            } else if let Some(entry) = book.agents.get_mut(&session) {
-                // Its workers still hang from it.
+        for &leaf in &ended {
+            let mut next = Some(leaf);
+            while let Some(session) = next {
+                let Some(entry) = book.agents.get_mut(&session) else {
+                    break;
+                };
+                if !entry.linked || !entry.ended() || children.get(&session).is_some_and(|&n| n > 0)
+                {
+                    break;
+                }
+                entry.linked = false;
+                drop(self.write(LinkWrite::Delete(session.hex())));
+                next = entry.node.parent;
+                if let Some(count) = next.and_then(|parent| children.get_mut(&parent)) {
+                    *count -= 1;
+                }
+            }
+        }
+        // Only a live descendant still needs an ended opener's place.
+        let unused: Vec<_> = ended
+            .into_iter()
+            .filter(|session| self.opener_over(book, book.agents[session].node.parent, gone))
+            .collect();
+        for session in unused {
+            if let Some(entry) = book.agents.get_mut(&session).filter(|entry| entry.linked) {
                 entry.kept = false;
                 entry.node.answer = None;
                 entry.node.last_stop = None;
+            } else {
+                book.agents.remove(&session);
             }
         }
     }
