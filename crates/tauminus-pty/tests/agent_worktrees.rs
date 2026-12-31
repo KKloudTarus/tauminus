@@ -2679,6 +2679,26 @@ async fn lines_a_git_filter_hides_keep_the_checkout() {
     assert_eq!(std::fs::read(kept).unwrap(), b"code\noutput\n");
 }
 
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_private_branch_renamed_back_and_forth_is_found() {
+    let f = fixture(|request| {
+        if let Some(private) = deleting_private(request) {
+            let repo = folder_of(request).parent().unwrap().to_owned();
+            for names in [[private, "saved"], ["saved", private], [private, "saved"]] {
+                git_sync(&repo, &["branch", "-m", names[0], names[1]]);
+            }
+        }
+    })
+    .await;
+    let made = f.create("cart").await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "saved");
+}
+
 /// A branch that is moved and put back is as before, except for its log.
 fn leave_commit(repo: &Path, branch: &str) {
     let reference = format!("refs/heads/{branch}");

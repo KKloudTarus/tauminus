@@ -1903,11 +1903,15 @@ async fn surviving_branch(
     if !complete_read(&log) {
         return Err(TaskWorktreeError::Check);
     }
-    let found: Vec<_> = renamed_branches(&log.stdout)
+    // A branch renamed back and forth has the private name in its log more than once.
+    let mut found: Vec<_> = renamed_branches(&log.stdout)
         .filter(|(_, former)| *former == private)
+        .map(|(branch, _)| branch)
         .collect();
+    found.sort_unstable();
+    found.dedup();
     match found.as_slice() {
-        [(branch, _)] => Ok(Some((*branch).to_owned())),
+        [branch] => Ok(Some((*branch).to_owned())),
         [] => Ok(None),
         _ => Err(TaskWorktreeError::Check),
     }
