@@ -555,6 +555,14 @@ fn connect(endpoint: &str) -> io::Result<std::fs::File> {
                 )]
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // Anyone may take the name while the app is not running. The app
+            // sets this user as the owner, also when it runs elevated.
+            Ok(pipe) if !crate::winsys::owns_pipe(&pipe)? => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "another user listens at the endpoint",
+                ));
+            }
             other => return other,
         }
     }

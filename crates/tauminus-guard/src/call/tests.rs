@@ -351,6 +351,16 @@ fn the_guide_is_the_design_text_byte_for_byte() {
     );
 }
 
+/// Another account's pipe takes a second account to make, so this is one of the
+/// system's own that every user may open.
+#[cfg(windows)]
+#[test]
+fn a_pipe_that_is_not_this_users_is_not_written_to() {
+    let refused = connect(r"\\.\pipe\wkssvc").unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    assert!(refused.to_string().contains("another user"), "{refused}");
+}
+
 #[test]
 fn a_request_line_is_the_protocols_object() {
     let session = "4f1c09a27be3d8560f1e2d3c4b5a6978";
