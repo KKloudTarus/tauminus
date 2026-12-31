@@ -2,24 +2,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The session path's side of the producer (issue #1046, ADR 0051): what a
-//! local session tells the observer, and how it gets there without slowing
-//! the session.
+//! local or SSH session tells the observer, and how it gets there without
+//! slowing the session.
 //!
 //! [`Feed`] is set on the [`SessionManager`](crate::SessionManager) once.
-//! Each local session claims its pane in the attach path, before its handle
-//! reaches the view ([`Feed::attach`]), and a pane the observer owns gets a
-//! [`PaneFeed`]. The session calls it with what the view is shown, the
+//! Each such session claims its pane in the attach path, before its handle
+//! reaches the view ([`Feed::attach`]), and gets a [`PaneFeed`] when the
+//! observer owns the pane or follows its reports. A local pane with a probe
+//! root on a supported backend is owned. An SSH pane, and a local one with
+//! no such root (a WSL shell, or macOS), is followed by its reports alone
+//! (#1184): of its evidence only the return to the prompt is sent. Telnet,
+//! serial and Mosh panes are neither. The session calls the feed with what
+//! the view is shown, the
 //! same batches the taps hear, and with each write it accepts. It is not a
 //! reader of its own and keeps no text: two scanners whose state is a mode
 //! and a few bytes find OSC 133 marks ([`MarkScanner`]) and interactive
-//! mode switches ([`ModeScanner`]), and a write is only looked at for a
-//! line end.
+//! mode switches ([`ModeScanner`]). Writes are scanned for line ends and Ctrl+Z.
 //!
-//! A third scanner ([`OscScanner`]) finds OSC 7501 status reports. Only
-//! the root record's go on, without any question text: the observer hands
-//! them to the pane's bound run, which refuses one that is not its
-//! product's (ADR 0051, #1049). Queries, child records, notifications and
-//! BEL are not evidence of an observed run's activity and go nowhere.
+//! OSC 7501 status reports come from the session's one scanner of them
+//! ([`PaneStatus`]), and the feed puts them into the session's records in
+//! output order with the marks: a return to the prompt, each OSC 133 `D` or
+//! primary `A`, ends the reports of the command that ran. No question text
+//! is kept. [`Observed::Status`] names the command whose changes wait in the
+//! records. The observer drains them once that command's process is found
+//! (ADR 0051, #1181). What still waited at a return goes with
+//! [`Observed::Cleared`] under the same command number.
+//! The feed says whether a batch asked the status query. The session answers it.
+//! Notifications and BEL are not evidence of an observed run's activity and
+//! go nowhere.
 //!
 //! What it finds goes out as [`Observed`] items on one bounded queue
 //! ([`EVIDENCE_QUEUE`]), with `try_send`: the pump and the writers never
@@ -29,10 +39,18 @@
 //! observer to drop the pane's evidence, also what is still queued, and to
 //! start again from the modes the output set, so no window opens on half the
 //! evidence. It also says when the shell last came back to its prompt: a run
-//! that no read has found since may have been stopped there. A pane has one
-//! resync and one status report there at most, the latest. Claims and session
-//! ends go on a queue of their own that is never full: one item at each end of
-//! a session, so it holds at most two per session alive.
+//! that no read has found since may have been stopped there. A pane has there
+//! at most one resync and one status notice, the latest, and what two returns
+//! to the prompt left in its records: the first, which a bound run is in, and
+//! the latest. Claims and session ends go on a queue of their own that is never
+//! full: one item at each end of a session, so it holds at most two per session
+//! alive. A followed pane's link goes there too: a held session says it once
+//! each time its holder is lost or back, never on the word of the program in it.
+//!
+//! A followed pane takes no room in the evidence queue: all it says waits beside
+//! it and is taken together. So what its ended commands left goes first, then
+//! its latest return to the prompt, then the notice of what came since, and a
+//! flood of its reports leaves the queue to the others.
 //!
 //! Each line a write ends outside a bracketed paste is one submit, a CRLF
 //! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
@@ -88,24 +106,28 @@
 //! more than reading it. Process reads, matching and IPC stay with the
 //! observer's task.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
-use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport};
+use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::engine::Evidence;
-use super::{DetectorClaim, ObservationHub, PaneAttach};
-use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, Repaint, RunGeneration};
+use super::{DetectorClaim, ObservationHub, Observations, PaneAttach};
+use crate::pane_status::{Arrivals, PaneStatus};
+use crate::ports::{
+    ConnectionInstance, MakeReader, ObserverCapability, OutputTap, PaneBinding, ProbeRoot, Repaint,
+    RunGeneration,
+};
 
 /// Evidence items queued for the observer, across every session.
 pub const EVIDENCE_QUEUE: usize = 1024;
 
 /// A session's claim and end, for the observer's task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lifecycle {
     /// The observer owns the pane from `generation`. Its session started
     /// `at`, with every interactive mode off, or its holder kept it and a
@@ -114,6 +136,24 @@ pub enum Lifecycle {
         session: SessionId,
         root: ProbeRoot,
         generation: RunGeneration,
+        at: Instant,
+        /// The session's OSC 7501 records.
+        status: Arc<PaneStatus>,
+        /// Its screen, for a reader.
+        screen: Arc<ScreenSlot>,
+    },
+    /// A pane with no process to read: the observer follows its reports from
+    /// `generation`.
+    Follow {
+        session: SessionId,
+        generation: RunGeneration,
+        /// The session's OSC 7501 records.
+        status: Arc<PaneStatus>,
+    },
+    /// A followed pane's connection was lost, or is back.
+    Link {
+        session: SessionId,
+        up: bool,
         at: Instant,
     },
     /// The session ended. Its claim, whatever it was, is the observer's to
@@ -145,11 +185,21 @@ pub enum Observed {
         prompted: Option<Instant>,
         at: Instant,
     },
-    /// An OSC 7501 report of the root record, with no question text.
+    /// The session's OSC 7501 records have a change to drain. `painted` when
+    /// a holder's picture made it rather than new output.
     Status {
         session: SessionId,
-        number: u64,
-        report: StatusReport,
+        command: u64,
+        painted: bool,
+        at: Instant,
+    },
+    /// What waited in the records when a return to the prompt cleared them.
+    Cleared {
+        session: SessionId,
+        /// The number of the command that ended (`StatusRecords::command`).
+        command: u64,
+        changes: Vec<StatusChange>,
+        arrivals: Arrivals,
         at: Instant,
     },
 }
@@ -162,13 +212,17 @@ pub struct Updates {
     come: Notify,
 }
 
-/// The latest resync and the latest status report of one pane.
+/// What one pane has beside the queue.
 #[derive(Debug, Default)]
 pub struct Update {
-    /// It stands for all older evidence, also what is still queued.
+    /// The latest resync. It stands for all older evidence, also what is still
+    /// queued. Of a followed pane, its latest return to the prompt.
     pub resync: Option<Observed>,
-    /// It is newer than every report in the queue.
+    /// The latest [`Observed::Status`].
     pub report: Option<Observed>,
+    /// [`Observed::Cleared`] of the first command to end, which a bound run is
+    /// in, and of the latest one after it.
+    pub cleared: [Option<Observed>; 2],
 }
 
 impl Updates {
@@ -186,14 +240,36 @@ impl Updates {
             .collect()
     }
 
-    /// `item` takes the place of the pane's last one of its kind. A pane that
-    /// waits already is not announced again, so a flood in many panes does not
-    /// make them wait for each other.
+    /// `item` takes the place of the pane's last one of its kind; of what ended
+    /// commands left, the first stays. A notice is `painted` only if the one it
+    /// replaces was too. A pane that waits already is not
+    /// announced again, so a flood in many panes does not make them wait for
+    /// each other.
     fn put(&self, pane: &Arc<Mutex<Update>>, item: Observed) {
         let mut update = locked(pane);
-        let waits = update.resync.is_some() || update.report.is_some();
+        let waits =
+            update.resync.is_some() || update.report.is_some() || update.cleared[0].is_some();
         match item {
-            Observed::Status { .. } => update.report = Some(item),
+            Observed::Status {
+                session,
+                command,
+                painted,
+                at,
+            } => {
+                let new = matches!(update.report, Some(Observed::Status { painted: false, .. }));
+                update.report = Some(Observed::Status {
+                    session,
+                    command,
+                    painted: painted && !new,
+                    at,
+                });
+            }
+            Observed::Cleared { .. } => {
+                // The changes the notice told of went with the clear.
+                update.report = None;
+                let slot = usize::from(update.cleared[0].is_some());
+                update.cleared[slot] = Some(item);
+            }
             Observed::Evidence { .. } | Observed::Resync { .. } => update.resync = Some(item),
         }
         drop(update);
@@ -204,7 +280,7 @@ impl Updates {
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -216,7 +292,111 @@ pub struct FeedQueues {
     pub updates: Arc<Updates>,
 }
 
-/// Claims local panes as they attach and makes their feeds.
+/// One observed session's screen, for one reader at a time. The observer asks
+/// and stops; the session's pump makes the reader, between two batches of
+/// output, so that the reader hears every byte after its checkpoint and none
+/// before it. No call waits.
+#[derive(Default)]
+pub struct ScreenSlot {
+    state: Mutex<Slot>,
+    /// Wakes the pump to make a reader.
+    asked: Notify,
+}
+
+#[derive(Default)]
+struct Slot {
+    /// Counts the requests and stops: a reader made for an older one is not
+    /// wanted any more.
+    number: u64,
+    wanted: Option<MakeReader>,
+    reader: Option<Arc<dyn OutputTap>>,
+    /// The session ended.
+    ended: bool,
+}
+
+impl std::fmt::Debug for ScreenSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.lock();
+        f.debug_struct("ScreenSlot")
+            .field("wanted", &state.wanted.is_some())
+            .field("reader", &state.reader.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One session's slot equals only itself.
+impl PartialEq for ScreenSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for ScreenSlot {}
+
+impl ScreenSlot {
+    /// Ends the reader before and asks for one that `make` makes.
+    pub fn read(&self, make: MakeReader) {
+        self.replace(Some(make));
+        self.asked.notify_one();
+    }
+
+    /// Ends the reader, and one not made yet.
+    pub fn stop(&self) {
+        self.replace(None);
+    }
+
+    /// The session ended: no reader goes on it any more.
+    pub(crate) fn end(&self) {
+        self.lock().ended = true;
+        self.stop();
+    }
+
+    fn replace(&self, wanted: Option<MakeReader>) {
+        let old = {
+            let mut state = self.lock();
+            state.number += 1;
+            state.wanted = wanted.filter(|_| !state.ended);
+            state.reader.take()
+        };
+        if let Some(old) = old {
+            old.end();
+        }
+    }
+
+    /// Waits until a reader is asked for.
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
+    }
+
+    /// The reader asked for and the request's number.
+    pub(crate) fn take_wanted(&self) -> Option<(u64, MakeReader)> {
+        let mut state = self.lock();
+        let number = state.number;
+        state.wanted.take().map(|make| (number, make))
+    }
+
+    /// Puts in the reader made for request `number`, or ends it when a later
+    /// request or a stop came meanwhile.
+    pub(crate) fn install(&self, number: u64, reader: Arc<dyn OutputTap>) {
+        let mut state = self.lock();
+        if state.number == number && !state.ended {
+            state.reader = Some(reader);
+        } else {
+            drop(state);
+            reader.end();
+        }
+    }
+
+    pub(crate) fn reader(&self) -> Option<Arc<dyn OutputTap>> {
+        self.lock().reader.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Claims local and SSH panes as they attach and makes their feeds.
 #[derive(Debug)]
 pub struct Feed {
     hub: Arc<ObservationHub>,
@@ -249,41 +429,69 @@ impl Feed {
         )
     }
 
-    /// Claims the pane of a session attaching now. Only a local session is
-    /// claimed: another transport's pane keeps the original path and has no
-    /// claim. `None` unless the observer owns the pane; a claimed session
-    /// is then reported through [`Self::ended`] all the same.
+    /// Claims the pane of a session attaching now: a local or SSH one, since
+    /// another transport may not have a terminal program at its other end.
+    /// `None` unless the observer owns the pane or follows its reports; a
+    /// claimed session is then reported through [`Self::ended`] all the same.
     pub fn attach(
         &self,
         session: SessionId,
         meta: &SessionMeta,
         root: Option<ProbeRoot>,
     ) -> Option<Arc<PaneFeed>> {
-        if meta.kind != SessionKind::Local {
+        if !matches!(meta.kind, SessionKind::Local | SessionKind::Ssh) {
             return None;
         }
-        let claim = self.hub.claim(PaneAttach {
-            binding: PaneBinding {
-                host: HostRef::Local,
-                instance: ConnectionInstance::LOCAL,
-                session,
-                pane: None,
-            },
-            root,
-            managed: meta.agent,
-        });
-        let (DetectorClaim::Observer { generation }, Some(root)) = (claim, root) else {
-            return None;
+        let host = match meta.saved_host() {
+            Some(id) if meta.kind == SessionKind::Ssh => HostRef::Saved(id.clone()),
+            _ => HostRef::Local,
         };
-        let _ = self.lifecycle.send(Lifecycle::Track {
+        let binding = PaneBinding {
+            host,
+            instance: ConnectionInstance::LOCAL,
             session,
-            root,
-            generation,
-            at: Instant::now(),
+            pane: None,
+        };
+        // A root of an SSH stream would be a process of this computer's.
+        let root = root.filter(|_| {
+            meta.kind == SessionKind::Local
+                && self.hub.capability(&HostRef::Local) == ObserverCapability::Supported
         });
+        let status = Arc::new(PaneStatus::observed(root.is_none()));
+        let screen = Arc::<ScreenSlot>::default();
+        let track = match root {
+            Some(root) => {
+                let claim = self.hub.claim(PaneAttach {
+                    binding,
+                    root: Some(root),
+                    managed: meta.agent,
+                });
+                let DetectorClaim::Observer { generation } = claim else {
+                    return None;
+                };
+                Lifecycle::Track {
+                    session,
+                    root,
+                    generation,
+                    at: Instant::now(),
+                    status: Arc::clone(&status),
+                    screen: Arc::clone(&screen),
+                }
+            }
+            None => Lifecycle::Follow {
+                session,
+                generation: self.hub.claim_reports(binding, meta.agent)?,
+                status: Arc::clone(&status),
+            },
+        };
+        let _ = self.lifecycle.send(track);
         Some(Arc::new(PaneFeed {
             session,
+            reports_only: root.is_none(),
+            screen,
+            status,
             evidence: self.evidence.clone(),
+            lifecycle: self.lifecycle.downgrade(),
             updates: Arc::clone(&self.updates),
             update: Arc::default(),
             state: Mutex::new(PaneState::default()),
@@ -294,7 +502,7 @@ impl Feed {
 
     /// A session attached while the feed was set ended.
     pub fn ended(&self, session: SessionId, kind: SessionKind) {
-        if kind == SessionKind::Local {
+        if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
             let _ = self.lifecycle.send(Lifecycle::Ended { session });
         }
     }
@@ -317,6 +525,8 @@ struct Paste {
     /// The last byte outside a paste was a CR, so an LF after it, in this
     /// write or the next, ends the same line.
     after_cr: bool,
+    /// Ctrl+Z outside a paste in the latest write.
+    suspend: bool,
 }
 
 impl Paste {
@@ -327,6 +537,7 @@ impl Paste {
     /// CRLF counted once, also across two writes.
     fn submits(&mut self, bytes: &[u8]) -> usize {
         let mut lines = 0;
+        self.suspend = false;
         for &byte in bytes {
             self.bracket(byte);
             if self.inside {
@@ -334,6 +545,7 @@ impl Paste {
                 continue;
             }
             match byte {
+                0x1a => self.suspend = true,
                 b'\r' => lines += 1,
                 b'\n' if !self.after_cr => lines += 1,
                 _ => {}
@@ -368,21 +580,13 @@ enum Found {
     Report(StatusReport),
 }
 
-/// What a batch gives the observer, before each kind is collapsed to its
-/// last.
+/// What a batch gives, in output order: evidence for the observer, before
+/// each kind is collapsed to its last, and reports for the records.
 enum Pending {
     Evidence(Evidence),
     Report(StatusReport),
-}
-
-impl Pending {
-    fn same_kind(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Evidence(a), Self::Evidence(b)) => a == b,
-            (Self::Report(_), Self::Report(_)) => true,
-            _ => false,
-        }
-    }
+    /// A return to the prompt ends the reports of the command that ran.
+    Returned,
 }
 
 /// A shell integration mark's evidence, as it moves the pane between its
@@ -395,6 +599,7 @@ fn mark_evidence(state: &mut PaneState, mark: Mark, batch: &mut Vec<Pending>) {
             batch.push(Pending::Evidence(Evidence::CommandStart));
         }
         Mark::Done { .. } | Mark::Prompt { secondary: false } => {
+            batch.push(Pending::Returned);
             // `D` and the `A` after it are one return.
             if state.front != Front::Prompt {
                 state.front = Front::Prompt;
@@ -426,7 +631,13 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
 #[derive(Debug)]
 pub struct PaneFeed {
     session: SessionId,
+    /// No process of the pane is read: its reports are followed.
+    reports_only: bool,
+    status: Arc<PaneStatus>,
+    screen: Arc<ScreenSlot>,
     evidence: mpsc::Sender<Observed>,
+    /// Weak: the observer's task ends with the feed, not with the sessions.
+    lifecycle: mpsc::WeakUnboundedSender<Lifecycle>,
     updates: Arc<Updates>,
     /// What this pane has in `updates`.
     update: Arc<Mutex<Update>>,
@@ -464,7 +675,6 @@ impl Front {
 struct PaneState {
     marks: MarkScanner,
     switches: ModeScanner,
-    reports: OscScanner,
     /// Every mode on, as the output set them.
     modes: Modes,
     /// The modes switched on since the running command started; none at
@@ -489,7 +699,6 @@ impl Default for PaneState {
         Self {
             marks: MarkScanner::new(),
             switches: ModeScanner::new(),
-            reports: OscScanner::new(),
             modes: Modes::default(),
             fresh: Modes::default(),
             front: Front::Prompt,
@@ -514,19 +723,22 @@ impl PaneState {
         self.items
     }
 
-    /// Moves the state past `bytes` and says what they show, in output
-    /// order.
-    fn read(&mut self, bytes: &[u8]) -> Vec<Pending> {
+    /// Moves the state past `bytes` and says what they show, in output order,
+    /// and whether they asked the status query. Without `status`, as for a
+    /// picture, whose reports the records read apart, no report is looked for.
+    fn read(&mut self, bytes: &[u8], status: Option<&PaneStatus>) -> (Vec<Pending>, bool) {
         self.found_marks.clear();
         self.found_switches.clear();
         let _ = self.marks.scan(bytes, &mut self.found_marks);
         self.switches.scan(bytes, &mut self.found_switches);
-        self.reports.scan(bytes, &mut self.found_reports);
+        if let Some(status) = status {
+            status.scan(bytes, &mut self.found_reports);
+        }
         if self.found_marks.is_empty()
             && self.found_switches.is_empty()
             && self.found_reports.is_empty()
         {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         // In output order: no two of them end at the same byte.
         let mut found: Vec<(usize, Found)> = Vec::new();
@@ -541,14 +753,17 @@ impl PaneState {
                 .iter()
                 .map(|&(end, switch)| (end, Found::Switch(switch))),
         );
+        let mut asked = false;
         found.extend(
             self.found_reports
                 .drain(..)
                 .filter_map(|(end, signal)| match signal {
-                    OscSignal::Status(report) if report.id.is_none() => {
-                        Some((end, Found::Report(report)))
+                    OscSignal::StatusQuery => {
+                        asked = true;
+                        None
                     }
-                    _ => None,
+                    OscSignal::Status(report) => Some((end, Found::Report(report))),
+                    OscSignal::Notification(_) | OscSignal::Bell => None,
                 }),
         );
         found.sort_by_key(|&(end, _)| end);
@@ -559,13 +774,13 @@ impl PaneState {
                 Found::Switch(switch) => switch_evidence(self, switch, &mut batch),
                 Found::Report(mut report) => {
                     // No text is kept.
-                    report.question = None;
+                    report.question = report.question.as_ref().map(crate::pane_status::unread);
                     batch.push(Pending::Report(report));
                 }
             }
         }
         self.shrink();
-        batch
+        (batch, asked)
     }
 
     fn shrink(&mut self) {
@@ -579,41 +794,127 @@ impl PaneState {
 }
 
 impl PaneFeed {
-    /// The view is shown `bytes`. Called on the session's pump.
-    pub fn output(&self, bytes: &[u8]) {
-        let mut state = self.lock();
-        let state = &mut *state;
-        let batch = state.read(bytes);
-        if batch.is_empty() {
+    /// The session's OSC 7501 scanner and records.
+    pub fn status(&self) -> &Arc<PaneStatus> {
+        &self.status
+    }
+
+    /// The session's screen, for the observer's reader.
+    pub fn screen(&self) -> &Arc<ScreenSlot> {
+        &self.screen
+    }
+
+    /// The session's connection was lost (`up` false), or the same session is
+    /// reached again. Only a followed pane says so: the observer reads an
+    /// owned one.
+    pub fn link(&self, up: bool) {
+        if !self.reports_only {
             return;
         }
+        if let Some(lifecycle) = self.lifecycle.upgrade() {
+            let _ = lifecycle.send(Lifecycle::Link {
+                session: self.session,
+                up,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// The view is shown `bytes`. Called on the session's pump. Returns
+    /// whether they asked the status query.
+    pub fn output(&self, bytes: &[u8]) -> bool {
+        let mut state = self.lock();
+        let state = &mut *state;
+        let (batch, asked) = state.read(bytes, Some(&self.status));
+        if batch.is_empty() {
+            return asked;
+        }
         let at = Instant::now();
-        let prompt = Pending::Evidence(Evidence::PromptReturn);
-        if batch.iter().any(|item| item.same_kind(&prompt)) {
+        // Of each kind of evidence only the last counts: a flood of marks in
+        // one batch is one item each, and the reports one notice, so no
+        // pane fills the shared queue.
+        let mut changed = false;
+        let mut kept: Vec<Evidence> = Vec::new();
+        for item in batch {
+            match item {
+                Pending::Evidence(evidence) => {
+                    kept.retain(|&earlier| earlier != evidence);
+                    kept.push(evidence);
+                }
+                Pending::Report(report) => changed |= self.status.report(report),
+                Pending::Returned => {
+                    let active = self.clear(at);
+                    if self.reports_only && active {
+                        kept.retain(|&earlier| earlier != Evidence::PromptReturn);
+                        kept.push(Evidence::PromptReturn);
+                    }
+                    changed = false;
+                }
+            }
+        }
+        if kept.contains(&Evidence::PromptReturn) {
             state.prompted = Some(at);
         }
-        // Of each kind only the last counts: a flood of marks or reports
-        // in one batch is one item each, so no pane fills the shared queue.
-        let mut kept: Vec<Pending> = Vec::new();
-        for item in batch.into_iter().rev() {
-            if !kept.iter().any(|k| k.same_kind(&item)) {
-                kept.push(item);
+        for evidence in kept {
+            // The state is past the whole batch: a resync stands for the rest
+            // of it too.
+            if !self.send(state, evidence, at) {
+                self.resync(state, at);
+                break;
             }
         }
-        let mut lost = false;
-        for item in kept.into_iter().rev() {
-            match item {
-                // The state is past the whole batch: a resync stands for the
-                // rest of it too.
-                Pending::Evidence(_) if lost => {}
-                Pending::Evidence(evidence) => {
-                    lost = !self.send(state, evidence, at);
-                    if lost {
-                        self.resync(state, at);
-                    }
-                }
-                Pending::Report(report) => self.report(state, report, at),
+        if changed {
+            self.status_notice(false, at);
+        }
+        asked
+    }
+
+    /// The command ended, and its records go. A run of that command still
+    /// hears what waited, such as its `done`; with no such run it is lost.
+    /// Returns whether the records named a program before clearing.
+    fn clear(&self, at: Instant) -> bool {
+        let (named, command, changes, arrivals) = {
+            let mut records = self.status.records();
+            let named = records.app().is_some();
+            let command = records.command();
+            let arrivals = self.status.take_arrivals();
+            (named, command, records.end_command(), arrivals)
+        };
+        if !changes.is_empty() {
+            let item = Observed::Cleared {
+                session: self.session,
+                command,
+                changes,
+                arrivals,
+                at,
+            };
+            if let Some(item) = self.offer(item) {
+                self.updates.put(&self.update, item);
             }
+        }
+        named
+    }
+
+    /// The session's records changed by other than its output: its holder
+    /// painted them. Called on the session's pump.
+    pub fn reported(&self) {
+        self.status_notice(true, Instant::now());
+    }
+
+    /// The records have a change. It is not evidence the tracker counts, so a
+    /// notice that finds no room needs no resync: the records keep the changes,
+    /// and one notice waits, room or not, until the observer takes it.
+    fn status_notice(&self, painted: bool, at: Instant) {
+        let item = Observed::Status {
+            session: self.session,
+            command: self.status.records().command(),
+            painted,
+            at,
+        };
+        let waits = locked(&self.update).report.is_some();
+        let left = if waits { Some(item) } else { self.offer(item) };
+        if let Some(item) = left {
+            self.updates.put(&self.update, item);
         }
     }
 
@@ -623,6 +924,11 @@ impl PaneFeed {
     /// what the session had already changes nothing. Output from before the
     /// picture must have come to [`Self::output`] by its end.
     pub fn repaint(&self, paint: &Repaint) {
+        // A followed pane has no modes to read: its records, read apart, say
+        // what the picture holds.
+        if self.reports_only {
+            return;
+        }
         let mut picture = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
         match paint {
             Repaint::Start { .. } => {
@@ -635,7 +941,7 @@ impl PaneFeed {
             Repaint::Rows(_) => {}
             Repaint::Bytes(bytes) => {
                 if let Some(picture) = picture.as_mut() {
-                    picture.read(bytes);
+                    picture.read(bytes, None);
                 }
             }
             Repaint::End { same } => {
@@ -657,15 +963,25 @@ impl PaneFeed {
         }
     }
 
-    /// How many lines input the session is about to write submits: each CR
-    /// or LF outside a bracketed paste, a CRLF once ([`Evidence::Submit`]).
-    /// A secret is never passed here. Called with the input, before
-    /// [`Self::submitted_lines`].
-    pub fn submits(&self, bytes: &[u8]) -> usize {
-        self.paste
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .submits(bytes)
+    /// Lines submitted and a possible suspension outside a paste. No secrets reach here.
+    pub(crate) fn scan_input(&self, bytes: &[u8]) -> (usize, bool) {
+        let mut paste = locked(&self.paste);
+        let lines = paste.submits(bytes);
+        (lines, paste.suspend)
+    }
+
+    pub(crate) fn accepted_input(&self, lines: usize, suspend: bool) {
+        if suspend && !self.reports_only {
+            let mut state = self.lock();
+            let at = Instant::now();
+            state.prompted = Some(at);
+            if !self.send(&mut state, Evidence::Suspend, at) {
+                self.resync(&mut state, at);
+            }
+        }
+        if lines > 0 {
+            self.submitted_lines(lines);
+        }
     }
 
     /// The session accepted a write that submits `lines` lines: one
@@ -677,6 +993,10 @@ impl PaneFeed {
         let state = &mut *state;
         state.front.submitted();
         state.typed = true;
+        // With no process to read, a line is no evidence.
+        if self.reports_only {
+            return;
+        }
         let at = Instant::now();
         let input = state.front == Front::Command;
         if input && state.fresh.any() && locked(&self.update).resync.is_some() {
@@ -697,13 +1017,22 @@ impl PaneFeed {
 
     /// Whether the evidence was queued. When not, a resync has to stand for it.
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) -> bool {
-        self.offer(Observed::Evidence {
+        let item = Observed::Evidence {
             session: self.session,
             number: state.number(),
             evidence,
             at,
-        })
-        .is_none()
+        };
+        if self.reports_only {
+            // With no process to read, only the return to the prompt matters.
+            if evidence == Evidence::PromptReturn
+                && let Some(item) = self.offer(item)
+            {
+                self.updates.put(&self.update, item);
+            }
+            return true;
+        }
+        self.offer(item).is_none()
     }
 
     /// The observer starts again from the running command's modes, whether the
@@ -721,33 +1050,20 @@ impl PaneFeed {
         }
     }
 
-    /// A status report. It is not evidence the tracker counts, so one that
-    /// finds no room needs no resync: it waits, and the next one takes its
-    /// place, room or not, so none overtakes it in the queue.
-    fn report(&self, state: &mut PaneState, report: StatusReport, at: Instant) {
-        let item = Observed::Status {
-            session: self.session,
-            number: state.number(),
-            report,
-            at,
-        };
-        let waits = locked(&self.update).report.is_some();
-        let left = if waits { Some(item) } else { self.offer(item) };
-        if let Some(item) = left {
-            self.updates.put(&self.update, item);
-        }
-    }
-
-    /// Queues the item, or gives it back when there is no room. An observer
-    /// that is gone reads nothing and needs none.
+    /// Queues the item, or gives it back to wait beside the queue: when there
+    /// is no room, and always for a followed pane, so that its items keep their
+    /// order. An observer that is gone reads nothing and needs none.
     fn offer(&self, item: Observed) -> Option<Observed> {
+        if self.reports_only {
+            return (!self.evidence.is_closed()).then_some(item);
+        }
         match self.evidence.try_send(item) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
             Err(mpsc::error::TrySendError::Full(item)) => Some(item),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, PaneState> {
+    fn lock(&self) -> MutexGuard<'_, PaneState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

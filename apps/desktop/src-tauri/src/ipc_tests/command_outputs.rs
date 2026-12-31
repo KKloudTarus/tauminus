@@ -439,7 +439,11 @@ fn a_claim_after_the_session_ended_is_checked_as_the_pane_was() {
         write(&send, &got, format!("{end}\r\n\x1b]133;D;0\x07").as_bytes());
     }
     // The session ends; its last commands are recorded just after.
-    tauri::async_runtime::block_on(send.send(TerminalEvent::Exited { code: Some(0) })).unwrap();
+    tauri::async_runtime::block_on(send.send(TerminalEvent::Exited {
+        code: Some(0),
+        signal: None,
+    }))
+    .unwrap();
     drop(send);
     let sessions = app.state::<Arc<SessionManager>>();
     for _ in 0..250 {

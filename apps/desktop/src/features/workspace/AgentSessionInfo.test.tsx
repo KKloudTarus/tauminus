@@ -65,7 +65,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
             : "Working",
         observedMs: at,
         rule: screen ? "ready" : null,
-        version: screen ? 7 : null,
+        version: screen ? "7" : null,
       };
       fakeAgents.report(key, {
         source,
@@ -98,7 +98,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       text: "Allow edit?",
       observedMs: at + 200,
       rule: "permission",
-      version: 7,
+      version: "7",
     };
     fakeAgents.report(key, {
       source: "osc7501",
@@ -156,7 +156,7 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       observedMs: at + 1300,
       text: "Waiting for input",
       rule: "input",
-      version: 3,
+      version: "3",
     };
     fakeAgents.report(key, {
       source: "hook",
@@ -199,14 +199,14 @@ it("explains the agent in the open tab as reports arrive and the connection goes
       text: "<b>\u0007\u200e\u202e\u0085ready</b>" + "e".repeat(600),
       observedMs: at + 3000,
       rule: "<img src=x>\u0007\u200erule" + "r".repeat(260),
-      version: 9,
+      version: "9",
     };
     const hostileDisagreement = {
       source: "weak" as const,
       text: "<i>\u0007\u202ewait</i>" + "d".repeat(600),
       observedMs: at + 3100,
       rule: "<b>\u0007\u202elower</b>",
-      version: 2,
+      version: "2",
     };
     const hostileCause = "<script>alert(1)</script>\u0007\u202eclean" + "c".repeat(260);
     fakeAgents.report(key, {

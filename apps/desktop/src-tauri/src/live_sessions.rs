@@ -13,7 +13,7 @@ use tauminus_app::{
     SessionEnd, SessionError, SessionManager, SessionSummary, ShellMark, ShellState,
 };
 use tauminus_domain::shell_marks::Mark;
-use tauminus_domain::{HostId, SessionId, SessionKind, TerminalSize};
+use tauminus_domain::{HostId, ProjectId, SessionId, SessionKind, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -219,8 +219,14 @@ pub(crate) struct AttachedSessionView {
     /// How it had ended already; `null` while it runs.
     end: Option<SessionEndView>,
     shell: ShellStateView,
+    /// A durable recovery warning must be shown before its record is dismissed.
+    recovery: bool,
     /// The input epoch the page before had reached.
     input_epoch: u32,
+    /// The saved host it runs on; `null` for this computer.
+    host_id: Option<String>,
+    /// Whether it runs an agent, also once that ended and `agent` is `null`.
+    runs_agent: bool,
     agent: Option<LiveAgentView>,
 }
 
@@ -251,18 +257,24 @@ fn unlisted() -> CommandError {
     )
 }
 
+/// Known sessions remain useful even when discovery could not list them all.
+#[derive(Debug, Clone, Serialize, Type)]
+pub(crate) struct SessionListingView {
+    sessions: Vec<LiveSessionView>,
+    /// Only a complete list proves that an absent session is gone.
+    complete: bool,
+}
+
 /// The sessions there are, so a restored workspace can match its tabs to
-/// them and find those no tab knows. Fails when that is not known.
+/// them and find those no tab knows, without inferring absence from a partial list.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn session_list(
     sessions: State<'_, Arc<SessionManager>>,
     agents: State<'_, AgentsState>,
     kept: State<'_, Arc<crate::held::Kept>>,
-) -> Result<Vec<LiveSessionView>, CommandError> {
-    if !kept.known(None).await {
-        return Err(unlisted());
-    }
+) -> Result<SessionListingView, CommandError> {
+    let complete = kept.known(None).await;
     let rows = agents.sessions.rows();
     let view = |one: SessionSummary| LiveSessionView {
         id: one.id.into(),
@@ -274,7 +286,10 @@ pub(crate) async fn session_list(
         end: one.end.map(Into::into),
         seen: one.seen,
     };
-    Ok(sessions.list().into_iter().map(view).collect())
+    Ok(SessionListingView {
+        sessions: sessions.list().into_iter().map(view).collect(),
+        complete,
+    })
 }
 
 /// Shows session `id` in this page. `on_output` gets a checkpoint of the
@@ -282,7 +297,8 @@ pub(crate) async fn session_list(
 /// session that ended. The view before gets nothing more. An id with no
 /// session fails as `not_found`, or as `unavailable` while it is not known
 /// which of its `kind` run, and never starts one. `kind` is `null` when the
-/// tab does not say it.
+/// tab does not say it. `project` is the project a local terminal was opened
+/// in, as for `session_open`.
 #[tauri::command]
 #[specta::specta]
 #[expect(
@@ -299,7 +315,12 @@ pub(crate) async fn session_attach(
     kind: Option<SessionKindView>,
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
+    project: Option<String>,
 ) -> Result<AttachedSessionView, CommandError> {
+    let project = project
+        .map(|project| ProjectId::parse(&project))
+        .transpose()
+        .map_err(|e| CommandError::new(ErrorCode::InvalidArgument, e.to_string()))?;
     let sink = ChannelSink::new(on_output, on_exit, sessions.page());
     let id = SessionId::from(id);
     let known = sessions.meta(id).is_ok() || kept.known(kind.map(Into::into)).await;
@@ -307,6 +328,7 @@ pub(crate) async fn session_attach(
         Err(SessionError::NotFound(_)) if !known => return Err(unlisted()),
         attached => attached?,
     };
+    sessions.set_project(id, project);
     // One that is kept on its host needs the way there. It asks nothing: a
     // host that needs an answer says so in the terminal.
     if attached.end.is_none()
@@ -323,8 +345,11 @@ pub(crate) async fn session_attach(
         size: grid(attached.size),
         at: attached.at,
         end: attached.end.map(Into::into),
+        recovery: attached.recovery,
         shell: attached.shell.into(),
         input_epoch: u32::try_from(agents.sessions.input_epoch(id)).unwrap_or(u32::MAX),
+        host_id: attached.meta.saved_host().map(|id| id.as_str().to_owned()),
+        runs_agent: attached.meta.agent,
         agent: attached
             .meta
             .agent

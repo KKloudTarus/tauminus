@@ -25,11 +25,12 @@ use tauminus_app::ports::{
 };
 use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
-use tauminus_domain::agent_status::HostTime;
+use tauminus_domain::agent_status::{Activity, HostTime, InputKind};
 use tauminus_domain::hold::{
     Attached, Decoder, Details, Frame, Greeting, HeldId, Hello, Info, Launch, MAX_CHUNK, Nonce,
     RING, Resume, Role, Secret, SessionState, Side, VERSIONS,
 };
+use tauminus_domain::osc_status::{StatusChange, StatusState};
 use tauminus_domain::{HostRef, LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
@@ -265,7 +266,10 @@ impl App {
     /// Gives the ids of those that still run.
     fn restore(&self) -> Vec<SessionId> {
         let (shells, launcher) = (self.shells.clone(), Arc::clone(&self.launcher));
-        self.blocking(move || shells.restore(&*launcher, None));
+        self.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, None)
+        });
         let all = self.sessions.list().into_iter();
         all.filter(|one| one.end.is_none())
             .map(|one| one.id)
@@ -282,6 +286,9 @@ impl App {
         let attached = self
             .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
+            .unwrap();
+        self.runtime
+            .block_on(self.sessions.confirm_display(id, attached.view))
             .unwrap();
         (view, attached.view)
     }
@@ -542,6 +549,7 @@ fn quitting_for_good_ends_everything_that_was_kept() {
 
 fn agent_note() -> HeldNote {
     HeldNote {
+        reports_only: false,
         agent: Some(HeldAgent::new(
             &LaunchToken::from_bytes([7; 16]),
             AgentCli::Codex,
@@ -634,7 +642,10 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
     );
     let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
     let list = Arc::clone(&agents);
-    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    next.blocking(move || {
+        let kept: Arc<dyn KeptShells> = launcher;
+        shells.restore(&kept, Some((&list, &screens)))
+    });
     let rows = agents.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attached, Some(agent));
@@ -661,7 +672,7 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
 }
 
 #[test]
-fn a_lost_holder_is_told_once() {
+fn a_lost_holder_is_told_until_its_tab_is_closed() {
     use nix::sys::signal::Signal::SIGKILL;
     let home = Home::new();
     let app = App::start(&home);
@@ -672,7 +683,10 @@ fn a_lost_holder_is_told_once() {
     eventually("the loss", || view.0.lock().unwrap().lost.then_some(()));
     // Not only when the app has tried for as long as it waits for an answer.
     assert!(killed.elapsed() < Duration::from_secs(4));
-    // It was told, so the next start has nothing to tell.
+    // The view may be in a tab that nobody looks at.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.kept().len(), 1);
+    app.sessions.close(seen).unwrap();
     eventually("nothing left", || app.kept().is_empty().then_some(()));
     let (unseen, view) = app.open("echo up; exec sleep 1000");
     view.wait("up");
@@ -685,11 +699,32 @@ fn a_lost_holder_is_told_once() {
         states.iter().all(|(_, state)| *state == lost).then_some(())
     });
 
+    // An unread same-boot loss must survive the helper's ordinary 30-day
+    // retention limit, including when no program PID can be recovered.
+    let record_path = home.folder().join(format!("{}.json", unseen.hex()));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["lost"] = serde_json::json!(1);
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    for _ in 0..2 {
+        let app = App::start(&home);
+        assert_eq!(app.restore(), []);
+        assert!(
+            app.sessions
+                .list()
+                .iter()
+                .any(|one| one.id == unseen && !one.seen && one.end.is_some_and(|end| end.lost))
+        );
+        assert!(app.kept().iter().any(|(id, _)| *id == unseen));
+    }
     let app = App::start(&home);
     assert_eq!(app.restore(), []);
     let view = app.show(unseen);
     view.wait("was lost");
     assert!(view.0.lock().unwrap().lost);
+    eventually("the shown loss to be forgotten", || {
+        app.kept().is_empty().then_some(())
+    });
     drop(app);
     let app = App::start(&home);
     app.restore();
@@ -824,9 +859,17 @@ impl AsyncRead for Thin {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
-        let n = buf.filled().len() - before;
+        // The link breaks after what it may carry, not before a read that
+        // would have got more at once.
+        let left = self.left.load(Ordering::Relaxed);
+        if left == 0 {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        let room = left.min(buf.remaining());
+        let mut part = ReadBuf::new(buf.initialize_unfilled_to(room));
+        std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, &mut part))?;
+        let n = part.filled().len();
+        buf.advance(n);
         Poll::Ready(self.carry(n))
     }
 }
@@ -933,7 +976,7 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
         loop {
             match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
                 Some(TerminalEvent::Output(bytes)) => text.extend_from_slice(&bytes),
-                Some(TerminalEvent::Exited { code }) => {
+                Some(TerminalEvent::Exited { code, .. }) => {
                     assert_eq!(code, Some(0));
                     return text;
                 }
@@ -966,6 +1009,38 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
 }
 
 /// The app runs, and its page takes nothing any more: no agent waits for it.
+/// A program killed by a signal ends its stream with the signal's number and
+/// no status, as its holder saw it.
+#[test]
+fn a_killed_program_says_its_signal() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("stty -echo; echo ready; read a; kill -KILL $$");
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let end = runtime.block_on(async {
+        let mut held = attach(dial, session_of(id)).await.unwrap();
+        let go = TerminalInput::Data(b"go\n".to_vec());
+        held.stream.input.send(go).await.unwrap();
+        loop {
+            match tokio::time::timeout(SOON, held.stream.events.recv()).await {
+                Ok(Some(end @ TerminalEvent::Exited { .. })) => return end,
+                Ok(Some(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    assert_eq!(
+        end,
+        TerminalEvent::Exited {
+            code: None,
+            signal: Some(9)
+        }
+    );
+}
+
 #[test]
 fn a_page_that_hangs_holds_a_program_up_only_for_a_moment() {
     let home = Home::new();
@@ -1024,7 +1099,7 @@ fn a_hundred_megabytes_arrive_whole() {
         loop {
             match tokio::time::timeout(SOON, held.stream.events.recv()).await {
                 Ok(Some(TerminalEvent::Output(bytes))) => text.extend_from_slice(&bytes),
-                Ok(Some(TerminalEvent::Exited { code })) => {
+                Ok(Some(TerminalEvent::Exited { code, .. })) => {
                     assert_eq!(code, Some(0));
                     return (next, text);
                 }
@@ -1334,6 +1409,152 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
 
+struct SurvivingProgram(nix::unistd::Pid, Option<String>);
+fn program_birth(pid: nix::unistd::Pid) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()?
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .map(str::to_owned)
+}
+impl Drop for SurvivingProgram {
+    fn drop(&mut self) {
+        if !cfg!(target_os = "linux") || self.1.is_some() && program_birth(self.0) == self.1 {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+fn restart_after_unread_close(
+    home: &Home,
+    app: App,
+    id: SessionId,
+    record: &Path,
+    pid: nix::unistd::Pid,
+) -> App {
+    let refused = app
+        .runtime
+        .block_on(app.sessions.close_and_wait(id))
+        .unwrap_err();
+    assert!(refused.to_string().contains("warning is kept"));
+    assert!(record.exists());
+    assert!(
+        nix::sys::signal::kill(pid, None).is_ok(),
+        "an unread close cannot stop the survivor"
+    );
+    assert!(app.sessions.list().iter().all(|one| one.id != id));
+    drop(app);
+    let restarted = App::start(home);
+    restarted.restore();
+    let summary = restarted
+        .sessions
+        .list()
+        .into_iter()
+        .find(|one| one.id == id)
+        .unwrap();
+    assert!(summary.end.unwrap().lost);
+    assert!(!summary.seen);
+    assert!(record.exists());
+    restarted
+}
+
+#[test]
+fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_restarts() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    for close in [false, true] {
+        let home = Home::new();
+        let first = App::start(&home);
+        let (id, view) =
+            first.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep 0.1; done 2>/dev/null");
+        let pid = eventually("the surviving program PID", || {
+            let text = view.0.lock().unwrap().text.clone();
+            text.split_once("pid=")?
+                .1
+                .split_once('.')?
+                .0
+                .parse::<i32>()
+                .ok()
+        });
+        let pid = Pid::from_raw(pid);
+        let _survivor = SurvivingProgram(pid, program_birth(pid));
+        drop((first, view));
+
+        // Startup connects the saved session but its tab waits behind Restore.
+        let second = App::start(&home);
+        assert_eq!(second.restore(), [id]);
+        let (foreground, foreground_view) = second.open("echo foreground; read answer");
+        foreground_view.wait("foreground");
+        home.signal(id, SIGKILL);
+        eventually("the loss in the unopened session", || {
+            second
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)?
+                .end
+                .filter(|end| end.lost)
+        });
+        let record = home.folder().join(format!("{}.json", id.hex()));
+        assert!(
+            record.exists(),
+            "consuming the loss must not dismiss the warning"
+        );
+        assert!(kill(pid, None).is_ok(), "the exact program still runs");
+        second
+            .runtime
+            .block_on(second.sessions.close_and_wait(foreground))
+            .unwrap();
+        drop((second, foreground_view));
+
+        for _ in 0..2 {
+            let unopened = App::start(&home);
+            unopened.restore();
+            let summary = unopened
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            assert!(unopened.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned())
+                }
+            )));
+            assert!(kill(pid, None).is_ok());
+        }
+
+        let last = App::start(&home);
+        last.restore();
+        let last = if close {
+            restart_after_unread_close(&home, last, id, &record, pid)
+        } else {
+            last
+        };
+        let warning = last.show(id);
+        warning.wait(&format!("still runs (process {pid})"));
+        eventually("confirmed warning dismissal", || {
+            (!record.exists()).then_some(())
+        });
+        if close {
+            last.runtime
+                .block_on(last.sessions.close_and_wait(id))
+                .unwrap();
+        }
+        assert!(
+            kill(pid, None).is_ok(),
+            "dismissal does not stop the surviving program"
+        );
+    }
+}
+
 /// The holder dies in front of the user.
 #[test]
 fn a_program_that_goes_on_is_told_while_the_app_runs() {
@@ -1378,7 +1599,10 @@ fn a_program_that_goes_on_is_told_while_the_app_runs() {
 struct Left {
     there: Arc<Breaking>,
     program: Result<Option<u32>, String>,
-    cleared: AtomicBool,
+    /// Whether its program can be ended.
+    ends: bool,
+    /// Whether the user was told of a program, once what is left goes.
+    cleared: Mutex<Option<bool>>,
 }
 
 impl HolderDial for Left {
@@ -1401,8 +1625,12 @@ impl HolderDial for Left {
         Box::pin(std::future::ready(self.program.clone()))
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
-        self.cleared.store(true, Ordering::Relaxed);
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(self.ends))
+    }
+
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+        *self.cleared.lock().unwrap() = Some(told);
         Box::pin(std::future::ready(()))
     }
 }
@@ -1476,36 +1704,187 @@ fn the_wish_to_end_a_session_is_noted_while_its_holder_is_silent() {
     });
 }
 
+/// Ends what it started, also where a test fails.
+struct Program(std::process::Child);
+
+impl Program {
+    /// One that leads a session of its own, as that of a holder does.
+    fn start() -> Self {
+        let script = "use POSIX; setsid() > 0 or die; print qq(up\\n); close STDOUT; sleep 120";
+        let mut command = std::process::Command::new("/usr/bin/perl");
+        command
+            .args(["-e", script])
+            .stdout(std::process::Stdio::piped());
+        let mut program = Self(command.spawn().unwrap());
+        let mut said = String::new();
+        let mut from = program.0.stdout.take().unwrap();
+        io::Read::read_to_string(&mut from, &mut said).unwrap();
+        assert_eq!(said, "up\n");
+        program
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A holder starts and is gone before the app reaches it. What it left says
+/// whether the app may open another shell in its place.
+#[test]
+fn no_shell_opens_beside_a_program_that_may_still_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    // The record of a session as the helper writes it, with its program.
+    let app = App::start(&home);
+    let (id, view) = app.open("echo up; read a");
+    view.wait("up");
+    let record = std::fs::read(home.folder().join(format!("{}.json", id.hex()))).unwrap();
+    app.sessions.close(id).unwrap();
+    eventually("its end", || app.kept().is_empty().then_some(()));
+    drop(app);
+    let mut program = Program::start();
+    let mut record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let fields = record.as_object_mut().unwrap();
+    fields.insert("holder".into(), 0.into());
+    fields.insert("pid".into(), program.0.id().into());
+    // The system did not say when it started, so nobody can tell that it is
+    // the program, and nobody may end it.
+    fields.remove("pid_start");
+    fields.remove("exit");
+    let undated = record.to_string();
+
+    // It starts a holder, ends it, and leaves `left` in its place.
+    let left = home.0.join("left");
+    let folder = home.folder();
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1" = hold ] || exec "{GUARD}" "$@"
+"{GUARD}" hold > "{home}/answer" || exit
+lock=$(ls "{folder}" | grep 'lock$')
+"{GUARD}" hold-stop --folder "{folder}" "${{lock%.lock}}" || exit
+[ ! -e "{left}" ] || cp "{left}" "{folder}/${{lock%.lock}}.json"
+cat "{home}/answer"
+"#,
+        home = home.0.display(),
+        folder = folder.display(),
+        left = left.display(),
+    );
+    let helper = home.0.join("helper");
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper: &'static str = helper.to_str().unwrap().to_owned().leak();
+
+    let older = |at: u128| folder.join(format!("{}.json", SessionId::new(at).hex()));
+    for (what, record, crowded) in [
+        ("nothing", None, false),
+        ("a record nobody can read", Some(""), false),
+        ("a program without its start", Some(undated.as_str()), false),
+        ("one that the list leaves out", Some(&undated), true),
+    ] {
+        let _ = std::fs::remove_file(&left);
+        if let Some(record) = record {
+            std::fs::write(&left, record).unwrap();
+        }
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::write(older(at), &undated).unwrap();
+        }
+        let app = App::with(launcher(&home.0, Some(helper), KEY));
+        let shell = LocalShell {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "echo up; read a".into()],
+            ..LocalShell::default()
+        };
+        let opened = app.try_open(shell);
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::remove_file(older(at)).unwrap();
+        }
+        let kept: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "json"))
+            .collect();
+        match opened {
+            Ok((_, view)) => {
+                assert_eq!((record, kept), (None, vec![]), "{what}");
+                view.wait("up");
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("may still run"), "{error}");
+                assert!(record.is_some(), "{what}: {error}");
+                assert_eq!(kept.len(), 1, "{what}: its record is not forgotten");
+                std::fs::remove_file(&kept[0]).unwrap();
+            }
+        }
+        assert!(program.0.try_wait().unwrap().is_none(), "{what}");
+    }
+}
+
 /// The next start of the app tells then.
 #[test]
-fn what_is_left_stays_while_nobody_can_tell_whether_its_program_runs() {
+fn what_is_left_of_a_lost_session_stays_until_the_user_was_told() {
     let home = Home::new();
     let app = App::start(&home);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for (program, kept) in [(Ok(None), false), (Err("no answer".to_owned()), true)] {
+    let unsure = || Err("no answer".to_owned());
+    let orphan = |pid: u32| Ok(Some(pid));
+    for (program, closed, ends, told) in [
+        (Ok(None), false, false, Some(false)),
+        (orphan(7), false, false, Some(true)),
+        (unsure(), false, false, Some(true)),
+        // The user closed its tab.
+        (Ok(None), true, false, Some(false)),
+        (orphan(7), true, false, Some(true)),
+        (unsure(), true, false, Some(true)),
+        // Whoever ended the program has cleared up.
+        (orphan(7), true, true, None),
+    ] {
+        let what = format!("{program:?}, closed: {closed}, ends: {ends}");
         let (id, view) = app.open("echo up; read a");
         view.wait("up");
         let there = Breaking::new(&home, id, usize::MAX);
         let dial = Arc::new(Left {
             there: Arc::clone(&there),
             program,
-            cleared: AtomicBool::new(false),
+            ends,
+            cleared: Mutex::default(),
         });
         runtime.block_on(async {
             let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
             let input = held.stream.input.clone();
             there.cut.store(true, Ordering::Relaxed);
-            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
-            loop {
-                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
-                if matches!(event.unwrap(), Some(TerminalEvent::Lost) | None) {
-                    break;
-                }
+            if closed {
+                held.stream.terminator.terminate();
             }
-            drop(held);
+            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
+            let last = loop {
+                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+                match event.unwrap() {
+                    Some(event @ (TerminalEvent::Lost | TerminalEvent::Closed)) => break event,
+                    Some(_) => {}
+                    None => panic!("{what}: nothing told the end"),
+                }
+            };
+            // The warning of one that goes on outlasts its tab.
+            let warned = told == Some(true);
+            let over = matches!(last, TerminalEvent::Closed);
+            assert_eq!(over, closed && !warned, "{what}");
+            let terminator = held.stream.terminator;
+            drop((held.stream.events, held.stream.input));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Whoever did not close its tab has to be told first.
+            let before = told.filter(|_| over);
+            assert_eq!(*dial.cleared.lock().unwrap(), before, "{what}");
+            terminator.told();
+            if let Some(cleanup) = terminator.recovery() {
+                cleanup.dismiss(SessionId::new(0)).await.unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
-        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept);
+        assert_eq!(*dial.cleared.lock().unwrap(), told, "{what}");
     }
 }
 
@@ -1536,7 +1915,9 @@ fn everything_can_be_asked_for_again_while_output_comes() {
                 TerminalEvent::Output(bytes) => {
                     text.extend_from_slice(&bytes);
                     outputs += 1;
-                    if outputs % 3 == 0 {
+                    // On a busy machine the output comes in few parts, and none
+                    // comes after the last to ask again.
+                    if outputs % 3 == 0 || text.ends_with(b"end\r\n") {
                         terminator.replay();
                     }
                 }
@@ -1752,6 +2133,9 @@ enum Paints {
     /// Nothing but the word that rows are missing.
     Missing,
     Output,
+    /// Output from where the ring now starts, past the end of the output
+    /// when the link was opened.
+    Past,
 }
 
 impl Endless {
@@ -1793,7 +2177,7 @@ impl Endless {
             mac: key.proof(Side::Holder, Role::Control, &greeting),
         };
         let attached = Frame::Attached(Attached {
-            resume: if what == Paints::Output {
+            resume: if matches!(what, Paints::Output | Paints::Past) {
                 Resume::Raw
             } else {
                 Resume::Fresh
@@ -1814,19 +2198,19 @@ impl Endless {
                 size: TerminalSize::default(),
                 started: 0,
                 full_access: false,
-                offset: u64::MAX,
+                offset: if what == Paints::Past { 10 } else { u64::MAX },
                 note: Vec::new(),
             }),
         });
         for frame in [ours, proof, info, attached] {
             let _ = stream.write_all(&frame.encode()).await;
         }
-        let mut offset = 0;
+        let mut offset = if what == Paints::Past { 100 } else { 0 };
         loop {
             let bytes = vec![b'x'; MAX_CHUNK];
             let last = false;
             let frame = match what {
-                Paints::Output => Frame::Data { offset, bytes },
+                Paints::Output | Paints::Past => Frame::Data { offset, bytes },
                 Paints::Rows => Frame::History {
                     last,
                     skipped: 0,
@@ -1904,4 +2288,362 @@ fn an_app_takes_only_as_much_as_a_holder_can_keep() {
             );
         }
     });
+}
+
+/// The ring moved past the output the link began at: no picture is coming,
+/// and it ends before the output that follows.
+#[test]
+fn a_raw_picture_ends_when_the_output_has_moved_past_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let given = Arc::new(AtomicUsize::new(0));
+        let dial = Arc::new(Endless {
+            given,
+            what: Paints::Past,
+        });
+        let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
+        let mut events = held.stream.events;
+        let mut painting = false;
+        loop {
+            match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
+                Some(TerminalEvent::Repaint(Repaint::Start { .. })) => painting = true,
+                Some(TerminalEvent::Repaint(Repaint::End { .. })) => painting = false,
+                Some(TerminalEvent::Output(_)) => break,
+                Some(TerminalEvent::Lost) | None => panic!("no output came"),
+                Some(_) => {}
+            }
+        }
+        assert!(!painting, "output came while the picture was still open");
+    });
+}
+
+/// A kept agent's status is there for the next app, after the output that
+/// said it is gone, and the query is answered once, by the holder (#1181).
+#[test]
+fn a_kept_agents_status_comes_back_with_its_screen() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let agent = SessionId::new(78);
+    let [typed, flood, flooded, clear] =
+        ["typed", "flood", "flooded", "clear"].map(|name| home.0.join(name));
+    let script = sh(&format!(
+        "stty raw -echo; exec 3<&0; cat <&3 > {typed} & \
+         printf '\\033]7501;?\\033\\\\'; \
+         printf '\\033]7501;state=blocked:app=codex:kind=permission\\033\\\\'; \
+         printf '\\033]7501;state=blocked:app=codex:kind=question:id=w\\033\\\\'; \
+         while [ ! -e {flood} ]; do sleep 0.02; done; \
+         head -c 3000000 /dev/zero | tr '\\0' x; echo > {flooded}; \
+         while [ ! -e {clear} ]; do sleep 0.02; done; \
+         printf '\\033]7501;state=clear\\033\\\\'; echo > {flooded}.cleared; sleep 600",
+        typed = typed.display(),
+        flood = flood.display(),
+        flooded = flooded.display(),
+        clear = clear.display(),
+    ));
+    let launcher = Arc::clone(&first.launcher);
+    let note = agent_note();
+    let size = TerminalSize::default();
+    let mut stream = first
+        .blocking(move || launcher.launch_kept(agent, &script, size, &note))
+        .unwrap();
+    let answer = tauminus_domain::osc_status::QUERY_ANSWER;
+    let answered = || std::fs::read(&typed).is_ok_and(|read| read == answer);
+    // The first app drains what comes, as a pane would.
+    first
+        .runtime
+        .spawn(async move { while stream.events.recv().await.is_some() {} });
+    eventually("the holder's answer", || answered().then_some(()));
+    drop(first);
+    std::fs::write(&flood, "").unwrap();
+    eventually("more output than the ring holds", || {
+        flooded.exists().then_some(())
+    });
+
+    let shown = |app: &App| {
+        let agents = Arc::new(AgentSessions::new(Arc::clone(&app.sessions), || {
+            HostTime(7)
+        }));
+        let screens = tauminus_agents::AgentScreens::new(
+            tauminus_agents::RuleBook::built_in(),
+            app.runtime.handle().clone(),
+        );
+        let (shells, launcher) = (app.shells.clone(), Arc::clone(&app.launcher));
+        let list = Arc::clone(&agents);
+        app.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, Some((&list, &screens)))
+        });
+        agents
+    };
+    let activity = |agents: &AgentSessions| {
+        agents
+            .rows()
+            .first()
+            .map(|row| (row.state.activity(), row.state.input_kind()))
+    };
+    let waiting = Some((Activity::NeedsInput, Some(InputKind::Question)));
+    let second = App::start(&home);
+    let agents = shown(&second);
+    eventually("the waiting child", || {
+        (activity(&agents) == waiting).then_some(())
+    });
+    assert_eq!(agents.rows()[0].state.result(), None);
+    drop((agents, second));
+
+    // Cleared with nobody there: the next app does not bring it back.
+    std::fs::write(&clear, "").unwrap();
+    let cleared = home.0.join("flooded.cleared");
+    eventually("the clear", || cleared.exists().then_some(()));
+    let third = App::start(&home);
+    let agents = shown(&third);
+    let view = third.show(agent);
+    view.wait("xxx");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ne!(
+        activity(&agents).map(|one| one.0),
+        Some(Activity::NeedsInput)
+    );
+    assert!(answered(), "no second answer");
+}
+
+/// A link that breaks for longer than the holder keeps output: the picture it
+/// comes back with gives no status twice, and a `clear` sent meanwhile is
+/// not undone (#1181).
+#[test]
+fn a_reconnect_gives_no_status_twice_and_undoes_no_clear() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let [first, clear] = ["first", "clear"].map(|name| home.0.join(name));
+    // Each flood is more than the holder keeps of the raw output.
+    let (id, view) = app.open(&format!(
+        "printf '\\033]7501;state=done:app=codex\\033\\\\'; \
+         printf '\\033]7501;state=blocked:app=codex:id=w\\033\\\\'; echo ready; \
+         while [ ! -e {first} ]; do echo tick; sleep 0.05; done; \
+         head -c 3000000 /dev/zero | tr '\\0' x; echo > {first}.done; \
+         while [ ! -e {clear} ]; do echo tick; sleep 0.05; done; \
+         printf '\\033]7501;state=clear\\033\\\\'; \
+         head -c 3000000 /dev/zero | tr '\\0' x; echo > {clear}.done; \
+         while :; do echo tick; sleep 0.05; done",
+        first = first.display(),
+        clear = clear.display(),
+    ));
+    view.wait("ready");
+    drop(app);
+
+    let next = App::start(&home);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let held = next
+        .runtime
+        .block_on(attach(dial.clone(), session_of(id)))
+        .unwrap();
+    let _in_runtime = next.runtime.enter();
+    let slot = next.sessions.reserve().unwrap();
+    let meta = tauminus_domain::SessionMeta::local();
+    let shown = next.sessions.attach_kept(slot, held.stream, meta, None);
+    let status = next.sessions.status(shown).unwrap();
+    let changes = || -> Vec<StatusState> {
+        let changes = status.records().drain().into_iter();
+        changes
+            .map(|change| match change {
+                StatusChange::Report { report, .. } => report.state,
+                StatusChange::Gap => panic!("gap"),
+                StatusChange::StillWorking { .. } => StatusState::Working,
+            })
+            .collect()
+    };
+    let effective = || status.records().effective();
+    let waiting = Some(StatusState::Blocked(None));
+    eventually("the picture", || (effective() == waiting).then_some(()));
+    assert_eq!(changes(), [StatusState::Blocked(None)]);
+
+    // The program goes on while the link is down.
+    let away = |go: &Path| {
+        let tries = dial.dials.load(Ordering::Relaxed);
+        dial.cut.store(true, Ordering::Relaxed);
+        eventually("the break", || {
+            (dial.dials.load(Ordering::Relaxed) > tries).then_some(())
+        });
+        std::fs::write(go, "").unwrap();
+        let done = go.with_extension("done");
+        eventually("the flood", || done.exists().then_some(()));
+        let had = next.sessions.received(shown).unwrap();
+        dial.cut.store(false, Ordering::Relaxed);
+        // Live output follows the picture.
+        eventually("the way back", || {
+            (next.sessions.received(shown).unwrap() > had).then_some(())
+        });
+    };
+    away(&first);
+    assert_eq!(changes(), [], "the same picture");
+    assert_eq!(effective(), waiting);
+    away(&clear);
+    assert_eq!(changes(), [StatusState::Clear]);
+    assert_eq!(effective(), None);
+}
+
+#[cfg(target_os = "linux")]
+fn gated_survivor_launcher(
+    home: &Home,
+    check: u32,
+    accepts_stop: bool,
+) -> (HeldPtyLauncher, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let controls = home.0.join("lookup-control");
+    std::fs::create_dir(&controls).unwrap();
+    let wrapper = home.0.join("guard-wrapper");
+    // Paths are quoted as shell arguments, including possible apostrophes.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+    control={control}
+    guard={guard}
+    case "$1" in
+    hold-stop)
+        printf 'stop\n' >> "$control/effects"
+        {stop}
+        ;;
+    hold-forget) printf 'forget\n' >> "$control/effects" ;;
+    hold-list)
+        if [ -f "$control/armed" ]; then
+            n=1
+            while ! mkdir "$control/list-$n" 2>/dev/null; do n=$((n+1)); done
+            if [ "$n" = "{check}" ]; then
+                : > "$control/entered"
+                # Bounded failure escape, never a synchronization assumption.
+                tries=0
+                while [ ! -f "$control/release" ]; do
+                    tries=$((tries+1))
+                    [ "$tries" -lt 2000 ] || exit 91
+                    sleep .01
+                done
+            fi
+        fi
+        ;;
+    esac
+    exec "$guard" "$@"
+    "#,
+        control = quote(controls.to_str().unwrap()),
+        guard = quote(GUARD),
+        stop = if accepts_stop { "exit 0" } else { "exit 1" },
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = wrapper.clone();
+    let launcher = HeldPtyLauncher::new(
+        IntegratedPtyLauncher::new(ShellIntegration::new(home.0.join("integration"))),
+        &home.0,
+        Arc::new(move || Some(helper.clone())),
+        Arc::new(|| Ok(Secret::from_bytes(KEY))),
+        Arc::new(|_| Launch::HISTORY),
+    )
+    .unwrap();
+    (launcher, controls)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_join_of_a_real_survivor_lookup_does_not_dispatch_cleanup() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    for check in [1, 2] {
+        for accepts_stop in [false, true] {
+            let home = Home::new();
+            let (launcher, controls) = gated_survivor_launcher(&home, check, accepts_stop);
+            let app = App::with(launcher);
+            let (id, view) =
+                app.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep .1; done 2>/dev/null");
+            let pid = eventually("survivor PID", || {
+                let text = view.0.lock().unwrap().text.clone();
+                text.split_once("pid=")?
+                    .1
+                    .split_once('.')?
+                    .0
+                    .parse::<i32>()
+                    .ok()
+            });
+            let pid = Pid::from_raw(pid);
+            let _program = SurvivingProgram(pid, program_birth(pid));
+            let record = home.folder().join(format!("{}.json", id.hex()));
+            std::fs::write(controls.join("armed"), b"").unwrap();
+            home.signal(id, SIGKILL);
+            eventually("gated survivor lookup", || {
+                controls.join("entered").exists().then_some(())
+            });
+
+            app.runtime.block_on(async {
+                let mut automatic = Box::pin(app.sessions.close_preserving_recovery(id));
+                let mut explicit = Box::pin(app.sessions.close_and_wait(id));
+                // Each future must execute its registration/takeover before release.
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(!controls.join("effects").exists());
+                std::fs::write(controls.join("release"), b"").unwrap();
+                let (automatic, explicit) = tokio::join!(automatic, explicit);
+                automatic.unwrap();
+                assert!(
+                    !controls.join("effects").exists(),
+                    "cleanup before acknowledgement: {}",
+                    std::fs::read_to_string(controls.join("effects")).unwrap_or_default()
+                );
+                assert!(matches!(
+                    explicit,
+                    Err(tauminus_app::SessionError::RecoveryKept)
+                ));
+            });
+            assert!(
+                !controls.join("effects").exists(),
+                "check {check}, accepts {accepts_stop}"
+            );
+            assert!(record.exists());
+            assert!(kill(pid, None).is_ok());
+            assert!(app.sessions.list().iter().all(|one| one.id != id));
+            drop((app, view));
+
+            // Restart uses the real helper, without gates or synthetic stop behavior.
+            let restarted = App::start(&home);
+            restarted.restore();
+            assert!(restarted.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned()),
+                }
+            )));
+            let summary = restarted
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            // show_numbered performs checked display confirmation, not merely told().
+            let shown = restarted.show(id);
+            shown.wait(&format!("still runs (process {})", pid.as_raw()));
+            restarted
+                .runtime
+                .block_on(restarted.sessions.close_and_wait(id))
+                .unwrap();
+            eventually("confirmed record removal", || {
+                (!record.exists()).then_some(())
+            });
+            assert!(
+                kill(pid, None).is_ok(),
+                "informed forget must not kill the survivor"
+            );
+            drop((shown, restarted));
+            let final_app = App::start(&home);
+            final_app.restore();
+            assert!(final_app.sessions.list().iter().all(|one| one.id != id));
+        }
+    }
 }

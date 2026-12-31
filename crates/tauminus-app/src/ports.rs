@@ -95,6 +95,7 @@ enum WriteCheck {
     Prompt {
         check: std::sync::Mutex<Option<BeginWrite>>,
         report: std::sync::Mutex<Option<ReportWrite>>,
+        wait_since: Option<tokio::time::Instant>,
     },
     Controller(ControllerWrite),
 }
@@ -225,8 +226,6 @@ impl InputDelivery {
         complete: Option<ReportComplete>,
     ) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        // A conditional write never queues behind another write of its
-        // session: it is refused as busy instead.
         if check.is_some() {
             pending
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -234,11 +233,28 @@ impl InputDelivery {
         } else {
             pending.fetch_add(1, Ordering::AcqRel);
         }
-        let check = check.map(|(check, report)| WriteCheck::Prompt {
+        let check = check.map(|check| Self::prompt(check, Some(tokio::time::Instant::now())));
+        Some(Self::new(pending, check, complete))
+    }
+
+    /// A cancel can queue behind desktop input and must still block a change of control.
+    pub(crate) fn at_once(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        check: (BeginWrite, ReportWrite),
+    ) -> Self {
+        pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self::new(pending, Some(Self::prompt(check, None)), None)
+    }
+
+    fn prompt(
+        (check, report): (BeginWrite, ReportWrite),
+        wait_since: Option<tokio::time::Instant>,
+    ) -> WriteCheck {
+        WriteCheck::Prompt {
             check: std::sync::Mutex::new(Some(check)),
             report: std::sync::Mutex::new(Some(report)),
-        });
-        Some(Self::new(pending, check, complete))
+            wait_since,
+        }
     }
 
     fn new(
@@ -266,6 +282,20 @@ impl InputDelivery {
             .decision
             .as_ref()
             .is_some_and(|decision| matches!(decision.check, WriteCheck::Prompt { .. }))
+    }
+
+    /// Time in the input queue already counts against the handoff deadline.
+    pub(crate) fn wait_since(&self) -> Option<tokio::time::Instant> {
+        match &self.0.decision.as_ref()?.check {
+            WriteCheck::Prompt { wait_since, .. } => *wait_since,
+            WriteCheck::Controller(_) => None,
+        }
+    }
+
+    /// Whether it is decided on what the screen shows, so a holder's link
+    /// decides it once the session took the output the link had read.
+    pub fn waits_for_output(&self) -> bool {
+        self.wait_since().is_some()
     }
 
     /// Includes a live session or device grant that a queued operation can lose.
@@ -619,6 +649,9 @@ pub enum TerminalEvent {
     /// exit report (an SSH channel) sends this only for a report the server made.
     Exited {
         code: Option<u32>,
+        /// The signal that ended the program, where the stream knows its
+        /// number (a held session's holder says it). `None` says nothing.
+        signal: Option<i32>,
     },
     /// The stream ended with no exit report from the remote side: this side closed the
     /// channel, or the server closed it without an exit status or signal. The program may
@@ -701,6 +734,16 @@ impl ForegroundAgent {
     }
 }
 
+/// Durable evidence that an ended session still needs to show or dismiss.
+pub trait SessionRecovery: Send + Sync + 'static {
+    /// Plain warning text, separate from any older terminal output.
+    fn warning(&self) -> Option<&str> {
+        None
+    }
+    /// Remove the record only once its durable removal is confirmed.
+    fn dismiss(&self, id: tauminus_domain::SessionId) -> BoxFuture<'_, Result<(), String>>;
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -708,8 +751,30 @@ impl ForegroundAgent {
 /// on the process or channel directly, and both methods must be idempotent and
 /// safe to call after the stream has ended.
 pub trait Terminator: Send + Sync + 'static {
+    /// A holder lost while this stream was connected can leave a live orphan.
+    /// Consuming its stream is not evidence that anybody read its warning.
+    fn recovery(&self) -> Option<Arc<dyn SessionRecovery>> {
+        None
+    }
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
+
+    /// Latches automatic-close preservation before the pump can request an end.
+    /// This only records intent; it must not stop the stream. Once set, a later
+    /// explicit close cannot revoke the evidence of the pending lookup.
+    fn preserve_recovery(&self) {}
+
+    /// Whether the stream is lost and a check for a surviving program still
+    /// runs. A close waits for that outcome past its grace.
+    fn checking_survivor(&self) -> bool {
+        false
+    }
+
+    /// Ends the session for an automatic close, which must not end a surviving
+    /// program or dismiss an unread recovery warning when `preserve_recovery`.
+    fn close(&self, _preserve_recovery: bool) {
+        self.terminate();
+    }
 
     /// Ends the remote side forcibly, for when `terminate` was ignored.
     fn kill(&self) {
@@ -746,6 +811,20 @@ pub trait Terminator: Send + Sync + 'static {
     /// Has its keeper paint the session again from the start, scrollback
     /// included, for a view that has none of it.
     fn replay(&self) {}
+
+    /// The tab of a session that was lost is closed, or it ended otherwise.
+    /// Until then what tells of the loss stays for the next start of the app: a
+    /// view that was given it may be in a tab that nobody looks at.
+    fn told(&self) {}
+
+    /// Whether the stream gave the session a picture, or what a new link
+    /// brought first, that the session has not taken yet.
+    fn unpainted(&self) -> bool {
+        false
+    }
+
+    /// The session took one more event of the stream, and acted on it.
+    fn taken(&self) {}
 
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.
@@ -1164,6 +1243,8 @@ pub trait PtyLauncher: Send + Sync + 'static {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct HeldNote {
+    /// This shell has no usable process probe; retain report-only tracking on reattach.
+    pub reports_only: bool,
     /// The agent CLI it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<HeldAgent>,
@@ -1200,17 +1281,28 @@ pub enum KeptState {
     Ended { code: Option<u32> },
     /// Nothing says how it ended. `restarted`: the computer started again.
     Lost { restarted: bool },
-    /// What held it is gone, and its program goes on without a terminal.
+    /// Its record could not be read, so its program may still run.
+    Unreadable,
+    /// What held it is gone, and its program goes on without a terminal. It may
+    /// have ended when no process is named.
     Orphaned { pid: Option<u32> },
     /// Something holds it and does not answer. It may still run.
     Unreachable,
 }
+
+/// Runs once the user knows how a session ended.
+pub type Told = Box<dyn FnOnce() + Send>;
 
 /// Finds the shells [`PtyLauncher::launch_kept`] started. Every call blocks.
 pub trait KeptShells: Send + Sync + 'static {
     /// # Errors
     /// The reason, for the log, when nobody can tell which there are.
     fn list(&self) -> Result<Vec<KeptSession>, String>;
+
+    /// The discovered sessions and whether absence from the list is conclusive.
+    fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+        self.list().map(|sessions| (sessions, true))
+    }
 
     /// Goes on with one: its note, the size of its screen and its stream.
     ///
@@ -1223,6 +1315,12 @@ pub trait KeptShells: Send + Sync + 'static {
 
     /// Drops what is left of one that is over and known to be.
     fn forget(&self, id: tauminus_domain::SessionId);
+
+    /// Dismisses a record only after durable cleanup has been confirmed.
+    fn forget_confirmed(&self, id: tauminus_domain::SessionId) -> Result<(), String> {
+        self.forget(id);
+        Ok(())
+    }
 
     /// The colours of the terminals from now on, also of those that run.
     fn set_looks(&self, looks: &crate::held::Looks);
@@ -1275,6 +1373,10 @@ pub trait OutputSink: Send + Sync + 'static {
     fn send_lost(&self) {
         self.send_exit(None);
     }
+    /// The connected holder left a durable orphan warning in this view.
+    fn send_recovery_lost(&self, _warning: &str) {
+        self.send_lost();
+    }
     /// Apply only after parsing preceding bytes, before the following bytes.
     fn send_grid(&self, _size: TerminalSize) {}
     /// The screen after the first `at` bytes of output, to draw in place of
@@ -1307,6 +1409,10 @@ pub trait OutputSink: Send + Sync + 'static {
 pub trait StreamFollower: Send + Sync + 'static {
     /// `lost`: the connection went; what ran may still run on its host.
     fn ended(&self, lost: bool);
+    /// The program ended by itself with a status that is not 0 or by a
+    /// signal, before [`Self::ended`]: no close was asked for and no
+    /// connection was lost.
+    fn failed(&self, _cause: tauminus_domain::agent_status::ExitCause) {}
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and
@@ -1770,7 +1876,7 @@ impl ExecChannelStream {
             while let Some(event) = events.recv().await {
                 let event = match event {
                     TerminalEvent::Output(bytes) => ExecEvent::Stdout(bytes),
-                    TerminalEvent::Exited { code } => ExecEvent::Exited { code },
+                    TerminalEvent::Exited { code, .. } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
                     TerminalEvent::Resized(_)
@@ -2101,11 +2207,43 @@ pub trait TelnetConnector: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
 }
 
+/// Why a screen reader decides nothing for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderHold {
+    /// The shell came back to its prompt and no read has found the run in
+    /// front since.
+    Prompt = 1,
+    /// A holder is painting the screen anew, and the picture is not whole.
+    Repaint = 2,
+}
+
 /// Hears a session's output as the view gets it, and its size changes; for
 /// recording. Called on the session's pump: it must never wait.
 pub trait OutputTap: Send + Sync + 'static {
     fn output(&self, bytes: &[u8]);
     fn resize(&self, size: TerminalSize);
+    /// OSC 7501 changes from a repaint or pending at agent registration.
+    /// Called by the pump, between batches. It must never wait.
+    fn reported(&self) {}
+    /// A holder drew another screen than the one here. Told to a screen reader
+    /// alone, which is no tap and so does not hear [`Self::repaint`]; its
+    /// [`ReaderHold::Repaint`] stays on. Called on the pump: it must never
+    /// wait.
+    fn repainted(&self) {}
+    /// A screen reader decides nothing while one of its holds is on: it goes
+    /// on drawing what it hears, and its waits keep their start. At the end
+    /// of the last one it draws what is queued before any wait counts. Told
+    /// to a screen reader alone. It must never wait.
+    fn hold(&self, _why: ReaderHold, _held: bool) {}
+    /// A picture of a screen the app did not have, every part from `Start`
+    /// to `End` in order. `End` comes once the records took the picture's
+    /// reports and before [`Self::reported`] says so. Called by the pump. It
+    /// must never wait.
+    fn repaint(&self, _paint: &Repaint) {}
+    /// The tap could not be given the screen it came to: what the screen
+    /// shows is unknown, as after lost output. Called by the pump. It must
+    /// never wait.
+    fn missed(&self) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }
@@ -2163,7 +2301,8 @@ pub trait OutputFileStore: Send + Sync + 'static {
 /// into evidence (ADR 0037): screen rules, and OSC 7501, OSC 9, OSC 777 and
 /// BEL from the same bytes.
 pub trait ScreenModel: Send + Sync + 'static {
-    /// Starts watching one pane of `agent` on `host`, `size` large. The tap
+    /// Starts watching one pane of `agent` on `host`, `size` large, whose
+    /// session keeps its OSC 7501 reports in `status`. The tap
     /// goes on the pane's session as [`crate::TapKind::Agent`]. Signals
     /// arrive on `signals` until the tap ends, the last handle to the tap
     /// is dropped, or the receiver is dropped.
@@ -2175,8 +2314,38 @@ pub trait ScreenModel: Send + Sync + 'static {
         agent: &str,
         size: TerminalSize,
         signals: mpsc::Sender<PaneSignal>,
+        status: Arc<crate::pane_status::PaneStatus>,
+    ) -> Arc<dyn OutputTap>;
+
+    /// Starts reading the screen of a CLI typed by hand (ADR 0051), from
+    /// `from`, which may be larger than what the tap queues. Its signals are
+    /// screen evidence and gaps alone: the session's records keep the reports,
+    /// and none in `from` is read.
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
     ) -> Arc<dyn OutputTap>;
 }
+
+/// The screen of a session after its output so far, for a reader to start
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCheckpoint {
+    pub size: TerminalSize,
+    /// Draws the screen on a blank terminal, the parser's state included.
+    pub contents: Vec<u8>,
+    /// The title the running command set; empty when none.
+    pub title: String,
+    /// Its last `OSC 9;4` report, such as `4;0;`; empty when none.
+    pub progress: String,
+}
+
+/// Makes a reader's tap from the checkpoint it starts at. Called on the
+/// session's pump: it must never wait.
+pub type MakeReader = Box<dyn FnOnce(ScreenCheckpoint) -> Arc<dyn OutputTap> + Send>;
 
 /// What the screen model of one pane reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2197,16 +2366,28 @@ pub enum PaneSignal {
     /// until the program redraws its whole screen; the state should be
     /// marked with a gap in the screen source.
     Gap,
+    /// OSC 7501 changes were dropped before the next one: the state should
+    /// be marked with a gap in that source.
+    ReportsLost,
+    /// The screen was read again after a [`PaneSignal::Gap`] and no rule
+    /// matched: the screen source's gap ends.
+    Redrawn,
+    /// The program said `working` again. It changes nothing that shows; its
+    /// evidence answers a question a hook still holds.
+    StillWorking(Evidence),
+    /// `true`: the signals up to `Restore(false)` are what the restore of a
+    /// terminal from before this run of the app showed. They change the row
+    /// and are old news, which no notice tells.
+    Restore(bool),
 }
 
-/// The screen rule that matched, and the set it came from.
+/// The screen rule that matched, and the set it came from. Never any text
+/// of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleRef {
     pub agent: String,
-    pub version: u32,
+    pub version: String,
     pub rule: String,
-    /// Only the matched text, with controls removed and at most 512 characters.
-    pub evidence: String,
     /// The set is the host's override, not the built-in or updated one.
     pub overridden: bool,
 }
@@ -3280,10 +3461,42 @@ pub enum CopyPublication {
     Interactive(Option<crate::FileVersion>),
 }
 
+/// App-private ownership receipts for temporary file-move markers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpMoveMarkers {
+    pub state: std::path::PathBuf,
+    pub host: String,
+    pub login: String,
+}
+
+impl SftpMoveMarkers {
+    #[must_use]
+    pub fn for_upload(job: &Upload) -> Self {
+        Self {
+            state: job.state.clone(),
+            host: job.host.clone(),
+            login: job.destination_login.clone().unwrap_or_default(),
+        }
+    }
+
+    #[must_use]
+    pub fn for_copy(job: &HostCopy) -> Self {
+        Self {
+            state: job.state.clone(),
+            host: job.to_host.clone(),
+            login: job.to_login.clone(),
+        }
+    }
+}
+
 /// Files on one server, over the SFTP subsystem of a connection.
 pub trait SftpPort: Send + Sync + 'static {
     /// Whether this destination directory supports the capture and restore used for Replace.
-    fn replacement_supported<'a>(&'a self, _parent: &'a str) -> BoxFuture<'a, bool> {
+    fn replacement_supported<'a>(
+        &'a self,
+        _parent: &'a str,
+        _markers: Option<&'a SftpMoveMarkers>,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
     }
 

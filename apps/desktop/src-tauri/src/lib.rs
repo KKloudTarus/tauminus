@@ -52,6 +52,7 @@ mod serial;
 mod settings;
 mod snippets;
 mod ssh;
+mod state_notice;
 mod sync;
 mod telnet;
 mod triggers;
@@ -86,7 +87,7 @@ macro_rules! registered_commands {
     ($registry:ident) => {
         $registry![
             commands::session_open::<tauri::Wry>,
-            commands::local_shells,
+            commands::local_shells::<tauri::Wry>,
             device_view::device_view_list,
             device_view::device_view_capture,
             preflight::preflight_run,
@@ -189,6 +190,7 @@ macro_rules! registered_commands {
             observed_agents::observed_agents_release,
             observed_agents::observed_agents_capability,
             observed_agents::observed_agents_detector,
+            observed_agents::observed_agent_seen,
             agents::agent_cancel,
             agents::agent_answer,
             agents::agent_gate_input,
@@ -198,6 +200,7 @@ macro_rules! registered_commands {
             agents::agent_input_changed,
             agents::agent_seen,
             notices::agents::agent_notice_pane,
+            lifecycle::app_agent_notice_done,
             notices::agents::agent_notice_mute,
             guard::guard_helper_status,
             guard::guard_helper_login,
@@ -221,6 +224,9 @@ macro_rules! registered_commands {
             layout::layout_save_inspector,
             recents::recent_projects,
             recents::recent_project_note,
+            state_notice::state_notice,
+            state_notice::state_notice_dismiss,
+            state_notice::state_start_empty,
             triggers::trigger_defaults_save,
             triggers::trigger_pattern_check,
             triggers::trigger_prepare,
@@ -532,14 +538,16 @@ fn manage_libraries<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pa
 /// reported. The book still opens when only `state.db` fails: shared settings
 /// work and device settings read their defaults (ADR 0042).
 fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
-    let (store, notice) = match tauminus_store::state::SqliteStateStore::open(config_dir) {
-        Ok(opened) => (
-            Ok(Arc::new(opened.store) as Arc<dyn tauminus_app::state::StateStore>),
-            opened.notice,
-        ),
+    let opened = tauminus_store::state::SqliteStateStore::open(config_dir);
+    app.manage(state_notice::StateRecovery::new(
+        config_dir,
+        opened.as_ref().err(),
+    ));
+    let store = match opened {
+        Ok(opened) => Ok(Arc::new(opened.store) as Arc<dyn tauminus_app::state::StateStore>),
         Err(error) => {
             tracing::error!(%error, "state.db unavailable");
-            (Err(error.to_string()), None)
+            Err(error.to_string())
         }
     };
     let shared = Arc::new(tauminus_store::JsonSettingsStore::new(
@@ -553,7 +561,7 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
         ))) as Arc<dyn tauminus_app::preflight::InventoryStore>
     });
     app.manage(preflight::InventoryCache(inventories));
-    app.manage(settings::StateDb { store, notice });
+    app.manage(settings::StateDb { store });
     let opened = tauri::async_runtime::block_on(async {
         match device {
             Ok(state) => tauminus_app::settings::SettingsBook::open(registry, shared, state).await,
@@ -991,8 +999,9 @@ fn manage_agents<R: tauri::Runtime>(
     // and the producer then stays off rather than feed a hub nobody reads.
     // Both happen in setup, before any session attaches: also before those of
     // the last run are looked for, since a pane is observed from its attach on.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::with_clock(
         observed_agents::OBSERVER_MODE,
+        agents::now,
     ));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
         let probe = tauminus_pty::local_probe();
@@ -1000,7 +1009,7 @@ fn manage_agents<R: tauri::Runtime>(
         let probe = app
             .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
             .map_or(probe, |injected| Arc::clone(&injected));
-        observed_agents::start_observer(sessions, &hub, probe);
+        observed_agents::start_observer(sessions, &hub, probe, screens.clone());
     }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),
@@ -1040,10 +1049,59 @@ fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
     app.manage(machines);
 }
 
+/// Stages updates in the local data folder and applies one that waited for
+/// the app to start.
+fn apply_postponed_update<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    local_data_dir: &std::path::Path,
+) {
+    let update_staging = local_data_dir.join("updates");
+    let updates = app.state::<update::Updates>();
+    updates.set_staging_dir(update_staging.clone());
+    let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+}
+
+/// Where the console host lies in the app's resources, as the Windows bundle
+/// and the repository have it.
+#[cfg(windows)]
+pub(crate) const CONSOLE_HOST: &str = "console-host";
+
+/// On Windows, local terminals run in the console host shipped with the app;
+/// `tauminus_pty` logs why when the one built into Windows stays. Other systems
+/// have nothing to pick.
+fn use_console_host<R: tauri::Runtime>(app: &tauri::App<R>) {
+    #[cfg(windows)]
+    match app.path().resource_dir() {
+        Ok(resources) => {
+            let _ = tauminus_pty::use_shipped_console_host(
+                &resources.join(CONSOLE_HOST),
+                tauminus_guard::console_host::MANIFEST,
+            );
+        }
+        Err(error) => tracing::warn!(%error, "terminals use the console host built into Windows"),
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
+/// Every test of this crate that opens a terminal picks the shipped console
+/// host first, from the repository.
+#[cfg(all(test, windows))]
+pub(crate) fn use_console_host_in_tests() {
+    static PICKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    PICKED.get_or_init(|| {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CONSOLE_HOST);
+        tauminus_pty::use_shipped_console_host(&folder, tauminus_guard::console_host::MANIFEST)
+            .expect("the shipped console host is used");
+    });
+}
+
 /// Builds every adapter and use case and hands them to Tauri as state. The
 /// app and the IPC tests share it, so a command never asks for state the
 /// app does not manage.
 pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
+    #[cfg(all(test, windows))]
+    use_console_host_in_tests();
     app.manage(paths.clone());
     let Paths {
         config_dir,
@@ -1068,6 +1126,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(windows_shells::WindowsShells::new(Arc::new(
         NativeShellFinder,
     )));
+    app.manage(commands::WslShells(Arc::new(tauminus_pty::wsl::installed)));
     let (shells, kept) = held::local_shells(app, &local_data_dir, home.as_deref(), &sessions);
     app.manage(shells);
     app.manage(kept);
@@ -1425,6 +1484,8 @@ fn raise_file_limit() -> nix::Result<()> {
 }
 
 fn init_process() {
+    #[cfg(target_os = "macos")]
+    notices::mac::watch_launch();
     init_logging();
     #[cfg(unix)]
     if let Err(error) = raise_file_limit() {
@@ -1488,10 +1549,9 @@ pub fn run() -> anyhow::Result<()> {
             // Only now: a page is what reaches the app's state, so a launch
             // refused above has none.
             open_main_window(app)?;
-            let update_staging = paths.local_data_dir.join("updates");
-            let updates = app.state::<update::Updates>();
-            updates.set_staging_dir(update_staging.clone());
-            let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+            apply_postponed_update(app, &paths.local_data_dir);
+            // Before the first terminal, which `install` makes possible.
+            use_console_host(app);
             install(app, paths);
             lifecycle::setup_tray(app);
             notices::agents::listen(app.handle())?;
@@ -1500,8 +1560,7 @@ pub fn run() -> anyhow::Result<()> {
             let notifier = app.handle().clone();
             app.state::<notices::Notices>()
                 .set_show(Box::new(move |title, body, sound| {
-                    notices::activity::native(&notifier, &title, &body, sound)
-                        .show()
+                    notices::activity::show(&notifier, &title, &body, sound, None)
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {
@@ -1546,20 +1605,7 @@ pub fn run() -> anyhow::Result<()> {
         // next page to attach to.
         .on_page_load(|webview, payload| {
             if ends_page(webview.label(), payload.event() == PageLoadEvent::Started) {
-                // The main page's tabs are gone with it, and their previews.
-                let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
-                // First, so an open that is still resolving registers nothing.
-                previews.page_reloaded();
-                webview
-                    .state::<files::grants::TransferGrants>()
-                    .page_reloaded();
-                tauri::async_runtime::spawn(async move { previews.close_retired().await });
-                webview
-                    .state::<Arc<host_links::SavedLinks>>()
-                    .clear_streams();
-                webview.state::<agents::AgentsState>().clear_streams();
-                observed_agents::page_reloaded(webview);
-                host_opens::page_reloaded(webview);
+                page_reloaded(webview);
             }
         });
     let context = tauri::generate_context!();
@@ -1640,6 +1686,25 @@ fn apply_bench_browser_args(
             window.additional_browser_args = Some(args.clone());
         }
     }
+}
+
+/// Lets go of what the main webview's last page held, as another starts.
+fn page_reloaded<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    // The main page's tabs are gone with it, and their previews.
+    let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
+    // First, so an open that is still resolving registers nothing.
+    previews.page_reloaded();
+    webview.state::<lifecycle::LifecycleState>().page_reloaded();
+    webview
+        .state::<files::grants::TransferGrants>()
+        .page_reloaded();
+    tauri::async_runtime::spawn(async move { previews.close_retired().await });
+    webview
+        .state::<Arc<host_links::SavedLinks>>()
+        .clear_streams();
+    webview.state::<agents::AgentsState>().clear_streams();
+    observed_agents::page_reloaded(webview);
+    host_opens::page_reloaded(webview);
 }
 
 /// Whether a page load ends every terminal view and prompt: only the

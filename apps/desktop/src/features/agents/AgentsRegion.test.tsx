@@ -141,10 +141,10 @@ describe("AgentsRegion", () => {
     await show(app);
     const heading = region().getByRole("heading", { level: 2 });
     const disclosure = heading.getByRole("button", { name: "Agents" });
-    const badge = heading.getByRole("img", { name: "1 needs input" });
+    const badge = heading.getByRole("img", { name: "1 needs attention" });
     await expect.element(disclosure).toBeVisible();
-    await expect.element(disclosure).toHaveAccessibleDescription(/1 needs input/u);
-    await userEvent.hover(region().getByRole("heading", { name: "Need attention (1)" }));
+    await expect.element(disclosure).toHaveAccessibleDescription(/1 needs attention/u);
+    await userEvent.hover(region().getByRole("heading", { name: "Needs input (1)" }));
     expect(getComputedStyle(badge.element()).opacity).toBe("0");
     disclosure.element().focus();
     expect(getComputedStyle(badge.element()).opacity).toBe("1");
@@ -162,7 +162,7 @@ describe("AgentsRegion", () => {
       .getByRole("heading", { level: 3 })
       .elements()
       .map((el) => el.textContent);
-    expect(groups).toEqual(["Need attention (1)", "In progress (1)"]);
+    expect(groups).toEqual(["Needs input (1)", "Working (1)"]);
     const toggle = region().getByRole("button", { name: "Group agents by host" });
     const sessions = Array.from(region().element().querySelectorAll("[data-flyout-row]"));
     await toggle.click();
@@ -178,9 +178,7 @@ describe("AgentsRegion", () => {
     }
     await userEvent.keyboard("{Enter}");
     await expect.element(toggle).toBeVisible();
-    await expect
-      .element(region().getByRole("heading", { name: "Need attention (1)" }))
-      .toBeVisible();
+    await expect.element(region().getByRole("heading", { name: "Needs input (1)" })).toBeVisible();
   });
 
   it("keeps the desktop group and row order on the phone and shows the status word for both pointers", async () => {
@@ -194,9 +192,10 @@ describe("AgentsRegion", () => {
       executable: null,
     };
     const working = agents.openPlain(request);
-    const completed = agents.openPlain(request);
-    const waiting = agents.openPlain(request);
-    const starting = agents.openPlain(request);
+    // With no pane a row is named for its CLI, so each takes its own.
+    const completed = agents.openPlain({ ...request, cli: "opencode" });
+    const waiting = agents.openPlain({ ...request, cli: "claude-code" });
+    agents.openPlain({ ...request, cli: "gemini-cli" });
     agents.report(working, { activity: "working" });
     agents.report(completed, { activity: "idle", result: "completed", unseen: true });
     agents.report(waiting, { activity: "needsInput", inputKind: "permission" });
@@ -206,18 +205,16 @@ describe("AgentsRegion", () => {
     try {
       await page.viewport(1200, 760);
       await render(<Root shell={app} />);
-      await expect.element(region().getByRole("heading", { name: "Completed (1)" })).toBeVisible();
+      await expect.element(region().getByRole("heading", { name: "Done (1)" })).toBeVisible();
       const desktop = visibleGroups(region().element());
       expect(desktop.map((group) => group.heading)).toEqual([
-        "Need attention (1)",
-        "In progress (2)",
-        "Completed (1)",
+        "Needs input (1)",
+        "Done (1)",
+        "Working (2)",
       ]);
-      expect(desktop[0]?.rows).toEqual([waiting.runtimeId]);
-      expect(desktop[1]?.rows).toEqual(
-        expect.arrayContaining([working.runtimeId, starting.runtimeId]),
-      );
-      expect(desktop[2]?.rows).toEqual([completed.runtimeId]);
+      expect(desktop[0]?.rows).toEqual(["Claude Code"]);
+      expect(desktop[1]?.rows).toEqual(["OpenCode"]);
+      expect(desktop[2]?.rows).toEqual(expect.arrayContaining(["Codex", "Gemini CLI"]));
 
       await page.viewport(390, 844);
       await page
@@ -225,10 +222,12 @@ describe("AgentsRegion", () => {
         .getByRole("button", { name: /^Agents/u })
         .click();
       const phone = page.getByRole("main", { name: "Agents" });
-      await expect.element(phone.getByRole("heading", { name: "Completed (1)" })).toBeVisible();
+      await expect.element(phone.getByRole("heading", { name: "Done (1)" })).toBeVisible();
       expect(visibleGroups(phone.element())).toEqual(desktop);
+      // Starting and working read the same word.
       const word = phone
         .getByRole("button", { name: /Working/u })
+        .first()
         .getByText("Working", { exact: true });
       expect(window.matchMedia("(pointer: fine)").matches).toBe(true);
       await expect.element(word).toBeVisible();
@@ -273,12 +272,12 @@ describe("AgentsRegion", () => {
         .click();
       const header = page.getByRole("banner");
       const list = page.getByRole("main", { name: "Agents" });
-      await expect.element(list.getByRole("heading", { name: "Need attention (1)" })).toBeVisible();
-      await expect.element(header.getByText("1 need attention")).toBeVisible();
-      await expect.element(list.getByRole("heading", { name: "In progress (1)" })).toBeVisible();
+      await expect.element(list.getByRole("heading", { name: "Needs input (1)" })).toBeVisible();
+      await expect.element(header.getByText("1 needs attention")).toBeVisible();
+      await expect.element(list.getByRole("heading", { name: "Working (1)" })).toBeVisible();
       await expect.element(header.getByText("1 running")).toBeVisible();
       const attention = getComputedStyle(
-        header.getByText("1 need attention").element(),
+        header.getByText("1 needs attention").element(),
       ).backgroundColor;
       const running = getComputedStyle(header.getByText("1 running").element()).backgroundColor;
       const neutral = getComputedStyle(header.getByText("all hosts").element()).backgroundColor;
@@ -286,9 +285,9 @@ describe("AgentsRegion", () => {
       expect(attention).not.toBe(neutral);
       expect(running).not.toBe(neutral);
       agents.report(waiting, { activity: "working", inputKind: null });
-      await expect.element(list.getByRole("heading", { name: "In progress (2)" })).toBeVisible();
+      await expect.element(list.getByRole("heading", { name: "Working (2)" })).toBeVisible();
       await expect.element(header.getByText("2 running")).toBeVisible();
-      expect(header.getByText("1 need attention").elements()).toHaveLength(0);
+      expect(header.getByText("1 needs attention").elements()).toHaveLength(0);
     } finally {
       await page.viewport(1280, 900);
     }
@@ -340,6 +339,10 @@ describe("AgentsRegion", () => {
     agents.loseLink(null);
     await show(app);
     await expect.element(region().getByText("last known")).toBeVisible();
+    // The word stays; a still mark takes the spinner's place.
+    const mark = region().getByRole("img", { name: "Working (last known)" }).element();
+    expect(mark.querySelector("svg")).not.toBeNull();
+    expect(mark.querySelector(".tm-spinner")).toBeNull();
   });
 
   it("moves the divider by keyboard and stays between 20 and 75", async () => {
@@ -525,9 +528,9 @@ describe("AgentsRegion", () => {
     );
     expect(new Set(shapes).size).toBe(3);
     for (const [name, heading] of [
-      ["Needs input: permission", "Need attention"],
-      ["Failed", "Need attention"],
-      ["Working", "In progress"],
+      ["Needs input: permission", "Needs input"],
+      ["Failed", "Needs input"],
+      ["Working", "Working"],
     ] as const) {
       const header = region()
         .getByRole("heading", { name: new RegExp(heading, "u") })
@@ -552,8 +555,8 @@ describe("AgentsRegion", () => {
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await show(app);
     const row = region().getByRole("listitem").element();
-    // The session name (the key's own id, with no pane here) is the main line.
-    expect(row.querySelector(".font-medium")?.textContent).toBe("pty");
+    // The session name (its CLI's, with no pane here) is the main line.
+    expect(row.querySelector(".font-medium")?.textContent).toBe("Claude Code");
     // As in the reference, the desktop row has no status words; the mark names the kind (9.2).
     expect(row.textContent).not.toContain("permission");
     expect(region().getByRole("img", { name: "Needs input: permission" }).elements()).toHaveLength(
@@ -576,7 +579,7 @@ describe("AgentsRegion", () => {
     const keys = [agents.openPlain(request), agents.openPlain(request)];
     for (const key of keys) agents.report(key, { activity: "working" });
     await show(app);
-    expect(region().getByRole("region", { name: "In progress (2)" }).elements()).toHaveLength(1);
+    expect(region().getByRole("region", { name: "Working (2)" }).elements()).toHaveLength(1);
   });
 
   it("collapses to just the heading and hides the divider", async () => {
@@ -673,8 +676,9 @@ describe("AgentsRegion", () => {
   it("renders hostile session names and evidence labels as plain text", async () => {
     const { app, agents } = await setup();
     const hostileSession = '$(touch /tmp/pwn)<img src=x onerror="window.agXssProbe=1"> ; rm -rf /';
-    const key = { hostId: null, instance: "plain:1", runtimeId: hostileSession };
-    agents.restore(key, "claude");
+    const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
+    // With no pane, a CLI id nobody knows is what the session is called.
+    agents.restore(key, hostileSession);
     agents.report(key, {
       activity: "needsInput",
       inputKind: "question",

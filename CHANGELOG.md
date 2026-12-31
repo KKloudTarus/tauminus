@@ -10,6 +10,32 @@ and this project adheres to
 
 ### Added
 
+- Windows New tab offers installed user WSL distributions without starting
+  them during discovery. Explicit WSL shells keep report-only agent tracking
+  when reattached after an app restart.
+
+- A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row
+  whether it works, waits for you or finished when it sends OSC 7501 status
+  reports, as Claude Code, Codex and OpenCode do. The terminal answers the
+  status query over SSH too. A lost connection keeps the row, marked last
+  known. Any program that prints a valid report there can add a wrong row; it
+  goes at the next prompt with shell integration, or with the pane
+  ([#1184](https://github.com/KKloudTarus/tauminus/issues/1184)).
+- A CLI that sends no status reports, such as Gemini CLI or GitHub Copilot CLI,
+  typed into a local terminal shows from its screen whether it works, waits for
+  you or is idle. The screen rules are Herdr's (Apache-2.0), for 13 agent CLIs,
+  and agents started from the app read them too. Session info names the rule and
+  its version and holds no text of the screen
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
+- A `claude`, `codex` or `opencode` typed into a local terminal shows in its
+  row whether it works, waits for you or finished, with no setup and no hooks.
+  The terminal now answers the OSC 7501 status query Claude Code asks when it
+  starts. A report is applied over a hook's, a question before any work (a
+  folder trust prompt) leaves no result, and **Send text** stays refused while
+  a hook says the agent waits, until a later hook report or a later OSC 7501
+  `working`. When a child agent asks a question, the parent's answer keys
+  disappear. A terminal that goes on without the app keeps its status
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - Terminals and agents go on when Tauminus quits, crashes or updates, on macOS
   and Linux ([ADR 0053](docs/adr/0053-session-holders.md)). They come back in
   their tabs with their screen, colours and scrollback, and with what was
@@ -30,8 +56,32 @@ and this project adheres to
 
 ### Changed
 
+- One status for every agent, started from the app or typed into a terminal:
+  **Needs input**, **Failed**, **Done**, **Working**, **Idle** and **Unknown**,
+  each with its own mark and colour. A turn that ended and you have not looked
+  at is **Done**, also without a reported result, and a failed or stopped one
+  is **Failed**. The rail, the Agents heading, the status bar, its popover and
+  the phone layout show one count, "1 needs attention", and typed CLIs raise
+  notifications too. Clicking a notification on a narrow screen opens the
+  terminal while the run is still there. The **Failed** notification setting
+  now covers **Interrupted** too
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
+- On Windows, local terminals run in Microsoft's console host from Windows
+  Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the
+  app, instead of the one built into Windows, also for terminals that go on
+  without the app, so that an agent shows its status there too. Tauminus no
+  longer loads a `conpty.dll` found in the current folder or on `PATH`
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
   the full list or rescan the selected computer or host.
+- On Windows, the app process serves all kept terminal sessions from one shared
+  bridge thread instead of two per session, so keeping many sessions no longer
+  adds hundreds of bridge threads to the app
+  ([#1213](https://github.com/KKloudTarus/tauminus/issues/1213)).
+- Starting with an undismissed recovery notice checks a healthy workspace file
+  once instead of twice, when the file is unchanged and was not written just
+  before
+  ([#1283](https://github.com/KKloudTarus/tauminus/issues/1283)).
 
 ### Security
 
@@ -67,6 +117,97 @@ and this project adheres to
 
 ### Fixed
 
+- A host session whose folder confirmation was lost during a restart stops
+  retrying after repeated complete but inconclusive lists spanning a minute.
+  A closed tab offers its warning after the next start; a tab that reconnects
+  shows it in the same run
+  ([#1294](https://github.com/KKloudTarus/tauminus/issues/1294)).
+- Closing a tab on a saved host no longer forgets a session that still runs when
+  the app does not know its folder, or when another lookup found it in a new
+  folder during the close
+  ([#1297](https://github.com/KKloudTarus/tauminus/issues/1297)).
+
+- A running session on a saved host keeps its recovery record when saving a
+  newly found folder fails, for example on a full disk. The app saves it again
+  while the session stays connected
+  ([#1287](https://github.com/KKloudTarus/tauminus/issues/1287)).
+- Dismissing a session warning returns an error after 15 seconds if its host
+  leaves a forget command unanswered. The warning stays available for a retry
+  ([#1290](https://github.com/KKloudTarus/tauminus/issues/1290)).
+
+- Lost-session warnings stay available until they are displayed and cleanup
+  succeeds. Automatic recovery and agent sleep keep unread warnings; closing
+  an unread tab leaves its warning available after an app restart
+  ([#1233](https://github.com/KKloudTarus/tauminus/issues/1233)).
+- Closing a tab while Tauminus still checks whether its lost program runs now
+  says when that check takes too long, instead of reporting a finished close.
+  Ending a session on a host is also retried when its new folder could not be
+  saved ([#1277](https://github.com/KKloudTarus/tauminus/issues/1277),
+  [#1278](https://github.com/KKloudTarus/tauminus/issues/1278)).
+- On a phone, typing in **Command** keeps the agent of a clicked notification in
+  front after a reload, also while the workspace cannot be saved
+  ([#1268](https://github.com/KKloudTarus/tauminus/issues/1268)).
+- On a phone, Find opened from the expanded **Command** shows its bar with the
+  keyboard and keeps the draft
+  ([#1286](https://github.com/KKloudTarus/tauminus/issues/1286)).
+- Selecting a project brings back the file or terminal it had in front. For a
+  file the keyboard stays in the host tree or goes to the file's tab. A split
+  that has no room no longer drops a file waiting to open, also from the menu
+  of another tab ([#1269](https://github.com/KKloudTarus/tauminus/issues/1269)).
+- A split refused at the limit of 16 panes keeps the shown tab and a file waiting
+  to open. After the editor closes over a terminal, selecting its project gives
+  the terminal the keyboard at once, also while other file tabs remain. A file
+  still waiting for its connection opens as before
+  ([#1276](https://github.com/KKloudTarus/tauminus/issues/1276)).
+
+- Terminal keyboard focus survives view reattachment while newer focus choices
+  and hidden panes keep control of the keyboard.
+
+- Windows kept terminals no longer send input from a write reported as failed.
+  An oversized wake packet no longer stops the shared terminal bridge.
+
+- Agent rows found in a terminal and sessions started from the app now share
+  one start order inside each group: unread results first, then the oldest
+  recorded start, with a stable tiebreak. Output and status updates leave the
+  order alone ([#1251](https://github.com/KKloudTarus/tauminus/issues/1251)).
+- You can cancel an agent just after answering its question, even while the
+  terminal is still sending your answer
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- After a kept terminal reconnects, automatic input waits for the terminal to
+  show the output that came back with the connection
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An agent's question is not answered from its row while a kept terminal is
+  being painted again: the picture may show another question or a shell
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An automatic write, **Send text** or a broadcast decided at a prompt is
+  refused while a kept terminal is being painted again after a reconnect, in
+  the pane it goes to and in the pane it was decided at, until the prompt the
+  picture shows is known
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- No vault password is offered or typed while a kept terminal is being painted
+  again: the prompt it was asked for may be gone
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An agent's last status report before it exits decides its notification, a
+  late **Done** waits for fresh status, and a question repeated without its
+  text is told once
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
+- A CLI that quotes a permission question in its answer no longer asks for
+  input on those words alone. A new command in a shell without command marks
+  no longer inherits the previous command's title or progress in its status
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
+- A finished agent keeps its **Done** notification when its CLI then clears its
+  status, and **Mark as read** no longer drops the notification of a question
+  that arrived meanwhile
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
+- An agent with no tab, such as one left in another workspace, opens again from
+  its row, the command palette, Needs input or its notification, on the session
+  it already runs. Rows and palette entries show its CLI's name instead of
+  `pty`, and a notification names the CLI before the host and project. The agent
+  gets the keyboard only if you are still where you were when you picked it:
+  after a key, a click or a move of the keyboard elsewhere, it opens in a tab
+  behind or not at all, and a question from a pane that takes the keyboard
+  cancels the open
+  ([#1186](https://github.com/KKloudTarus/tauminus/issues/1186)).
 - On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
   CLIs, shells and tools that a terminal finds
   ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),
@@ -118,6 +259,14 @@ and this project adheres to
   ([#918](https://github.com/KKloudTarus/tauminus/pull/918)).
 - The Broadcast paused badge stays readable beside the pane controls
   ([#936](https://github.com/KKloudTarus/tauminus/pull/936)).
+- When the saved workspace file is damaged, Tauminus says so, keeps the file and
+  shows its folder until you dismiss the notice. If the file cannot be set
+  aside, it says why and offers to start empty, without deleting anything
+  ([#1168](https://github.com/KKloudTarus/tauminus/issues/1168)).
+- A workspace from a newer version is refused without rewriting an older recovery
+  record beside it. The recovery notice lists a preserved file as missing only
+  when nothing is at its path
+  ([#1271](https://github.com/KKloudTarus/tauminus/issues/1271)).
 - **New tab** works while a diff tab is shown, and opens in the diff's project
   ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
 - A terminal that ended with its connection no longer offers **Reconnect host**
@@ -137,6 +286,12 @@ and this project adheres to
   a file of the same name. The check for it always failed, so it stayed disabled.
   The old file stays beside the new one, and the finished transfer names it
   ([#1215](https://github.com/KKloudTarus/tauminus/issues/1215)).
+- Notifications about transfers and connections name the saved host instead of an
+  internal id. Transfers of a host that end within five seconds share one
+  notification, which counts the failed ones, and a host that keeps dropping
+  raises at most one in five seconds. A click on an agent notification while the
+  window reloads opens the session afterwards
+  ([#1157](https://github.com/KKloudTarus/tauminus/issues/1157)).
 
 ## [0.1.0] - 2026-12-13
 

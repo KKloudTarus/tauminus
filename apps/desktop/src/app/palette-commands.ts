@@ -3,7 +3,7 @@
 
 import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { labelsOf } from "@/features/agents/AgentsRegion.tsx";
-import { type AgentsSnapshot, reportedInputLabel } from "@/features/agents/agents-store.ts";
+import { type AgentsSnapshot, reportedAttentionLabel } from "@/features/agents/agents-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
 import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
 import { snippetTitle } from "@/features/snippets/snippets-store.ts";
@@ -14,6 +14,7 @@ import type { Command } from "./commands.ts";
 import { type Workbench } from "@/app/workbench.ts";
 import { type PaletteScope } from "@/app/window-state.ts";
 import { specFor } from "@/features/workspace/session-place.ts";
+import { focusShownTab } from "@/features/workspace/focus-shown-tab.ts";
 
 export function paletteCommands(
   shell: Workbench,
@@ -26,6 +27,9 @@ export function paletteCommands(
   openAgent?: (row: AgentRowView) => void,
   agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
   worktrees?: { selectedProject: ProjectView | undefined; open: (project: ProjectView) => void },
+  observed = shell.observedRuns.getSnapshot().runs,
+  agentNames: ReadonlyMap<string, string> = shell.tabNames.getAgentNames(),
+  showTab?: (tabId: string) => void,
 ): Command[] {
   const hostNames = new Map(hosts.map((host) => [host.id, host.label]));
   const projectsById = new Map(projects.map((project) => [project.id, project]));
@@ -44,7 +48,7 @@ export function paletteCommands(
       label,
       target: folder ? `${folder} on ${host}` : host,
       keywords: ["tab", "session", `go to ${label}`, ...(tab.kind === "agent" ? ["agent"] : [])],
-      run: () => shell.tabs.showTabFromPalette(tab.id),
+      run: () => (showTab ? showTab(tab.id) : shell.tabs.showTabFromPalette(tab.id)),
     };
   });
   const savedProjects = projects.map((project): Command => {
@@ -57,7 +61,9 @@ export function paletteCommands(
       target: project.path ? `${project.path} on ${host}` : host,
       keywords: ["project", "folder"],
       available: () => (project.hostKnown ? undefined : "This project's saved host was removed"),
-      run: () => shell.tabs.selectProject(project),
+      run: () => {
+        if (!shell.tabs.selectProject(project)) focusShownTab();
+      },
     };
   });
   if (scope === "projects") return [...openTabs, ...savedProjects];
@@ -68,8 +74,9 @@ export function paletteCommands(
   const agents = openAgent
     ? (agentList?.rows ?? []).map((row): Command => {
         const id = agentKeyId(row.key);
+        // An agent that exited has no plain name, but its pane keeps the tab's.
         const held = shell.agentActivity.agentPane(row.key);
-        const session = (held && names.get(held.tab.id)) ?? row.key.runtimeId;
+        const session = agentNames.get(id) ?? (held && names.get(held.tab.id)) ?? cliName(row.cli);
         const project = labels.project(row);
         const host = labels.host(row.key.hostId);
         const place = project ? `${project} on ${host}` : host;
@@ -114,7 +121,7 @@ export function paletteCommands(
       group: "Navigate",
       label: "Needs input",
       keywords: ["attention", "waiting", "agents"],
-      target: reportedInputLabel(agentList),
+      target: reportedAttentionLabel(agentList, observed),
       run: () => shell.agentActivity.setNeedsInputOpen(true),
     },
     ...openTabs,

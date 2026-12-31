@@ -49,16 +49,55 @@ Without the final marker it rejects the list so a live session cannot look lost.
 
 ### Where it is found
 
-`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home
-folders are shared. A session has three files: a lock the holder keeps for its
-whole life, a socket, and a record. The record says when the program started and
-how it ended. It names both processes by number and start time, so that a number
-the system has given to another process is never taken for one of them, and never
-killed. It holds no secret and nothing the terminal showed. Terminal
-content is never written to a disk.
+`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home folders
+are shared. A session has three files: a lock the holder keeps for its whole life, a
+socket, and a record. A stop adds a fourth for as long as it runs. The record says when
+the program started and how it ended. It names both processes by number and start time,
+so that a number the system has given to another process is told apart from them. The
+start is the one that the system says, which on macOS is a whole second from `ps`.
+Earlier releases noted the clock's time there. That is only near, and fits another
+process that got the number within a minute, so it is no proof. Where a start cannot be
+read or is only near, the process counts as running and is not killed, unless it is a
+holder whose first connection is still open. It holds no secret and nothing the terminal
+showed. Terminal content is never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
+
+Only the record tells of a program that outlived its holder. `hold-forget` keeps it
+while that program may run, until the app confirms that the current view displayed
+the warning and informed cleanup succeeds. Attaching a view is not acknowledgement:
+a restored background tab can receive the words without anybody seeing them.
+Switching saved workspaces and automatic close preserve an unread warning. An
+explicit close before display closes the tab for this app run without acknowledging
+the survivor; its durable warning is available after Tauminus restarts. A refused
+informed cleanup remains retryable. This also applies when a lost session has no
+program left, unless the end is known from an ordinary exit, a machine restart or
+conclusive discovery. A partial inventory that omits an automatically closing
+session is not such discovery and does not authorize stop or forget.
+
+`hold-stop` locks a file of its own, `<id>.stop`, while it runs. Meanwhile not even
+an app whose user was told removes the record of a program that goes on, as the stop may
+not have read yet which one to end. A second stop of the session waits for the first.
+
+`hold-stop` succeeds once nothing of the session runs. When there was nothing to end it
+fails and says that. Any other failure means that the program may still run, for example
+because the record cannot be read. It is about the holder that has the session as it
+begins. Another one may take the session's name meanwhile, and even the number. So a
+record that is read later counts only when that holder wrote it, by its number and
+start, or while its first connection is still open. A start that is only near has to
+match a record that was read before. Where nobody can tell, `hold-stop` signals nobody
+else and fails.
+
+When `hold-stop` fails on this computer, the app opens no other shell in its place. On a
+host it goes on trying to end the session. When the host has answered three times in a
+row that it cannot end it, the app gives up and its next start tells the user. A stop
+that is still on its way says so and does not count, nor does an answer that was cut
+off. A helper that does not know those words yet only fails, which counts.
+A list that leaves sessions out is no proof that one of them is over. Neither is one
+without `lost_is_over` in its first line: the first helpers call a session lost also
+when its record cannot be read or its program is another user's. The app then says that
+the program may still run.
 
 ### Who may connect
 
@@ -141,17 +180,27 @@ The app says that a session is over only when it knows. These are different:
   it, and its tab opens a new shell. The session goes on on the host, where
   `tauminus-guard hold-list` finds it.
 - **The holder is gone and its program is not.** The tab says so, with the number
-  of the process. If the tab was being closed, the program is ended.
+  of the process, or that it may still run if nobody can tell. If the person
+  closed the tab before the app looked for the program, the program is ended.
+  Where that fails, for example because the program is another user's or nobody
+  can tell which one it is, the next start shows the tab again and says so. An
+  automatic close, or an explicit close that comes while the app still looks,
+  leaves the program running and keeps the warning. The explicit close waits up
+  to 10 seconds for that look, and then says that it goes on and that closing
+  can be tried again. Removing the host waits 2 seconds for it.
 - **The app starts while a local holder is silent.** Its tab shows the session as
   ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not
   mounted.** The app compares the folder and the socket with its record. The
-  session counts as out of reach.
+  session counts as out of reach. So it does when the folder goes away while the app
+  asks what is left of a session: it keeps its record, or tells what it learned last.
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** The question before that also counts the kept
   terminals that have no tab. The app connects to the host, deletes it, and only
   then ends its sessions, so a host that could not be deleted keeps them. That
-  takes at most 10 seconds, three at a time. What cannot be reached by then goes
+  takes at most 10 seconds, three at a time, and it asks again after a refusal until
+  then. A session that was just starting stays forgotten when its host answers late, and
+  its program does not run. What cannot be reached or ended by then goes
   on on the host, where `tauminus-guard hold-list` and `hold-stop` find it. A host
   that sync removes, since it was deleted on another device, keeps its sessions
   running.
@@ -167,9 +216,12 @@ The app says that a session is over only when it knows. These are different:
   group in front `SIGHUP`, and `SIGKILL` if the program stays. A job in it that
   ignores `SIGHUP`, as one started with `nohup` does, goes on after the shell is
   gone. Any terminal does the same.
-- A tab that closes while it still looks for its session ends it too. If the
-  session cannot be reached by then, the app says that its process may still run,
-  and it gets a tab again once the window reloads.
+- A tab that closes while it still tries to reach its session ends it too. If
+  cleanup leaves a recovery warning nobody has read, closing the tab does not acknowledge
+  it. The closed tab stays out of automatic restore during the current app run;
+  the durable warning is available after the app restarts. Display acknowledgement
+  and successful cleanup remove the warning. A refused informed cleanup can be
+  retried.
 - "Quit and end terminals" ends the terminals that the question names, and waits
   for that 10 seconds at most before the app is gone. One that a tab could not
   show, or that waits behind **Restore session**, was not named and goes on. What
@@ -190,10 +242,19 @@ scope of the service manager would end when the user signs out.
 The holder is the same program with the same files, in
 `%USERPROFILE%\.tauminus\hold`, with no folder for the machine. What differs:
 
-- The terminal is a pseudoconsole of the system's console host, as the app's
-  own terminals are. The holder makes it without asking the terminal where the
-  cursor is, since its screen starts empty, so a program starts with nobody
+- The terminal is a pseudoconsole of the console host the app ships, as the
+  app's own terminals are (#1181). The system's drops the terminal's answer to
+  the OSC 7501 status query, so an agent that asks first, as Claude Code does,
+  would report nothing. The holder makes it without asking the terminal where
+  the cursor is, since its screen starts empty, so a program starts with nobody
   there.
+- The holder loads `conpty.dll` only from beside its own program, by that
+  absolute path, and only if it and `OpenConsole.exe` there have their pinned
+  SHA-256, by the check the app makes of its own copy. No search path and no
+  environment variable names a library. It opens both before it says that it is
+  ready and holds them until it ends: the terminal is made only when an app
+  attaches, maybe long after. Without both files, or with a changed one, the
+  holder uses the system's console host.
 - The holder starts without a console and, where the app's job allows it,
   outside that job, and runs from its start: if the launcher ends at once, no
   holder is left suspended. It inherits only the standard input that brings
@@ -206,7 +267,9 @@ The holder is the same program with the same files, in
 - The program starts suspended, already in a job of its own session that ends
   every process in it when the holder ends. The holder writes its number down,
   then lets it run. Whatever ends the holder ends the session: nothing runs
-  that nobody can show, and a session on Windows is never orphaned.
+  that nobody can show, and a session on Windows is never orphaned. So once
+  the holder is gone, a record that cannot be read, or names no program, is no sign
+  there of one that still runs.
 - When the program ends, the holder closes the pseudoconsole, which passes on
   what is still in it and then says it has no more. Output is read until then,
   for at most 1 s, since the console passes it on in its own time.
@@ -222,11 +285,12 @@ The holder is the same program with the same files, in
   its start, which only the same user can open, as `SIGTERM` asks on Unix. Any
   account may make a name in session 0 first; with the start in it, nobody can
   make one ahead for a number. A holder still there 5 s later is ended.
-  `hold-stop` opens the holder once, checks its start against its record, and
-  keeps that handle for both steps: the event is named by it, and only it is
-  ended, so a process that got the number meanwhile is never reached. A holder
-  that waits for its first client has no record yet: once its handle is open,
-  its socket must still give its number, or it is left alone.
+  `hold-stop` opens the holder once, checks its start, and keeps that handle for
+  both steps: the event is named by it, and only it is ended, so a process that got
+  the number meanwhile is never reached. The start to compare is read while the
+  holder's socket is open. When nobody listens it comes from the record. Where it
+  cannot be read, the first connection must still be open once the handle is, or that
+  process is left alone.
 - Ctrl+C is the byte the key types. Windows cannot signal only what runs in
   front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
   before typed input that is still waiting. A hang-up closes the
@@ -238,12 +302,23 @@ The holder is the same program with the same files, in
   The holders run from a copy of the helper in the app's local data folder, one
   folder for each build, which the app keeps open while it runs. An update can
   then replace the app's own files while the holders of the release before go on.
+  `conpty.dll` and `OpenConsole.exe` are copied beside it from the app's
+  resources, checked and kept open the same way. A release with other files has
+  another helper, since the helper holds their pins, so it gets a folder of its
+  own. The package decides each time the app starts, and the app keeps its two
+  files open while it runs: if either is missing or changed, the helper goes
+  into a second folder of the build, with no console host beside it, even when
+  an earlier start left a good copy in the first one, and new holders run in the
+  system's console host. Holders that run from that copy keep it. If they
+  cannot be checked or copied, the app's log says so once.
   A junction above that folder is followed. The folder and the build's own
   folder in it must be no link, and every folder from the drive down stays
-  where it is until the copy is pinned, so nothing is written elsewhere. Of
-  the other builds' folders only the helper and a partial copy, named
-  `.tauminus-guard-<random>.partial`, are removed, and a folder with anything
-  else in it stays.
+  where it is until the copy is pinned, so nothing is written elsewhere. When
+  a newer build first starts a terminal, of the other folders, those of other
+  builds and the build's own other one, only the
+  helper, the two console host files and a partial copy, named
+  `.tauminus-guard-<random>.partial`, are removed. A file that a holder holds
+  stays, and so does a folder with anything else in it.
 - A launch is text. A program, argument, folder or environment that is not valid
   Unicode gets an ordinary terminal. The app sends the program as its own
   terminal finds it, as a whole path, since a name such as `C:tool.exe` or a
@@ -360,9 +435,9 @@ the system libraries it shares with every other process.
 
 | Process | Private bytes | Working set |
 |---|---|---|
-| Holder | 2.28 MiB | 9.94 MiB |
-| Its console host (`conhost.exe`) | 1.39 MiB | 8.72 MiB |
-| Together | 3.67 MiB | 18.66 MiB |
+| Holder | 1.84 MiB | 7.12 MiB |
+| Its console host (the shipped `OpenConsole.exe`) | 1.99 MiB | 9.38 MiB |
+| Together | 3.83 MiB | 16.50 MiB |
 
 Windows 10 was not measured.
 
@@ -386,7 +461,59 @@ Windows 10 was not measured.
 - A kept shell on a host shows no message of the day and no "Last login" line,
   since it does not start through the SSH server.
 - A session closed while its host is out of reach ends when the host is connected
-  again.
+  again. Before each try the app takes back on disk that the folder it knows is
+  confirmed, and confirms it again when no list showed the session in a folder. So
+  a found folder that could not be saved never lets the earlier one end the retry.
+  The next try writes a confirmation again that could not be saved. If the app exits
+  before that, or during a try, the row can stay unconfirmed. Three consecutive
+  complete lists of its saved folder that omit the session, spanning at least a
+  minute, stop the ending retry but keep its row. With the existing backoff and
+  immediate answers this takes 62 seconds. The closed tab does not come back in
+  the current run. The next start shows it again and first tries to reconnect: it
+  can find the session, and it warns only once the rule for reconnecting below is
+  met.
+- Each try to end a session asks about the folder its row names by then, not the
+  one it had when the tab closed: another lookup may have found the session
+  meanwhile. A row of an earlier run without any folder or socket says nothing
+  about where the session is, so a complete list without it does not end the
+  retry. It does not count for the one-minute rules either, since a warning about
+  it could not be dismissed: the app goes on asking until a list shows the
+  session. For a closed tab it waits up to 60 seconds between two lists. A tab
+  that is open reconnects like any other: after 50 milliseconds at first, then
+  after twice as long each time, up to 2 seconds. Only a session that this run
+  opened, and whose start no host answered yet, may be over without a known
+  folder: nobody attached to it, so its program never ran.
+- Looking for a session that is still in use follows the same rule. The app takes
+  the confirmation back before it asks the host for a list, and gives it back when
+  the list does not name another folder, also when the tab closes meanwhile. A
+  folder where a list shows the session is confirmed once it is written down. When
+  that fails, the app tries again while the session stays connected, at first after
+  2 seconds and then every 60 seconds at most. All lookups of one session, with
+  those that end it, take turns.
+- An unconfirmed session being reconnected uses the same three-observation,
+  one-minute rule before showing an uncertain-loss warning. Until then it stays
+  out of reach and can reconnect if discovered again. Immediate answers reach
+  the warning after 61.15 seconds with the reconnect waits. Any failed, partial,
+  missing-folder or different-folder answer resets either series; a successful
+  connection, a rediscovery or a try given up before its list came also resets
+  the reconnect series.
+  These observations never prove that a program ended and never authorize a
+  stop or forget. The warning says that the program may still run. Only after
+  the current view acknowledges it can confirmed cleanup remove the local row.
+  That can discard the app's reference to a program still running in another
+  folder that could never be saved; the user has been told, and the host's
+  `hold-list` in that folder can still find it. A failed cleanup retains the row.
+  No new stored field is needed; older apps can read the unchanged row, but may
+  continue retrying instead of offering this warning.
+- The helper names the socket of a session it just started, and a socket that
+  answers belongs to the session. Both confirm the folder of the socket, unless a
+  list named another one. The app tries the socket before it takes anything back,
+  so a full disk does not keep a running session away.
+- An older app wrote no confirmation. When it wrote only the socket of a session,
+  the folder of the socket counts until a list names another one. When it also wrote
+  a folder, that is confirmed once the session is found again. Until then an empty
+  folder proves nothing: the app keeps the record and says that the session may
+  still run.
 - A local shell keeps `SSH_AUTH_SOCK` of the app that started it. On a host,
   `SSH_CONNECTION` and what belongs to it are removed, since they would name a
   connection that is gone.

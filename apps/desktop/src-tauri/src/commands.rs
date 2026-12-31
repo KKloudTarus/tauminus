@@ -25,6 +25,9 @@ const LOCAL_FAMILY: OsFamily = if cfg!(windows) {
     OsFamily::Posix
 };
 
+/// Injectable registry inventory; querying it never starts a distribution.
+pub(crate) struct WslShells(pub Arc<dyn Fn() -> Vec<tauminus_pty::wsl::WslDistro> + Send + Sync>);
+
 /// Opens a local shell in the folder of `project`, a project of This
 /// computer (`home` for Home). A folder that is gone refuses the shell; it
 /// never opens somewhere else. Output arrives on `on_output`, and `on_exit`
@@ -67,7 +70,29 @@ pub(crate) async fn session_open<R: tauri::Runtime>(
     #[cfg(feature = "bench-mixed-profile")]
     apply_bench_pty_path(&mut base);
     let mut shell = shell;
-    if cfg!(windows) {
+    if let Some(name) = shell
+        .as_deref()
+        .and_then(|choice| choice.strip_prefix("wsl:"))
+    {
+        let available = app.try_state::<WslShells>();
+        let selected = available
+            .as_ref()
+            .and_then(|source| tauminus_pty::wsl::launch_args(name, &(source.0)()));
+        if !cfg!(windows) || selected.is_none() {
+            return Err(UnknownShell(format!("wsl:{name}")).into());
+        }
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| UnknownShell("WSL is unavailable".into()))?;
+        base.program = Some(
+            PathBuf::from(root)
+                .join("System32")
+                .join("wsl.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        base.args = selected.ok_or_else(|| UnknownShell(format!("wsl:{name}")))?;
+        shell = None;
+    } else if cfg!(windows) {
         let profiles = windows
             .profiles(
                 &cache,
@@ -116,6 +141,8 @@ pub(crate) async fn session_open<R: tauri::Runtime>(
     })
     .await
     .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
+    // A run found in this terminal is told under its project (#1182).
+    app.state::<Arc<SessionManager>>().set_project(id, project);
     Ok(id.into())
 }
 
@@ -152,7 +179,7 @@ fn apply_bench_pty_path_from(
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalShellView {
-    /// Where it is; what [`session_open`] takes as `shell`.
+    /// Executable path or `wsl:<distribution>` selector; passed to `session_open` as `shell`.
     pub(crate) path: String,
     /// The name a user knows it by, such as `zsh` or `pwsh`.
     pub(crate) name: String,
@@ -185,7 +212,8 @@ pub(crate) fn inventory_shell_views(
 /// (spec 7.2-R2). Windows also offers native shells absent from preflight.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn local_shells(
+pub(crate) async fn local_shells<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     shells: State<'_, LocalShells>,
     windows: State<'_, crate::windows_shells::WindowsShells>,
     cache: State<'_, crate::preflight::InventoryCache>,
@@ -207,14 +235,24 @@ pub(crate) async fn local_shells(
             .await
             .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
     };
-    Ok(found
+    let mut views: Vec<_> = found
         .into_iter()
         .map(|shell| LocalShellView {
             path: shell.path,
             name: shell.name,
             default: shell.default,
         })
-        .collect())
+        .collect();
+    if cfg!(windows)
+        && let Some(source) = app.try_state::<WslShells>()
+    {
+        views.extend((source.0)().into_iter().map(|distro| LocalShellView {
+            path: format!("wsl:{}", distro.name),
+            name: format!("{} (WSL)", distro.name),
+            default: false,
+        }));
+    }
+    Ok(views)
 }
 
 impl From<UnknownShell> for CommandError {
@@ -397,17 +435,16 @@ pub(crate) async fn session_take_control(
 /// session's first view is 1; `session_attach` numbers the later ones.
 #[tauri::command]
 #[specta::specta]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects State by value into command handlers"
-)]
-pub(crate) fn session_acknowledge(
+pub(crate) async fn session_acknowledge(
     sessions: State<'_, Arc<SessionManager>>,
     id: SessionHandle,
     view: u32,
     bytes: u32,
 ) -> Result<(), CommandError> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if bytes == 0 {
+        return Ok(sessions.confirm_display(id.into(), view).await?);
+    }
     Ok(sessions.acknowledge(id.into(), view, bytes)?)
 }
 
@@ -417,10 +454,15 @@ pub(crate) async fn session_close(
     sessions: State<'_, Arc<SessionManager>>,
     clipboard_gate: State<'_, Arc<tauminus_app::clipboard::ClipboardGate>>,
     id: SessionHandle,
+    preserve_recovery: Option<bool>,
 ) -> Result<(), CommandError> {
     let session_id = id.into();
     clipboard_gate.forget_session(session_id);
-    Ok(sessions.close_and_wait(session_id).await?)
+    if preserve_recovery.unwrap_or(false) {
+        Ok(sessions.close_preserving_recovery(session_id).await?)
+    } else {
+        Ok(sessions.close_and_wait(session_id).await?)
+    }
 }
 
 /// The activity needed for polling and the optional badge for a known agent.

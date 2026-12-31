@@ -40,10 +40,10 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::connections::{Connections, Login};
-use crate::notify::TransferNotice;
+use crate::notify::{TransferEvents, TransferNotice, TransferNotices, transfer_notices};
 use crate::ports::{
-    ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpPort, TransferJob,
-    TransferLocalPath, TransferProgress, Upload,
+    ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpMoveMarkers,
+    SftpPort, TransferJob, TransferLocalPath, TransferProgress, Upload,
 };
 
 mod conflicts;
@@ -543,7 +543,7 @@ fn same_login(a: &Login, b: &Login) -> bool {
 
 #[derive(Default)]
 struct State {
-    notices: Option<tokio::sync::broadcast::Sender<(Option<HostId>, TransferNotice)>>,
+    notices: Option<TransferNotices>,
     sessions: HashMap<u64, Session>,
     next_session: u64,
     machine: TransferMachine,
@@ -650,16 +650,12 @@ impl State {
 
     fn notify_transfer(&self, id: u64, notice: TransferNotice) {
         if let Some(notices) = &self.notices {
-            let host = self.items.get(&id).and_then(|item| match &item.target {
-                QueuedTarget::Finished(hosts) => hosts.first().cloned(),
-                QueuedTarget::Remote(target) => Some(target.host.clone()),
-                QueuedTarget::Project(project) => project.saved_host().cloned(),
-                QueuedTarget::Directory(_) => self
-                    .sessions
-                    .get(&item.session)
-                    .map(|session| session.host.clone()),
-            });
-            let _ = notices.send((host, notice));
+            // Known since the row was queued: its session may be closed by now.
+            let host = self
+                .items
+                .get(&id)
+                .and_then(|item| item.hosts.first().cloned());
+            notices.send(host, notice);
         }
     }
 }
@@ -741,14 +737,17 @@ impl Files {
     }
 
     /// Completed and failed transfers, for this device's notifications. No path or output leaves the queue.
+    /// One listener: a later call takes over. None is lost when many end at
+    /// once, as after a refused login: they are counted for each host until read.
+    /// `permitted` is asked as each ends, with the queue locked: it must not
+    /// call back into it.
     pub fn notice_events(
         &self,
-    ) -> tokio::sync::broadcast::Receiver<(Option<HostId>, TransferNotice)> {
-        self.inner
-            .lock()
-            .notices
-            .get_or_insert_with(|| tokio::sync::broadcast::channel(256).0)
-            .subscribe()
+        permitted: impl Fn(Option<&HostId>) -> bool + Send + Sync + 'static,
+    ) -> TransferEvents {
+        let (notices, events) = transfer_notices(permitted);
+        self.inner.lock().notices = Some(notices);
+        events
     }
 
     /// The owner token of item `id` in this run: see [`Inner::epoch`] and
@@ -1140,6 +1139,24 @@ impl Files {
             .get(&id)
             .map(|s| Arc::clone(&s.sftp))
             .ok_or(FilesError::NoSession)
+    }
+
+    /// Check Replace using ownership receipts scoped to this saved login.
+    ///
+    /// # Errors
+    /// The browse session has closed.
+    pub async fn replacement_supported(&self, id: u64, parent: &str) -> Result<bool, FilesError> {
+        let (sftp, markers) = {
+            let state = self.inner.lock();
+            let session = state.sessions.get(&id).ok_or(FilesError::NoSession)?;
+            let markers = self.inner.recovery.get().map(|directory| SftpMoveMarkers {
+                state: directory.clone(),
+                host: session.host.to_string(),
+                login: login_fingerprint(&session.login),
+            });
+            (Arc::clone(&session.sftp), markers)
+        };
+        Ok(sftp.replacement_supported(parent, markers.as_ref()).await)
     }
 
     /// Queues `remote` to be copied into the local folder `into`, under its
@@ -2963,7 +2980,12 @@ async fn fingerprint_worker_conflict(
         conflicts::PathOrRemote::Local(job.local.clone())
     } else {
         let Some(session) = last else { return };
-        conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target))
+        let markers = match &run.target.job {
+            TransferJob::Upload(job) => SftpMoveMarkers::for_upload(job),
+            TransferJob::Copy(job) => SftpMoveMarkers::for_copy(job),
+            TransferJob::Download(_) => unreachable!("the local destination was handled above"),
+        };
+        conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target), markers)
     };
     conflicts::fingerprint(inner, run.id, revision, stop, target).await;
 }

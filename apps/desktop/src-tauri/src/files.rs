@@ -644,8 +644,8 @@ pub(crate) async fn transfer_existing_entries(
                 if let Some(known) = supported {
                     known
                 } else {
-                    let known = if let Some(session) = &sftp {
-                        session.replacement_supported(folder).await
+                    let known = if let Some(id) = id {
+                        files.replacement_supported(session(id), folder).await?
                     } else {
                         let folder = held
                             .clone()

@@ -13,7 +13,7 @@ import {
 import { createPortal } from "react-dom";
 
 import { cx, uniqueKeys } from "./cx.ts";
-import { composing, LAYER_ATTR } from "./focus.ts";
+import { composing, LAYER_ATTR, useDismissal } from "./focus.ts";
 import { describedBy } from "./reason.tsx";
 import { Check, ChevronDown } from "./icons.tsx";
 import { placeConstrained } from "./position.ts";
@@ -137,6 +137,8 @@ export function Select({
       window.removeEventListener("resize", close);
     };
   }, [open]);
+
+  useDismissal(() => setOpen(false));
 
   useEffect(() => {
     if (open)

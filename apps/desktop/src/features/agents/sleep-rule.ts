@@ -4,7 +4,7 @@
 // Agent sleep (spec 10-R10): which agent panes may be stopped after a quiet
 // period. Pure, so each exclusion is tested on its own.
 
-import { groupOf, type ListedAgent } from "./agents-list.ts";
+import type { ListedAgent } from "./agents-list.ts";
 
 /** What the rule reads about one pane. */
 export interface SleepCandidate {
@@ -48,7 +48,14 @@ export function sleepRefusal(pane: SleepCandidate, afterMs: number): SleepRefusa
   if (pane.visible) return "visible";
   if (pane.controlledElsewhere) return "controlledElsewhere";
   if (pane.asking || pane.row?.activity === "needsInput") return "needsInput";
-  if (!pane.row || pane.row.stale || groupOf(pane.row) !== "completed") return "notFinished";
+  const { row } = pane;
+  // Seen or not: the CLI said how the turn ended. Unconfirmed did not.
+  const finished =
+    row?.activity === "idle" &&
+    !row.stale &&
+    !row.cancelling &&
+    (row.result === "completed" || row.result === "cancelled");
+  if (!finished) return "notFinished";
   if (pane.quietMs < afterMs) return "recent";
   return undefined;
 }

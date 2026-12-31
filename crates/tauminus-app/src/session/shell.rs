@@ -72,6 +72,11 @@ pub(super) struct ShellTracker {
 #[derive(Default)]
 pub(super) struct Heard {
     title: Option<String>,
+    /// The title and progress (`OSC 9;4`) set since the running command
+    /// started, for a reader of its screen: an earlier program's say nothing
+    /// of this one.
+    running_title: Option<String>,
+    progress: Option<String>,
     folder: Option<String>,
     program: Option<String>,
 }
@@ -87,7 +92,11 @@ impl avt::Observer for Heard {
             return;
         };
         match number {
-            "0" | "2" => self.title = Some(value.to_owned()),
+            "0" | "2" => {
+                self.title = Some(value.to_owned());
+                self.running_title = Some(value.to_owned());
+            }
+            "9" if value.starts_with("4;") => self.progress = Some(value.to_owned()),
             "7" => self.folder = Some(value.to_owned()),
             "1337" if value.starts_with("ShellIntegrationVersion=") => {
                 self.program = (value.len() <= MAX_PROGRAM).then(|| value.to_owned());
@@ -130,6 +139,23 @@ impl ShellTracker {
             .collect()
     }
 
+    /// Without shell marks the submission starts the command. Between an
+    /// output mark and the return to the shell, Enter belongs to the program.
+    pub(super) fn submitted(&mut self) {
+        if self
+            .marks
+            .back()
+            .is_none_or(|last| last.mark != Mark::Output)
+        {
+            self.start_command();
+        }
+    }
+
+    fn start_command(&mut self) {
+        self.heard.running_title = None;
+        self.heard.progress = None;
+    }
+
     /// `mark` came at `came`, with the model's cursor where it is now.
     /// `untouched`: no line was sent to the session before it.
     pub(super) fn mark(
@@ -140,6 +166,9 @@ impl ShellTracker {
         untouched: bool,
     ) {
         let folder = self.heard.folder.take();
+        if mark == Mark::Output {
+            self.start_command();
+        }
         if mark == Mark::Input && self.at_prompt && !self.prompted {
             self.prompted = true;
             if untouched {
@@ -181,6 +210,19 @@ impl ShellTracker {
                 break;
             }
         }
+    }
+
+    /// The title and progress of the running command; empty when none.
+    pub(super) fn said(&self) -> (String, String) {
+        let Heard {
+            running_title,
+            progress,
+            ..
+        } = &self.heard;
+        (
+            running_title.clone().unwrap_or_default(),
+            progress.clone().unwrap_or_default(),
+        )
     }
 
     /// The state now, for the checkpoint of `model`. O(marks).

@@ -3,7 +3,8 @@
 
 //! Where holders are found: a private folder with three files for each. The
 //! holder keeps a `flock` on `<id>.lock` for as long as it lives, listens on
-//! `<id>.sock`, and writes what may be known about it to `<id>.json`.
+//! `<id>.sock`, and writes what may be known about it to `<id>.json`. Whoever
+//! stops it has a `flock` on `<id>.stop` meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -71,6 +72,10 @@ pub(super) struct Record {
     pub(super) holder_start: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pid_start: Option<u64>,
+    /// Whether the system said those two. Earlier releases noted the clock's
+    /// time on macOS, which fits other processes too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) exact_starts: bool,
     /// Milliseconds since 1970.
     pub(super) started: u64,
     /// Which start of the machine this belongs to.
@@ -88,6 +93,51 @@ pub(super) struct Record {
     /// When the holder was first found gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lost: Option<u64>,
+}
+
+impl Record {
+    /// Whether it says neither when the program ended nor when the holder was
+    /// found gone. While the holder lives, that is so too.
+    pub(super) fn undated(&self) -> bool {
+        self.exit.is_none() && self.lost.is_none()
+    }
+
+    /// Whether the holder that wrote this one wrote `other` too. `None` when
+    /// nobody can tell. A holder keeps its number when it becomes another
+    /// release, and `started` changes as its program starts.
+    pub(super) fn is_of_holder_of(&self, other: &Self) -> Option<bool> {
+        let of = |record: &Self| (record.holder, record.holder_start);
+        if of(self) != of(other) || self.boot != other.boot {
+            return Some(false);
+        }
+        (self.holder_start.is_some() || self.started == other.started).then_some(true)
+    }
+
+    /// The number of its program, unless that is known to have ended.
+    pub(super) fn program(&self) -> Option<u32> {
+        self.pid.filter(|_| self.exit.is_none())
+    }
+
+    /// One of a holder that is gone: this process has its number, and another
+    /// start.
+    #[cfg(test)]
+    pub(super) fn of_this_process() -> Self {
+        Self {
+            holder: std::process::id(),
+            pid: None,
+            holder_start: Some(0),
+            pid_start: None,
+            exact_starts: true,
+            started: 1,
+            boot: boot(),
+            version: "1".into(),
+            full_access: false,
+            exit: None,
+            stopped: false,
+            fault: None,
+            lost: None,
+        }
+    }
 }
 
 /// A record on disk is filled up to this, so the end of a session can still be
@@ -213,17 +263,37 @@ fn boot_session() -> Option<String> {
     (out.status.success() && !id.is_empty()).then_some(id)
 }
 
-/// Whether two [`boot`] names mean the same start. A clock that is set moves
-/// the time a little.
+/// When this machine started, by the clock as it is now.
+#[cfg(windows)]
+pub(super) fn started() -> Option<SystemTime> {
+    SystemTime::now().checked_sub(Duration::from_millis(crate::winsys::uptime_ms()))
+}
+
+/// When this machine started, by the clock as it is now.
+#[cfg(unix)]
+pub(super) fn started() -> Option<SystemTime> {
+    // The one of Linux that goes on while the machine sleeps.
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::CLOCK_MONOTONIC;
+    let up = clock_gettime(clock).ok().map(Duration::from)?;
+    SystemTime::now().checked_sub(up)
+}
+
+/// Whether two [`boot`] names can mean the same start. A clock that is set
+/// moves the time a little. A name and a time cannot be compared: the system
+/// did not say its name once. The starts of the processes still tell.
 pub(super) fn same_boot(a: &str, b: &str) -> bool {
     let time = |name: &str| name.strip_prefix("at ")?.parse::<i64>().ok();
     match (time(a), time(b)) {
         (Some(a), Some(b)) => a.abs_diff(b) <= 120,
-        _ => a == b,
+        (None, None) => a == b,
+        _ => true,
     }
 }
 
-/// The three files of one holder.
+/// The files of one holder: its socket, its lock and its record.
 #[derive(Debug, Clone)]
 pub(super) struct Files {
     folder: PathBuf,
@@ -274,6 +344,22 @@ impl Files {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Known::Nothing,
             Err(_) => Known::Broken,
         }
+    }
+
+    /// Whether the record is older than this start of the machine, so that
+    /// nothing of its session runs. For one that cannot say so itself, as a
+    /// power cut can leave it. A clock that is set forward by more than the age
+    /// of the record deceives it, as on a virtual machine that was paused.
+    pub(super) fn is_old(&self) -> bool {
+        started()
+            .zip(self.written())
+            .is_some_and(|(started, written)| written < started)
+    }
+
+    /// When the record was written.
+    pub(super) fn written(&self) -> Option<SystemTime> {
+        let record = fs::symlink_metadata(self.path("json"));
+        record.and_then(|meta| meta.modified()).ok()
     }
 
     /// Replaces the record, so a reader never sees half of one, also after a
@@ -327,18 +413,14 @@ impl Files {
     /// opening and locking it, and a lock on a removed file protects nothing,
     /// so the name is checked again under the lock.
     pub(super) fn try_lock(&self) -> io::Result<Option<Lock>> {
-        let path = self.lock();
-        loop {
-            let Some(lock) = sys::try_lock(sys::open_private(&path)?)? else {
-                return Ok(None);
-            };
-            match still_named(&lock, &path) {
-                Ok(true) => return Ok(Some(lock)),
-                Ok(false) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
+        take(&self.lock())
+    }
+
+    /// What a stop has from its first look at the session to its last, or from
+    /// when another one is done. `None` while that has it.
+    pub(super) fn stopping(&self) -> io::Result<Option<Stopping>> {
+        let path = self.path("stop");
+        Ok(take(&path)?.map(|lock| Stopping { path, _lock: lock }))
     }
 
     /// Removes the socket, and the record unless it is still to be read. The
@@ -350,8 +432,53 @@ impl Files {
         if !keep_record {
             let _ = fs::remove_file(self.path("json"));
         }
+        self.remove_lock(lock);
+    }
+
+    /// Removes only the lock file, as when the holder runs without it: a lock
+    /// that is free would say that none does.
+    pub(super) fn remove_lock(&self, lock: Lock) {
         let _ = fs::remove_file(self.lock());
         drop(lock);
+    }
+
+    /// An explicit dismissal must not report success while its record remains.
+    pub(super) fn remove_record(&self) -> io::Result<()> {
+        match fs::remove_file(self.path("json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// While this is there, the record of a program that goes on is not removed: a
+/// stop that still looks for it has nothing else to know it by. Its file goes
+/// with it.
+#[derive(Debug)]
+pub(super) struct Stopping {
+    path: PathBuf,
+    _lock: Lock,
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The lock of the file at `path`, see [`Files::try_lock`].
+fn take(path: &Path) -> io::Result<Option<Lock>> {
+    loop {
+        let Some(lock) = sys::try_lock(sys::open_private(path)?)? else {
+            return Ok(None);
+        };
+        match still_named(&lock, path) {
+            Ok(true) => return Ok(Some(lock)),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -476,7 +603,7 @@ pub(super) fn claim(folder: &Path, id: HeldId) -> Result<Place, Refusal> {
     };
     if files.known() != Known::Nothing || files.listens() {
         // It ran, or still does. The lock file is only this attempt's.
-        let _ = fs::remove_file(files.lock());
+        files.remove_lock(lock);
         return Err(Refusal::Used);
     }
     // Not longer than the final name, which was checked.
@@ -508,6 +635,20 @@ mod tests {
     use super::*;
     use crate::testdir::TestDir;
 
+    #[test]
+    fn explicit_record_removal_reports_failure_and_can_be_retried() {
+        let dir = TestDir::new();
+        let files = Files::new(dir.path(), id(1));
+        fs::create_dir(files.path("json")).unwrap();
+        assert!(files.remove_record().is_err());
+        assert!(files.path("json").is_dir());
+        fs::remove_dir(files.path("json")).unwrap();
+        files.write_record(&record()).unwrap();
+        files.remove_record().unwrap();
+        assert!(!files.path("json").exists());
+        files.remove_record().unwrap();
+    }
+
     fn id(n: u8) -> HeldId {
         HeldId::from_bytes([n; 16])
     }
@@ -518,6 +659,7 @@ mod tests {
             pid: None,
             holder_start: None,
             pid_start: None,
+            exact_starts: true,
             started: 1,
             boot: boot(),
             version: "1".into(),
@@ -671,6 +813,8 @@ mod tests {
         assert!(same_boot(&boot(), &boot()));
         assert!(same_boot("at 1000", "at 1100"));
         assert!(!same_boot("at 1000", "at 9000"));
-        assert!(!same_boot("abc", "at 9000"));
+        assert!(!same_boot("abc", "abd"));
+        // `sysctl` could not be started for one of them.
+        assert!(same_boot("abc", "at 9000") && same_boot("at 9000", "abc"));
     }
 }

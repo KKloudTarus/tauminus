@@ -1771,22 +1771,31 @@ fn probe_dir(path: &Path, links: &Links) -> Result<PathBuf, FolderProblem> {
 #[cfg(test)]
 fn private_dir(tag: &str) -> PathBuf {
     use std::hash::{BuildHasher, Hasher};
-    #[cfg(unix)]
-    use std::os::unix::fs::DirBuilderExt;
-    loop {
+    create_private_dir((0..128).map(|_| {
         let salt = std::collections::hash_map::RandomState::new()
             .build_hasher()
             .finish();
-        let dir = std::env::temp_dir().join(format!("tauminus-{tag}-{salt:016x}"));
+        std::env::temp_dir().join(format!("tauminus-{tag}-{salt:016x}"))
+    }))
+}
+
+#[cfg(test)]
+fn create_private_dir(candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    for dir in candidates {
         // `create` fails when the name exists, even as a link: nothing planted is reused.
         #[cfg(unix)]
         let created = std::fs::DirBuilder::new().mode(0o700).create(&dir);
         #[cfg(not(unix))]
         let created = std::fs::create_dir(&dir);
-        if created.is_ok() {
-            return dir;
+        match created {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => panic!("cannot create {}: {error}", dir.display()),
         }
     }
+    panic!("all private test directory names are occupied")
 }
 
 #[cfg(all(test, unix))]
@@ -1794,6 +1803,23 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn private_dir_tries_a_new_name_after_a_collision() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let fresh = root.path().join("fresh");
+        let dir = create_private_dir([root.path().to_owned(), fresh.clone()]);
+        assert_eq!(dir, fresh);
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    #[should_panic(expected = "missing/child: ")]
+    fn private_dir_reports_a_missing_parent_without_retrying() {
+        let root = tempfile::tempdir().unwrap();
+        create_private_dir([root.path().join("missing/child"), root.path().join("fresh")]);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1889,6 +1915,8 @@ mod tests {
                 loop {
                     match std::fs::read_to_string(&stat) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        // It went between the open and the read.
+                        Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => break,
                         Ok(s)
                             if s.rsplit_once(") ")
                                 .is_some_and(|(_, state)| state.starts_with('Z')) =>
@@ -2021,7 +2049,6 @@ mod tests {
     #[tokio::test]
     async fn folders_are_told_apart() {
         let dir = private_dir("pty-probe");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("file"), "x").unwrap();
         let probe = |p: &Path| {
@@ -2089,8 +2116,6 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_kills_the_whole_process_group() {
         let dir = private_dir("pty-group");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("pid");
         let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
         let request = run(&["sh", "-c", &script]).limited(100, Duration::from_millis(500));
@@ -2204,7 +2229,6 @@ mod tests {
     async fn a_folder_that_lists_but_cannot_be_entered_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = private_dir("pty-noexec");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o644)).unwrap();
         let sub = dir.join("sub");
@@ -2229,7 +2253,6 @@ mod tests {
     #[tokio::test]
     async fn a_parent_segment_would_pick_another_folder_through_a_link() {
         let dir = private_dir("pty-link");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("real/sub")).unwrap();
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::create_dir_all(dir.join("real/y")).unwrap();
@@ -2252,8 +2275,6 @@ mod tests {
     async fn a_program_in_the_folder_is_never_run_by_a_probe() {
         use std::os::unix::fs::PermissionsExt;
         let dir = private_dir("pty-hostile");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("ran");
         for name in ["true", "cmd", "sh"] {
             let program = dir.join(name);
@@ -2304,8 +2325,6 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = private_dir(&format!("pty-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         // Resolved once, so a path the system returns is compared with one
         // rooted where the system puts it (macOS keeps the temp folder under
         // a link).

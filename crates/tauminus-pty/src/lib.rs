@@ -22,6 +22,8 @@
 
 #[cfg(unix)]
 mod bundled_helper;
+#[cfg(windows)]
+mod console_host;
 mod file_stamp;
 mod foreground;
 pub mod held;
@@ -31,6 +33,8 @@ mod integration;
 mod local_fs;
 #[cfg(unix)]
 pub use bundled_helper::{installed_helper, verified_bundled_helper};
+#[cfg(windows)]
+pub use console_host::use_shipped_console_host;
 mod local_host;
 #[cfg(unix)]
 mod login_path;
@@ -39,6 +43,7 @@ pub use login_path::{LoginShell, read_login_path, read_path_of};
 mod process;
 pub mod share_links;
 mod shells;
+pub mod wsl;
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
@@ -166,6 +171,9 @@ fn spawn(
     shell: &LocalShell,
     size: TerminalSize,
 ) -> Result<TerminalStream, LaunchError> {
+    // Every test that opens a terminal does so with the shipped host.
+    #[cfg(all(test, windows))]
+    console_host::tests::pick_for_tests();
     #[cfg(windows)]
     prepare(&mut command)?;
     #[cfg(windows)]
@@ -230,7 +238,7 @@ fn spawn(
             let Ok(child) = waiting.recv() else { return };
             let code = process::wait_for_exit(child, &waiting_guard);
             let _ = reader_done_rx.recv_timeout(EXIT_DRAIN);
-            let _ = events_tx.blocking_send(TerminalEvent::Exited { code });
+            let _ = events_tx.blocking_send(TerminalEvent::Exited { code, signal: None });
         })?;
 
     let child = pair.slave.spawn_command(command).map_err(|error| {

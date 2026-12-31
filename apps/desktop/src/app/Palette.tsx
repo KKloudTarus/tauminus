@@ -31,7 +31,7 @@ import {
   TerminalMark,
   Wrench,
 } from "@/design/icons.tsx";
-import { composing } from "@/design/focus.ts";
+import { composing, stillAtPick } from "@/design/focus.ts";
 import { useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 
@@ -45,11 +45,21 @@ import type { PaletteScope } from "@/app/window-state.ts";
 
 const noSubscribe = () => () => {};
 
-export function Palette({ shell }: { shell: Workbench }) {
+export function Palette({
+  shell,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  onShowWorkspace?: (mayFocus: () => boolean) => void;
+}) {
   const { paletteOpen, paletteScope } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [recent, setRecent] = useState<string[]>([]);
   const [taskProject, setTaskProject] = useState<ProjectView>();
-  const open = useOpenRow(shell, () => shell.setPaletteOpen(false));
+  const open = useOpenRow(shell, (noneNewer) => {
+    shell.setPaletteOpen(false);
+    // On the phone the Agents screen would stay over the pane.
+    onShowWorkspace?.(noneNewer);
+  });
   return (
     <>
       {paletteOpen && (
@@ -57,6 +67,11 @@ export function Palette({ shell }: { shell: Workbench }) {
           key={paletteScope}
           shell={shell}
           openAgent={open}
+          showTab={(tabId) => {
+            const mayFocus = stillAtPick();
+            shell.tabs.showTabFromPalette(tabId);
+            if (shell.workspace.activeTab?.id === tabId) onShowWorkspace?.(mayFocus);
+          }}
           openTaskWorktrees={setTaskProject}
           scope={paletteScope}
           recent={recent}
@@ -80,6 +95,7 @@ export function Palette({ shell }: { shell: Workbench }) {
 function PaletteDialog({
   shell,
   openAgent,
+  showTab,
   openTaskWorktrees,
   scope,
   recent,
@@ -87,6 +103,7 @@ function PaletteDialog({
 }: {
   shell: Workbench;
   openAgent: (row: AgentRowView) => void;
+  showTab: (tabId: string) => void;
   openTaskWorktrees: (project: ProjectView) => void;
   scope: PaletteScope;
   recent: readonly string[];
@@ -107,8 +124,14 @@ function PaletteDialog({
 
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
+  // Passed on, not read inside: a pane can be renamed with no tab name changing.
+  const agentNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
   const agentList = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
+  );
+  const observed = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
   );
   const projectStatus =
     projects.status === "loading"
@@ -135,6 +158,9 @@ function PaletteDialog({
     openAgent,
     agentList,
     { selectedProject, open: openTaskWorktrees },
+    observed.runs,
+    agentNames,
+    showTab,
   );
   return <PaletteSearch {...{ shell, scoped, recent, noteRecent, commands, projectStatus }} />;
 }

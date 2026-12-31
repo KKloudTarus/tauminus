@@ -31,10 +31,12 @@ contract first. This ADR is that contract; it adds no probe, no transport
 wiring, no store and no UI.
 
 Observation is passive (epic constraints 1 to 4): no injection, hooks,
-wrappers, synthetic input or polling at an idle prompt; an observed run
-supports focus and the explanation of its source only, never control,
-grants or automation; no PID, path, argument, environment, transcript or
-message reaches IPC or telemetry, and nothing observed is stored.
+wrappers, synthetic input or polling at an idle prompt (the one byte string
+written to a terminal is the answer to its own OSC 7501 query); an observed run
+supports focus, a seen mark and the explanation of its source only, never
+control, grants or automation; no PID, path, argument, environment,
+transcript or message reaches IPC or telemetry, and nothing observed is
+stored.
 
 ## Decision
 
@@ -76,8 +78,9 @@ and its descendants, the Linux and macOS adapters to the PTY's foreground
 process group.
 A stream mints no root when its shell's processes are not this machine's
 to read: a non-PTY transport, or a local PTY running `wsl.exe` or an SSH
-client. An agent is never inferred from those, and their panes stay on the
-legacy path.
+client. No process is ever inferred for those: their panes stay on the legacy
+path, and an agent shows in them only by what it reports (see Runs known by
+their reports alone).
 
 ### The adapter port
 
@@ -157,7 +160,8 @@ inside `ObservationHub::batch`:
 | Producer call | When | Effect |
 |---|---|---|
 | `report(session, generation, process, status)` | A confirmed candidate, or new activity | Starts or updates the run |
-| `status_report(session, generation, process, report, stamp)` | An OSC 7501 report in the pane's output | Sets the run's activity (see Activity of an observed run) |
+| `status_report(session, generation, process, report, stamp)` | A change of the pane's OSC 7501 records | Sets the run's activity (see Activity of an observed run) |
+| `status_gap(session, generation, process)` | Changes of the records were lost | A turn end after it counts as a new result |
 | `mark_stale(session, generation)` | A transient read failure, a failed exit registration, a disconnect, another program in front after a prompt | The run stays, stale |
 | `mark_fresh(session, generation, process)` | A read verified a stale run's process again, after a read failure, a failed exit registration or a reconnect | Only the stale flag changes; another process is refused (`IdentityChanged`) |
 | `advance(session, generation)` | A reset, a run replacement, a verified prompt return | Removes the run; new generation |
@@ -183,8 +187,9 @@ never disagree with the runs.
 
 ### The snapshot and subscription port
 
-`Observations` is the consumer's port, read only: `capability(host)`,
-`detector(session)`, `subscribe()` and `snapshot()`.
+`Observations` is the consumer's port: `capability(host)`,
+`detector(session)`, `subscribe()` and `snapshot()` read, and `seen(id, serial)`
+takes a seen mark, the one thing a consumer writes.
 
 1. Subscribe, then take a snapshot. Its watermark is the number of the last
    change it includes.
@@ -228,9 +233,13 @@ exactly these keys, checked by a serialization test against an allowlist:
 | `observationId` | Opaque string |
 | `sessionId` | The pane's `SessionHandle` |
 | `generation` | Number |
+| `startOrder` | Immutable chronological string, compared lexically |
 | `cliId` | The catalog id |
 | `activity` | `ActivityView` |
 | `inputKind`, `result`, `source` | As on managed rows, or `null` |
+| `rule` | Nullable rule reference: `ObservedRuleView` with its id and version |
+| `resultSerial` | The turn-end serial, as decimal text |
+| `unseen` | Boolean: a result, not Cancelled, this device has not shown |
 | `stale` | Boolean |
 | `revision` | Number |
 
@@ -258,7 +267,7 @@ publishes removals, then badges, then upserts.
 
 ### Commands
 
-Five desktop commands carry the views (#1047):
+Six desktop commands serve the views (#1047, #1182):
 
 | Command | Returns |
 |---|---|
@@ -267,6 +276,7 @@ Five desktop commands carry the views (#1047):
 | `observed_agents_release(subscription)` | Nothing; ends that subscription |
 | `observed_agents_capability(host)` | `ObserverCapabilityView` for a host, `null` for This computer |
 | `observed_agents_detector(session)` | `PaneDetectorView`, or `null` for a session with no claim |
+| `observed_agent_seen(observationId, serial)` | Nothing; marks the result seen (see Results, seen marks and notices) |
 
 `watch` subscribes before it returns, so a snapshot taken after it misses
 nothing the channel will not send. Each wake of the forwarding task sends
@@ -275,7 +285,9 @@ stream or a change that cannot be converted sends `gap`. A window holds at
 most eight subscriptions, and a page reload ends them all. The production
 build composes the hub with `ObserverMode::Passive` (#1046): local panes on
 Windows, Linux and macOS (#1052) are claimed by the observer, and a host
-whose probe is unsupported claims its panes `legacy` with `platform`. With `Legacy` every claim reads `legacy` with `disabled`.
+whose probe is unsupported claims its panes `legacy` with `platform` and
+follows their reports. With `Legacy` every claim reads `legacy` with
+`disabled`.
 
 ### Desktop store and pane ownership
 
@@ -323,7 +335,8 @@ the session is managed (`PaneAttach`):
   unsupported (`platform`, `remote`), or the stream has no probe root
   (`remote`: the shell's processes are outside this machine's process tree
   as the observer can read it, as for a serial line or a WSL shell); the
-  view keeps today's behaviour and the hub holds no row for the pane.
+  view keeps today's behaviour. The hub holds no row for the pane, except
+  one its reports alone make (see Runs known by their reports alone).
 - `managed`: the managed path owns and marks the pane; the view starts
   neither.
 
@@ -362,16 +375,21 @@ runs below a `pwsh -s` host. `Start-ThreadJob` has no such host, so an agent
 in one reads as in front and can get the badge.
 
 The observer reads only after evidence: an attach, a reconnect, an accepted
-submit, an OSC 133 boundary or a fresh interactive mode change, within a
-bounded window (the epic proposes probes at 150, 550, 1300 and 2000 ms).
+submit, an OSC 133 boundary, a fresh interactive mode change or a change in
+the pane's OSC 7501 records, within a bounded window (the epic proposes
+probes at 150, 550, 1300 and 2000 ms).
 It never polls an idle prompt. A CLI that starts silently after the window,
 with no new evidence, is missed until the next interaction in that pane.
 The scripts in `foreground-traces.ts` allow for this: each start appears
 within 2 s of its evidence and must show within 3 s.
 
 A row also needs the run's own interactive evidence: a mode the program
-turns on after the submit. A CLI that opens with a plain line prompt, as a
-first-run question or a sign-in start, turns on none. The observer lab met
+turns on after the submit, or an OSC 7501 record naming the product a read
+found. Such a report, as a CLI sends with its trust question, starts the
+check and is the evidence before any mode changes; the process must be
+confirmed all the same. A CLI that opens with a plain line prompt and
+reports nothing, as a first-run question or a sign-in start, gives neither.
+The observer lab met
 this on Windows with Hermes, Goose, Cline, Amp, Cursor CLI and Kiro CLI on
 a machine where they were not set up (`docs/testing/agents/`). Such a run,
 confirmed by two reads, gets the product's badge (#1145): the tab shows
@@ -393,12 +411,13 @@ delayed by 2.5 s.
 
 An agent may go on in a kept shell while the app is away (ADR 0053). When the
 app attaches again, the modes in the holder's picture of the terminal are the
-run's interactive evidence. The agent has only the badge, until it next turns a
-mode on, in two cases: it turned on the keyboard protocol alone, which the
-holder does not keep, or a line was entered before the first read after the
-picture. When the picture makes up for output the app missed, a line entered
-before the gap counts as well, because the shell may have read it after the
-picture was taken. When another agent is found in the place of the listed one,
+run's interactive evidence, and so is a record in the picture that names the
+agent (see Activity of an observed run). Without such a record the agent has
+only the badge, until it next turns a mode on, in two cases: it turned on the
+keyboard protocol alone, which the holder does not keep, or a line was entered
+before the first read after the picture. When the picture makes up for output
+the app missed, a line entered before the gap counts as well, because the shell
+may have read it after the picture was taken. When another agent is found in the place of the listed one,
 the modes in that picture count as the new one's, with the same two exceptions.
 A read that is under way when a picture comes is dropped, as it may have found
 the agent from before. The listed run and its exit wait stay until the next read.
@@ -407,9 +426,11 @@ counts for the agent that is read next.
 
 Panes share one bounded queue for their evidence, and the terminal never waits
 for it. A picture, and whatever finds no room, waits beside the queue and wakes
-the observer: for each pane the latest resync and the latest status report. So
-nothing depends on the pane having more to say. The observer takes all that has
-come before a read decides on a run. A resync stands for all older evidence of
+the observer: for each pane the latest resync, one notice that its records
+changed, and the changes that returns to the prompt cleared from them, of the
+first command to end, which a listed run is in, and of the latest. So nothing
+depends on the pane having more to say. The observer takes all that has come
+before a read decides on a run. A resync stands for all older evidence of
 its pane, also for what is still queued. It says when the shell last came back
 to its prompt, so an agent that was stopped there turns stale behind the next
 program, however full the queue was. A line that found no room voids the
@@ -434,6 +455,62 @@ The epic lets #1046 revise the schedule or the rule on evidence, including
 the interactive evidence it asks for and what an attach may use; a change
 that does so moves the slow windows and those checkpoints in the same pull
 request, with the reason.
+
+### Runs known by their reports alone
+
+A CLI typed into an SSH terminal, a WSL shell or a terminal whose local
+adapter has no usable process probe runs where no process can be read
+(#1184). On local macOS the adapter reads processes where it can (#1052);
+those panes are claimed by the observer. Report-only tracking is selected
+at attach when the probe root is absent or the backend is unsupported. A
+later process-read failure leaves the pane observer-owned; a report alone
+cannot identify its CLI before a process is bound. For a report-only pane
+the report is the only evidence, so it makes the row. This is still only on this computer: the
+reports come out of the terminal's own output, and nothing is installed or
+asked on the host.
+
+The session path picks the kind at attach. An SSH session, and a local one
+whose stream minted no probe root or whose backend is unsupported, is claimed
+with `claim_reports`. The adapter gives no root to `wsl.exe`, Windows'
+`bash.exe`, a distro's launcher and transport clients, so a WSL shell is told
+from another local shell by that alone. Telnet, serial and Mosh panes are not
+followed. A pane is one kind for life: a run with a confirmed process and a
+report-only run never replace each other in it. The view is told the `legacy`
+claim and keeps the path it had.
+
+| Producer call | When | Effect |
+|---|---|---|
+| `followed_report(session, generation, report, stamp, painted)` | A change of the pane's records | An `app` naming a catalog product opens a run; the same product continues it; another replaces it under a new generation |
+| `followed_gap(session, generation)` | Changes of the records were lost | A turn end after it counts as a new result |
+| `mark_stale(session, generation)` | The held session's host cannot be reached | The run stays, marked last known, and counts nowhere |
+| `reports_back(session, generation)` | The same session is reached again | The same row is current |
+| `advance(session, generation)` | 3 s after a `clear` with no report since, or a return to the prompt | Removes the run |
+
+A `clear` makes the activity Unknown. Claude Code sends one after its trust
+question and `idle` 1.6 s later, so the run ends only 3 s after it
+(`CLEAR_ENDS_MS`), on a timer that no process read holds back and that stands
+still while the connection is down. A return to the prompt (OSC 133 `D` or
+primary `A`) ends the run at once. A new SSH shell is a new session and so a
+new row; an ended session loses its row. No probe, exit wait or screen reader
+runs for such a pane. A report a holder paints on reattach changes a run only
+where it differs, and a run it opens starts with its result seen, so it
+announces no result twice. The app's own launches over SSH are claimed
+`Managed` and never get a second row. Such a pane takes no room in the shared
+queue: what it says waits beside it, as whatever finds no room there does, with
+one report notice at most, and the records keep a bounded number of changes. So
+a flood of reports grows nothing and leaves the queue to other panes, and a
+return to the prompt is taken after what the ended command left and before what
+the next one said.
+
+The app answers the OSC 7501 query over SSH as it does locally. A held
+session's holder answers for its own, and nothing is written to Telnet, serial
+or Mosh.
+
+**Known limit.** Without a readable process, any program that prints a valid
+report can create a row, such as a file printed with `cat`. It can add a wrong
+row and one notice for each cooldown. It opens no gate, sends nothing and
+starts nothing. The wrong row goes at the next prompt when shell integration
+is on, otherwise when the pane closes.
 
 ### Evidence slots
 
@@ -475,26 +552,47 @@ failed, blocked or unsupported, with its reason.
 
 ### Activity of an observed run
 
-An observed run starts with Unknown activity, and one kind of evidence can
-change it: an OSC 7501 report the pane's output carries, of the root record,
-naming the run's product in `app` (#1049). The producer hands each report to
+An observed run starts with Unknown activity, and two kinds of evidence can
+change it: an OSC 7501 report the pane's output carries, naming the run's
+product in `app` (#1049, #1181), and the screen rules (#1183, below). The session keeps the reports as the records
+of ADR 0037: the root record, and the children that wait for the user. The
+producer hands each change of them, in order, to
 `status_report(session, generation, process, report, stamp)`, which runs it
 through the status machine of ADR 0037, so report numbering, precedence and
 the `clear` release hold as for a managed launch, and a request's kind and a
-turn's result stay apart from its activity. A report read before the run was
-found (`NoRun`), under a generation the pane has left, for another process,
-of a child record or naming another product or none (`Unbound`) is refused,
-except the root record's release (`state=clear` with no `app`), which Codex
-0.180.0 sends when it exits: a release can only make the activity Unknown.
+turn's result stay apart from its activity.
+
+A report from a pane with a probe root and no confirmed process starts the
+check and waits in the records, and no row of such a pane ever comes from a
+report alone. A record naming the
+product a read found is also the interactive evidence that binds it, so a CLI
+that asks before it turns any mode on is found. Binding comes first and the
+waiting changes are applied in the same batch, so the row starts at what the
+CLI said. The reports go when the prompt returns (OSC 133 `D` or primary `A`),
+the process exits or another replaces it. A run of the command that ended at
+the prompt still hears what waited, such as its `done`, and takes no later
+command's reports. Lost evidence loses no report, since the records hold them. A
+read that finds nothing in front drops the reports that came before it was
+issued and keeps the later ones: a new CLI keeps what it said while the read
+was out, and a report a command printed, in a shell without marks, does not
+become the state of a CLI started afterwards.
+While a run is bound, another product's reports do not reach its records.
+They wait aside, and so does a holder's picture, which may be of a program
+that took the run's place: one program's records at the most. A read issued
+after them that finds the run still in front drops them, as the end of the
+command does. Once the run's process is gone they become the pane's records
+and wait for a process of that product to be confirmed, so a successor that
+asked once shows Needs input without asking again. `status_report`
+also refuses a change under a generation the pane has left, for another
+process or naming another product or none (`Unbound`), except the release
+(`state=clear` with no `app`), which Codex 0.180.0 sends when it exits: a
+release can only make the activity Unknown.
 
 Nothing else sets it. A hook needs the launch key an observed run never has.
-Screen rules are not taken: they were measured on managed launches, and an
-observed run gives no held-out trace that they add requests without false
-ones. OSC 9, OSC 777, BEL, the title, silence, output volume, process
-presence and exit codes prove no work and no result. The app answers no
-query: Claude Code 2.1.355 asks `OSC 7501 ; ?` at start on Windows and Linux
-and then sends no report, and Codex sends none, so both stay Unknown
-(`tests/fixtures/*/no-prompt-*.bin` in `tauminus-agents`).
+OSC 9, OSC 777, BEL, output volume, process presence and exit codes prove no
+work and no result. The app answers the OSC
+7501 query (ADR 0037, amended by #1181), which Claude Code needs before it
+reports anything.
 
 The sixteen expansion products (#1062 to #1077) needed three more things a
 slot can say, each still read from the product's own `--help`:
@@ -603,9 +701,79 @@ as a graphical program has, or whose console cannot be read is still taken as
 the pane's. So is a program run by `Start-ThreadJob`, which has no host: it
 is a direct child of the shell on the shell's console.
 
+#### The screen of an observed run
+
+Amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183).
+The screen rules of ADR 0037 read the screen of a bound run, so that a CLI
+with no status reports shows a status. Only a confirmed interactive run is
+read: a badge, and so every one-shot command, is not.
+
+The producer asks the session for a reader when a run is bound. The session's
+pump makes it between two batches of output, from a checkpoint of its screen
+model (size, what draws the screen, and the title and progress the running
+command set), so the reader hears every byte after the checkpoint and none
+before it. The checkpoint does not pass through the reader's bounded queue,
+and no report in old output is read as new. A reader goes with its run, its
+generation and its pane. One that lost output, or whose holder drew another
+screen, is replaced from a new checkpoint after 1 s. While a holder paints, the
+reader decides nothing and none is made, since half a picture is no screen; the
+same picture again leaves the reader as it was.
+
+From a return of the shell to its prompt until a read finds the run in front
+again, the reader decides nothing and nothing it says counts: another program
+may be writing. A read that finds the job stopped at the prompt is such a
+return, also in a shell that sends no marks. A read that finds the run lets it
+go on, with its waits counted from where they started. A run that is stale
+then, as when it was stopped there, has no reader until a read finds it in
+front.
+
+An OSC 133 output mark starts a fresh title and progress record. Without
+marks, submitting a line starts that record, even if the reader starts before
+the command prints anything. The terminal view keeps its last title.
+
+There is no reader while the run's records hold an OSC 7501 report, and what
+the screen said before goes with the first report. A `clear` with no report to
+release changes nothing, the reader included. A row the screen set names
+its rule and the rule set's version, and no text of the screen reaches a row,
+IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.
+
+### Results, seen marks and notices (#1182)
+
+A run counts its turn ends in a **result serial**, the status machine's, and
+keeps the serial this device last showed, its **seen mark**. `seen(id, serial)`
+takes only the serial on show: an older or a later one changes nothing. Both
+are part of what makes a row differ from the one published, so a change of the
+mark alone reaches the view. Both stay with the run through a rebind. Seen
+marks live in memory only, so after a restart of the app a held terminal's
+painted `done` shows as Done, not opened yet. What the first picture of a
+terminal from before this run shows is old news, and no notice tells it: a
+result, an open question or one asked by the screen it paints. Only a change
+after that picture is told. A run known by its reports alone is the exception:
+one a painted report opens starts with its result seen (see Runs known by their
+reports alone).
+
+A run reads as a managed agent does: one table of spec 9.2 gives its word, and
+it counts in the attention count. It also notifies as one (spec 17): Needs
+input and Failed at once, Done after 1.5 s if still unseen, with one gate, the
+same cooldowns and the same settings. The gate names a run by its pane's
+session, which the view reports for the selected pane, so a run found in the
+pane the user looks at raises nothing. Runs read in a new snapshot, at the
+start or after a gap, raise nothing. A click on a notice focuses the run's
+pane while that observation id still holds it, and otherwise nothing.
+
 ### WSL
 
-A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
+New tab's Windows launcher lists installed user distributions by reading the
+user's WSL registration; it does not execute `wsl.exe` to discover them.
+Choosing a distribution starts `wsl.exe --distribution <name>`, with the
+verified name as one argument. This stream has no process probe root and
+uses the report-only path described above from its first attach. The holder
+persists `HeldNote.reports_only`, so reattaching after an app restart does
+not promote that stream to process tracking. Older notes without this field
+keep their previous behavior. Listing distributions is a launcher operation;
+the observer still never lists, wakes or starts a distribution.
+
+A WSL pane has no process tracking, with `Remote` (#1053). On Windows the only
 process this machine can read for it is the launcher: `wsl.exe`, the
 `bash.exe` Windows ships (in a system folder, as an app execution alias, or
 found by `PATH` under its bare name), or a distro's launcher such as
@@ -627,8 +795,8 @@ generation. That backend would declare its own capability.
 
 ### SSH
 
-An SSH pane is unsupported, with `Remote` (#1054). A shell channel carries
-bytes, a PTY size and an exit status, and nothing about which process
+Probing an SSH pane is unsupported, with `Remote` (#1054). A shell channel
+carries bytes, a PTY size and an exit status, and nothing about which process
 holds its foreground. The remote pid, the host's name, prompt text,
 titles and OSC marks all come from the remote side, and any program can
 print them. Learning the foreground process would take a reader on the
@@ -636,20 +804,19 @@ host: an extra channel, an `exec` or a helper. The observer does none of
 these.
 
 So an SSH stream mints no probe root, and no saved host registers an
-observer backend. Every SSH pane is claimed for the legacy path with
-`Remote`: it holds no row, its reports are refused, and no reconnect,
-second channel on the same connection or equal pid elsewhere moves a run
-to or from it. A disconnect ends the pane's attention without being taken
-as proof that the run exited. A managed launch over SSH keeps its managed
-claim. `tauminus-ssh/tests/observer_requests.rs` records every request an
-in-process server receives while two shells on one connection print a
-spoofed title, prompt marks and an agent's name. The server gets the
-session, PTY and shell requests, and the window changes the user made.
-There is no `exec`, no subsystem and no extra channel. Supporting SSH
-needs a host backend with a verified foreground identity tied to host,
-connection instance, channel, PTY, pane and generation. That backend
-would declare its own capability. A local `ssh.exe` pane gets no root
-either.
+observer backend: no SSH pane is probed. The view gets the legacy claim,
+and a row comes only from the pane's reports (see Runs known by their
+reports alone). No second channel on the same connection or equal pid
+elsewhere moves a run to or from it. A disconnect is not taken as proof that
+the run exited. A managed launch over SSH keeps its managed claim.
+`tauminus-ssh/tests/observer_requests.rs` records every request an in-process
+server receives while two shells on one connection print a spoofed title,
+prompt marks and an agent's name. The server gets the session, PTY and shell
+requests, and the window changes the user made. There is no `exec`, no
+subsystem and no extra channel. Probing over SSH needs a host backend with a
+verified foreground identity tied to host, connection instance, channel, PTY,
+pane and generation. That backend would declare its own capability. A local
+`ssh.exe` pane gets no root either.
 
 ## Consequences
 

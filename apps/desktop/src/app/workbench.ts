@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing } from "@/design/focus.ts";
+import { composing, handKeyboard, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -192,6 +192,7 @@ export class Workbench {
       sessionInfo: undefined,
       sharing: undefined,
       filesBehind: new Set(),
+      fileOverView: undefined,
       fileTabs: new Map(),
       // The defaults until the settings store is read.
       keymap: loadKeymap(undefined, this.platform).keymap,
@@ -234,7 +235,6 @@ export class Workbench {
       stopSettings();
       stopVault();
     };
-    this.windowLifecycle.watchLifecycle(options);
     this.hostActions.watchReview();
     // Under "system" the OS can switch light and dark at any time; the
     // terminals re-read their colors then, as they do for a chosen theme.
@@ -269,6 +269,7 @@ export class Workbench {
       return spec.key && terminal.getStatus().kind !== "exited" ? agentKeyId(spec.key) : null;
     });
     this.agentActivity.watchSessions();
+    this.windowLifecycle.watchLifecycle(options);
     this.workspace.subscribe(() => this.tabs.syncWatched());
     this.terminalTools.watchHistoryPolicy();
     // A closed pane leaves the broadcast. Read from the layout, which
@@ -496,9 +497,92 @@ export class Workbench {
     return tab ? this.workspace.terminal(tab.focused) : undefined;
   }
 
-  focusActivePane(): void {
+  #finishing = false;
+
+  /** Whether {@link finishPick} runs. */
+  get finishingPick(): boolean {
+    return this.#finishing;
+  }
+
+  /**
+   * Runs `rest`, what is left of a pick that was counted before. Where it moves the keyboard counts
+   * as no pick: one made meanwhile, as a click on a notice, is newer. A tab it shows still counts.
+   */
+  finishPick(rest: () => void): void {
+    const before = this.#finishing;
+    this.#finishing = true;
+    try {
+      handKeyboard(rest);
+    } finally {
+      this.#finishing = before;
+    }
+  }
+
+  /** The question of the late handoff that runs, until its frame. */
+  #late: (() => boolean) | undefined;
+
+  /** Whether a pane shown now may take the keyboard. */
+  mayTakeKeyboard(): boolean {
+    return this.#late?.() ?? true;
+  }
+
+  /**
+   * Hands the keyboard to the active pane in the next frame, unless the person goes to a text field
+   * before it. `mayFocus` is asked again in that frame, and by a pane drawn meanwhile.
+   */
+  focusActivePane(mayFocus?: () => boolean): void {
+    if (!this.#finishing) this.workspace.noteChoice();
+    const noField = noFieldSince();
+    // A call while a late handoff may still move the keyboard is a part of it, as its dismissal.
+    const late = mayFocus ?? (this.#late?.() ? this.#late : undefined);
+    this.#late = late;
     // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => this.focusShownPane());
+    requestAnimationFrame(() => {
+      const may = this.mayTakeKeyboard() && (late?.() ?? true) && noField();
+      if (late && this.#late === late) this.#late = undefined;
+      if (may) this.finishPick(() => this.focusShownPane());
+    });
+  }
+
+  /**
+   * Focuses the active pane now if it is drawn and nothing is over it, for a key that comes before
+   * the frame of {@link focusActivePane}.
+   */
+  focusDrawnPane(): void {
+    if (this.workAreaCovered() || overlayHasFocus() || this.start.getSnapshot().open) return;
+    if (!this.mayTakeKeyboard() || this.#questionWithKeyboard()) return;
+    if (!this.activeController()?.terminal.element?.checkVisibility()) return;
+    this.finishPick(() => this.focusShownPane());
+  }
+
+  /**
+   * The question that holds the keyboard now: one of a pane, or of a connection in the Inspector or
+   * the file page. Showing another tab could take the keyboard from it, and the answer with it.
+   */
+  #questionWithKeyboard(): Element | undefined {
+    if (typeof document === "undefined") return undefined;
+    const question = "[data-pane-id] dialog, [data-connect-question]";
+    return document.activeElement?.closest(question) ?? undefined;
+  }
+
+  /**
+   * That question now, for {@link questionCame} later. Held weakly: whoever keeps it does not keep
+   * the password typed into a question that is gone.
+   */
+  openQuestion(): WeakRef<Element> | undefined {
+    const question = this.#questionWithKeyboard();
+    return question && new WeakRef(question);
+  }
+
+  /**
+   * Whether a question other than `then` holds the keyboard. Says so, as the agent stays closed. One
+   * in a modal always counts: the modal stays on top and would move the keyboard to another field.
+   */
+  questionCame(then: WeakRef<Element> | undefined): boolean {
+    const now = this.#questionWithKeyboard();
+    if (!now || (now === then?.deref() && !now.closest('[aria-modal="true"]'))) return false;
+    this.toast("Answer the question first, then open the agent again.");
+    return true;
   }
 
   /**
@@ -525,8 +609,12 @@ export class Workbench {
    */
   coverWorkArea(focus: () => boolean): () => void {
     this.#cover = focus;
+    this.agentActivity.coverChanged();
     return () => {
-      if (this.#cover === focus) this.#cover = undefined;
+      if (this.#cover !== focus) return;
+      this.#cover = undefined;
+      // Switching projects can put another editor over the pane in the same render.
+      queueMicrotask(() => this.agentActivity.coverChanged());
     };
   }
 

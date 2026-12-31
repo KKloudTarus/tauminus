@@ -18,6 +18,65 @@ TAUMINUS_SCREENS=/tmp/shots pnpm e2e e2e/screens.spec.ts   # screenshots, see be
 
 Use `--workers=3`; the default of one worker per core overloads the dev server.
 
+## Windows native state notice job
+
+`scripts/check-state-notice-windows.mjs` drives the real Windows WebView and
+IPC using disposable backend and WebView2 profiles. **Run native acceptance
+in a fresh disposable Windows account or VM**, from a clean checkout of the
+reviewed revision, with desktop dependencies and system Microsoft Edge
+installed, and port 9377 free.
+Backend paths alone do not isolate browser storage: legacy workspace import
+runs before the harness can inspect `local_home`.
+Build the frontend after checking out that revision: its revision and entry
+asset are checked against the app's embedded frontend. From `apps/desktop`:
+
+```powershell
+node --test scripts/state-notice-native-profile.test.mjs
+corepack pnpm exec vite build
+cargo build -p tauminus-desktop --locked --features tauri/custom-protocol,bench-mixed-profile
+```
+
+In that disposable account, start the normal app once with
+`TAUMINUS_BENCH_PROFILE` and `WEBVIEW2_USER_DATA_FOLDER` unset. While it runs,
+read its WebView2 `--user-data-dir` from Task Manager or
+`Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'"`.
+Quit the app and close Edge before continuing. Use that existing absolute
+directory, which contains `Default/Local Storage/leveldb`:
+
+```powershell
+node scripts/check-state-notice-windows.mjs <target-directory>/debug/tauminus-desktop.exe . <new-output-directory-outside-checkout> --disposable-account --normal-webview-folder="<normal-WebView2-user-data-directory>"
+```
+
+The opt-in fixture opens a blank page at the app's origin in system Edge,
+using the account's normal WebView2 directory. It requires an absent legacy
+key, then seeds a valid synthetic `tauminus.workspaces` value. A blank page
+also verifies that exact value after the job, without running the app's
+legacy importer during verification. The synthetic workspace must stay out
+of every job backend file. This writes the normal browser profile and must
+only be used in a disposable account or VM. Preserve the job logs and record
+the independent operator and VM/account context with the review evidence.
+
+Every job app is launched with `WEBVIEW2_USER_DATA_FOLDER` set inside its
+own new profile **before startup**. The job checks the browser's actual
+`--user-data-dir`, not only the backend path. The child-process environment
+tests also cover inherited and differently cased Windows overrides.
+
+The native job refuses to start without both normal-profile fixture options.
+The child-process environment tests above run without launching WebView2 and
+can be run on a development account. Do not bypass the native job's account
+guard when a disposable environment is unavailable.
+
+The job
+checks notice read failure/retry, actual folder and filenames after closing
+and restarting, dismissal across another restart with identical archived
+bytes, and explicit reset choices when recovery conditions change. It fails
+on any assertion and writes screenshots and `results.json` with the source
+revision, executable SHA-256, frontend entry, platform, WebView version and
+UTC timestamps. Keep stdout and the output directory as review evidence.
+The harness closes only app and lock-helper processes it starts; profiles
+and archives remain available for inspection. It uses real backend commands
+and does not run against the browser fakes described above.
+
 ## Page objects
 
 `e2e/pages` holds every selector for the window, so a change to the frame
