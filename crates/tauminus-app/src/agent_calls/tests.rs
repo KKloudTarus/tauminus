@@ -657,6 +657,14 @@ impl World {
         running
     }
 
+    /// What `other` gave. This thread also drives what `other` waits for, so
+    /// it must not block.
+    async fn joined<T: Send + 'static>(running: &Mutex<Option<std::thread::JoinHandle<T>>>) -> T {
+        let thread = lock(running).take().unwrap();
+        let join = tokio::task::spawn_blocking(|| thread.join().unwrap());
+        join.await.unwrap()
+    }
+
     /// A headless run prints `output` and exits with no error.
     async fn prints(&self, id: &str, output: &str) {
         let session = self.session(id);
@@ -2493,7 +2501,7 @@ async fn a_message_sent_while_the_stop_hook_runs_is_not_left_behind() {
     let (calls, to) = (world.calls.clone(), id.clone());
     let running = world.during_a_stop(async move { calls.send(shell, &to, "more").await });
     let reply = world.stops(&id, "done").await;
-    let sent = lock(&running).take().unwrap().join().unwrap();
+    let sent = World::joined(&running).await;
     settle().await;
     let delivered = world.delivered().iter().any(|(_, t)| t.ends_with("more"));
     match sent {
@@ -2521,7 +2529,7 @@ async fn two_stop_hooks_at_once_deliver_a_held_message_once() {
         calls.hook(session, "codex", &hook).await
     });
     let first = world.stops(&id, "done").await;
-    let second = lock(&running).take().unwrap().join().unwrap();
+    let second = World::joined(&running).await;
     assert_eq!(first.stdout, "[tauminus from a0000000]\nmore");
     assert_eq!(second.stdout, "");
 }
