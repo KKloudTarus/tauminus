@@ -1684,9 +1684,8 @@ impl AgentCalls {
             entry.started = false;
             entry.hook_result = None;
             entry.stopped_turn = None;
-            if !parts.task_in_args {
-                entry.task.clone_from(&ctx.task);
-            }
+            // Also one that an earlier run never took goes.
+            entry.task = ctx.task.clone().filter(|_| !parts.task_in_args);
             // A headless run works as soon as its process starts.
             if run.headless {
                 self.apply(&mut book, session, AgentEvent::Working)

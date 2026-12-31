@@ -2943,6 +2943,27 @@ async fn a_worker_that_is_closing_gets_no_message_and_its_end_counts_them() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_task_its_run_never_took_does_not_go_to_the_next_run() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "first").await;
+    world.works(&id).await;
+    world.exits(&id, 0).await;
+    let not_in_args = &world.adapters.task_not_in_args;
+    not_in_args.store(true, Ordering::SeqCst);
+    let sent = world.calls.send(shell, &id, "second").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    // Before its CLI has started.
+    world.exits(&id, 1).await;
+    not_in_args.store(false, Ordering::SeqCst);
+    let sent = world.calls.send(shell, &id, "third").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    world.works(&id).await;
+    assert_eq!(world.tasks(), ["first", "second", "third"]);
+    assert!(world.delivered().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_end_counts_held_messages_whose_run_did_not_open() {
     let world = world();
     let root = world.root(0).await;
