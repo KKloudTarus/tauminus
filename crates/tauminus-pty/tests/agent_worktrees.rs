@@ -1311,6 +1311,7 @@ async fn b1228_a_private_branch_renamed_away_before_its_check_is_reported_where_
             {
                 let repo = repo.lock().unwrap().clone();
                 git_sync(&repo, &["branch", "-m", private, "task/stolen"]);
+                git_sync(&repo, &["branch", "-c", "task/stolen", "task/copy"]);
             }
         }
     };
@@ -1677,6 +1678,11 @@ async fn git_cannot_remove_a_recreated_sibling_when_it_drops_the_record() {
     assert!(error.to_string().contains(&branch));
     let folder = old.file_name().unwrap().to_str().unwrap();
     assert!(error.to_string().contains(folder), "{error}");
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].branch, branch);
+    let note = rows[0].recovery.as_deref().unwrap();
+    assert!(note.ends_with("Unverified folder"), "{note}");
 }
 
 #[tokio::test]

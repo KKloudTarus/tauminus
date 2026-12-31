@@ -1628,7 +1628,8 @@ The app can update itself. It only checks agent CLIs on a host.
   WSL do not, so the checkout stays there.
   After a move the checkout stays at its hidden path if cleanup stops.
   Task worktrees lists hidden checkouts and private branches with their
-  commits, also when a private branch was renamed since. A branch that could
+  commits, also when a private branch was renamed since, as long as Git keeps
+  its log. A branch that could
   not be deleted keeps its private name. An uncertain location is marked as
   such.
 - Worktrees isolate files, not shared resources: two worktrees can still

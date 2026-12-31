@@ -1026,19 +1026,29 @@ impl Projects {
                 .bind(&HostRef::Local, false)
                 .await
                 .map_err(exec_failure)?;
-            for row in hidden {
+            for mut row in hidden {
                 // An ordinary checkout beside a repository named `.repo` has such a name too.
                 if entries.iter().any(|entry| entry.path == row.path) {
                     continue;
                 }
-                // A crash can leave the folder without its `.git` link.
-                if !host
+                if host
                     .path_absent(row.path.as_str())
                     .await
                     .map_err(exec_failure)?
                 {
-                    entries.push(row);
+                    continue;
                 }
+                // Without its `.git` link it can be a folder made there since.
+                let link = git_path(&row.path, ".git")?;
+                let linked = matches!(host.inspect_file(link.as_str()).await, Ok(Some(_)));
+                if let Some(note) = &mut row.recovery {
+                    note.push_str(if linked {
+                        " Checkout"
+                    } else {
+                        " Unverified folder"
+                    });
+                }
+                entries.push(row);
             }
         }
         // A private branch can have another name by now. Its reflog says which it had.
@@ -1052,8 +1062,8 @@ impl Projects {
             return Err(TaskWorktreeError::List);
         }
         let renamed: Vec<_> = renamed_branches(&log.stdout)
-            .filter(|(_, former, _)| is_private(former))
-            .map(|(branch, _, _)| format!("refs/heads/{branch}"))
+            .filter(|(_, former)| is_private(former))
+            .map(|(branch, _)| format!("refs/heads/{branch}"))
             .collect();
         let private = format!("refs/heads/{REMOVING}");
         let format = "--format=%(refname) %(objectname)";
@@ -1895,21 +1905,19 @@ async fn surviving_branch(
         return Err(TaskWorktreeError::Check);
     }
     let found: Vec<_> = renamed_branches(&log.stdout)
-        .filter(|(_, former, _)| *former == private)
-        .map(|(branch, _, given)| (branch, given))
+        .filter(|(_, former)| *former == private)
         .collect();
-    // A copy of the branch has its reflog too.
-    let kept = found.iter().find(|(branch, given)| branch == given);
-    match (kept, found.as_slice()) {
-        (Some((branch, _)), _) | (None, [(branch, _)]) => Ok(Some((*branch).to_owned())),
-        (None, []) => Ok(None),
-        (None, _) => Err(TaskWorktreeError::Check),
+    match found.as_slice() {
+        [(branch, _)] => Ok(Some((*branch).to_owned())),
+        [] => Ok(None),
+        _ => Err(TaskWorktreeError::Check),
     }
 }
 
 /// Where private branches lie.
 const REMOVING: &str = "tauminus-removing/";
 const RENAMED: &str = "Branch: renamed refs/heads/";
+const COPIED: &str = "Branch: copied refs/heads/";
 
 /// Whether [`private_branch`] can have made this name.
 fn is_private(branch: &str) -> bool {
@@ -1919,29 +1927,36 @@ fn is_private(branch: &str) -> bool {
         .is_some_and(|(name, suffix)| task_name(name) && removal_nonce(suffix))
 }
 
-/// Asks for the branches whose former name starts with `private`.
+/// Asks for the branches whose former name starts with `private`, and for all copies.
 fn rename_search(repository: &HostPath, private: &str) -> ExecRequest {
-    let filter = format!("--grep-reflog={RENAMED}{private}");
+    let renamed = format!("--grep-reflog={RENAMED}{private}");
+    let copied = format!("--grep-reflog={COPIED}");
     let args = [
         "log",
         "-g",
         "--branches",
         "--format=%gD %gs",
         "--fixed-strings",
-        &filter,
+        &renamed,
+        &copied,
     ];
     crate::project_git::request(repository, &args, 1024 * 1024, Duration::from_secs(15))
         .with_stderr(4096)
 }
 
-/// The name a branch has now, a former one and the one it got instead of that.
-fn renamed_branches(log: &[u8]) -> impl Iterator<Item = (&str, &str, &str)> {
-    log.split(|byte| *byte == b'\n').filter_map(|line| {
+/// The name a branch has now and a former one. A copy starts with the log of its origin, whose
+/// names it never had. The log has the newest entry first.
+fn renamed_branches(log: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let mut copies = Vec::new();
+    log.split(|byte| *byte == b'\n').filter_map(move |line| {
         let line = std::str::from_utf8(line).ok()?;
         let (branch, rest) = line.split_once("@{")?;
+        if rest.contains(COPIED) {
+            copies.push(branch);
+        }
         let (_, renamed) = rest.split_once(RENAMED)?;
-        let (former, given) = renamed.split_once(" to refs/heads/")?;
-        Some((branch, former, given))
+        let (former, _) = renamed.split_once(" to refs/heads/")?;
+        (!copies.contains(&branch)).then_some((branch, former))
     })
 }
 
@@ -2560,7 +2575,7 @@ fn interrupted_checkout(
     }
     let branch = head.unwrap_or("detached HEAD").to_owned();
     let tip = commit.unwrap_or("unknown");
-    let note = format!("Interrupted removal. {branch} at {tip}. Checkout");
+    let note = format!("Interrupted removal. {branch} at {tip}.");
     Some(TaskWorktree {
         path: path.clone(),
         branch,
