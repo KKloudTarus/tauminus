@@ -393,6 +393,7 @@ fn replies_are_written_as_the_protocol_has_them() {
         detail: None,
         path: None,
         branch: None,
+        dropped: 0,
     };
     let ended = Status {
         state: WireState::Ended,
@@ -401,6 +402,7 @@ fn replies_are_written_as_the_protocol_has_them() {
         detail: Some("d".into()),
         path: Some("/p".into()),
         branch: Some("task/x".into()),
+        dropped: 2,
         ..status.clone()
     };
     let working = Status {
@@ -437,7 +439,7 @@ fn replies_are_written_as_the_protocol_has_them() {
         ),
         (
             Reply::Status(ended),
-            json!({"v":1,"id":"78ef105c","state":"ended","reason":"closed by the user","detail":"d","path":"/p","branch":"task/x"}),
+            json!({"v":1,"id":"78ef105c","state":"ended","reason":"closed by the user","detail":"d","path":"/p","branch":"task/x","dropped":2}),
         ),
         (Reply::NoneRunning, json!({"v":1,"result":"none running"})),
         (

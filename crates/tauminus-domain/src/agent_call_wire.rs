@@ -219,6 +219,8 @@ pub struct Status {
     /// A worktree and a branch that remain.
     pub path: Option<String>,
     pub branch: Option<String>,
+    /// Held messages that the end dropped.
+    pub dropped: usize,
 }
 
 impl fmt::Debug for Status {

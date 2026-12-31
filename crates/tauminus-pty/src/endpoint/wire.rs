@@ -209,5 +209,8 @@ fn about(status: &Status) -> Value {
     put(&mut value, "detail", status.detail.as_deref());
     put(&mut value, "path", status.path.as_deref());
     put(&mut value, "branch", status.branch.as_deref());
+    if status.dropped > 0 {
+        value["dropped"] = status.dropped.into();
+    }
     value
 }

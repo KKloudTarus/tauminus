@@ -163,19 +163,46 @@ impl StopReport {
     /// The message about this stop to the opener of agent `id`.
     #[must_use]
     pub fn message(&self, id: &str) -> String {
-        let mut lines = vec![match &self.detail {
-            Some(detail) => format!("{}: {detail}", self.reason.label()),
-            None => self.reason.label().to_owned(),
-        }];
-        lines.extend(self.path.iter().map(|path| format!("worktree: {path}")));
-        lines.extend(self.branch.iter().map(|branch| format!("branch: {branch}")));
-        if self.dropped > 0 {
-            let s = if self.dropped == 1 { "" } else { "s" };
-            lines.push(format!("not delivered: {} held message{s}", self.dropped));
-        }
-        lines.extend(self.shown_answer(id).filter(|answer| !answer.is_empty()));
-        marked(id, &lines.join("\n"))
+        report_text(
+            id,
+            self.reason.label(),
+            self.detail.as_deref(),
+            self.path.as_deref(),
+            self.branch.as_deref(),
+            self.dropped,
+            self.shown_answer(id).as_deref(),
+        )
     }
+}
+
+/// What the opener's message and `wait` both say about a stop of agent `id`.
+/// `answer` is the part to show.
+#[must_use]
+pub fn report_text(
+    id: &str,
+    reason: &str,
+    detail: Option<&str>,
+    path: Option<&str>,
+    branch: Option<&str>,
+    dropped: usize,
+    answer: Option<&str>,
+) -> String {
+    let mut lines = vec![match detail {
+        Some(detail) => format!("{reason}: {detail}"),
+        None => reason.to_owned(),
+    }];
+    lines.extend(path.map(|path| format!("worktree: {path}")));
+    lines.extend(branch.map(|branch| format!("branch: {branch}")));
+    if dropped > 0 {
+        let s = if dropped == 1 { "" } else { "s" };
+        lines.push(format!("not delivered: {dropped} held message{s}"));
+    }
+    lines.extend(
+        answer
+            .filter(|answer| !answer.is_empty())
+            .map(str::to_owned),
+    );
+    marked(id, &lines.join("\n"))
 }
 
 impl fmt::Debug for StopReport {

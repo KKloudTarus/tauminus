@@ -51,6 +51,7 @@ fn status(state: WireState) -> Status {
         detail: None,
         path: None,
         branch: None,
+        dropped: 0,
     }
 }
 

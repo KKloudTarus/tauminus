@@ -3026,3 +3026,30 @@ async fn an_end_counts_held_messages_whose_run_did_not_open() {
     let end = format!("[tauminus from {id}]\nclosed by the user\nnot delivered: 1 held message");
     assert_eq!(world.delivered().pop(), Some((0, end)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_carries_the_count_of_dropped_messages() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(root, &id, "more").await, Ok(Sent::Held));
+    let wait = world.waiting(root, Some(&id)).await;
+    world.exits(&id, 0).await;
+    let status = changed(wait.await.unwrap().unwrap());
+    assert_eq!(status.report.unwrap().dropped, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_during_a_delivery_counts_what_was_not_delivered() {
+    let world = world();
+    let shell = world.shell();
+    let (id, two) = delivering_what_an_esc_left(&world, shell).await;
+    world.exits(&id, 0).await;
+    world.adapters.deliver_gate.release(10);
+    let _ = two.await.unwrap();
+    let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
+    assert_eq!(status.report.unwrap().dropped, 1);
+    assert_eq!(texts(&world), ["one"], "nothing goes to an ended worker");
+}

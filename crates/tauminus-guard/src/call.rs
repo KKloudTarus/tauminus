@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use tauminus_domain::agent_call::{marked, report_text};
 use tauminus_domain::agent_call_wire::{
     Call, ENDPOINT_VARIABLE, ErrorCode, Hook, MAX_LINE, Reply, SESSION_VARIABLE, Start, VERSION,
     Worktree, valid_task_name,
@@ -402,24 +403,20 @@ fn render(call: &Call, reply: &Value) -> Option<String> {
             Some(_) => return None,
             None => {
                 let id = text(reply, "id")?;
-                line(&mut out, &format!("[tauminus from {id}]"));
-                if let Some(reason) = text(reply, "reason") {
-                    match text(reply, "detail") {
-                        Some(detail) => line(&mut out, &format!("{reason}: {detail}")),
-                        None => line(&mut out, reason),
-                    }
-                    if let Some(path) = text(reply, "path") {
-                        line(&mut out, &format!("worktree: {path}"));
-                    }
-                    if let Some(branch) = text(reply, "branch") {
-                        line(&mut out, &format!("branch: {branch}"));
-                    }
-                    if let Some(answer) = text(reply, "answer") {
-                        line(&mut out, answer);
-                    }
-                } else {
-                    line(&mut out, &state_and_time(reply)?);
-                }
+                let dropped = reply.get("dropped").and_then(Value::as_u64);
+                let said = match text(reply, "reason") {
+                    Some(reason) => report_text(
+                        id,
+                        reason,
+                        text(reply, "detail"),
+                        text(reply, "path"),
+                        text(reply, "branch"),
+                        dropped.map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX)),
+                        text(reply, "answer"),
+                    ),
+                    None => marked(id, &state_and_time(reply)?),
+                };
+                line(&mut out, &said);
             }
         },
         Call::Read { .. } => match text(reply, "kind")? {

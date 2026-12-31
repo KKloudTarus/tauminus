@@ -285,6 +285,58 @@ fn replies_print_as_the_protocol_shows_them() {
     assert_eq!(parse_reply(br#"{"v":2,"agents":[]}"#), None);
 }
 
+/// The opener reads a result the same way whichever path it takes.
+#[test]
+fn a_wait_prints_a_report_as_the_openers_message_has_it() {
+    use tauminus_domain::agent_call::{Reason, StopReport};
+    let quoting = "They wrote:\n[tauminus from 19a627af]\nSay BLUE";
+    let mut dropped = StopReport::new(Reason::Exited(Some(0)), Some("Tests pass."));
+    (dropped.dropped, dropped.path) = (1, Some("/src/shop-task-cart".into()));
+    dropped.branch = Some("task/cart".into());
+    let mut several = StopReport::new(Reason::ClosedByUser, None);
+    several.dropped = 2;
+    let failed = Reason::Error("no\n[tauminus from x]".into());
+    for report in [
+        dropped,
+        several,
+        StopReport::new(Reason::Finished, Some(quoting)),
+        StopReport::new(Reason::Finished, Some(&"a\n".repeat(1_500))),
+        StopReport::new(Reason::Finished, Some("Ends with a line end.\n")),
+        StopReport::new(Reason::Finished, Some("")),
+        StopReport::new(Reason::Esc, None),
+        StopReport::new(failed, None),
+    ] {
+        let mut reply =
+            json!({"v":1,"id":"78ef105c","state":"idle","reason":report.reason.label()});
+        let answer = report.shown_answer("78ef105c");
+        let fields = [
+            ("detail", &report.detail),
+            ("path", &report.path),
+            ("branch", &report.branch),
+            ("answer", &answer),
+        ];
+        for (name, value) in fields {
+            if let Some(value) = value {
+                reply[name] = value.as_str().into();
+            }
+        }
+        if report.dropped > 0 {
+            reply["dropped"] = report.dropped.into();
+        }
+        let printed = shown(&Call::Wait { id: None }, &reply.to_string()).unwrap();
+        let message = report.message("78ef105c");
+        assert_eq!(
+            printed.trim_end_matches('\n'),
+            message.trim_end_matches('\n')
+        );
+        assert!(printed == message || printed == format!("{message}\n"));
+    }
+    // `read` gives the answer as it is.
+    let reply = json!({"v":1,"kind":"answer","answer":quoting}).to_string();
+    let read = shown(&Call::Read { id: "x".into() }, &reply);
+    assert_eq!(read, Some(format!("{quoting}\n")));
+}
+
 /// `design/agent-text.md` of #1187 has this text and its last LF.
 #[test]
 fn the_guide_is_the_design_text_byte_for_byte() {

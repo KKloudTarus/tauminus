@@ -131,6 +131,8 @@ pub struct Reported {
     pub detail: Option<String>,
     pub path: Option<String>,
     pub branch: Option<String>,
+    /// Held messages that the end dropped.
+    pub dropped: usize,
 }
 
 impl std::fmt::Debug for Reported {
@@ -622,6 +624,7 @@ fn reported(report: &StopReport, id: &str) -> Reported {
         detail: report.detail.clone(),
         path: report.path.clone(),
         branch: report.branch.clone(),
+        dropped: report.dropped,
     }
 }
 
