@@ -1056,8 +1056,7 @@ impl Projects {
             .run(&HostRef::Local, rename_search(root, REMOVING))
             .await
             .map_err(TaskWorktreeError::Execution)?;
-        // Git fails here in a repository without a commit, which has no branch either.
-        if !complete_read(&log) && log.code != Some(128) {
+        if !complete_read(&log) {
             return Err(TaskWorktreeError::List);
         }
         let renamed: Vec<_> = renamed_branches(&log.stdout)

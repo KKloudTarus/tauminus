@@ -2726,6 +2726,21 @@ async fn a_commit_that_only_the_start_of_a_log_record_names_keeps_the_checkout()
 }
 
 #[tokio::test]
+async fn a_list_that_git_cannot_complete_is_an_error() {
+    let f = fixture(|_| {}).await;
+    let broken = f.repo.join(".git/refs/heads/broken");
+    std::fs::write(&broken, format!("{}\n", "a".repeat(40))).unwrap();
+    let end = f.projects.task_worktrees(&f.project).await;
+    assert!(matches!(end, Err(TaskWorktreeError::List)), "{end:?}");
+    std::fs::remove_file(broken).unwrap();
+    // A repository without a commit has nothing to list.
+    std::fs::remove_dir_all(f.repo.join(".git")).unwrap();
+    git(&f.repo, &["init", "-q"]).await;
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_commit_left_just_before_the_private_branch_goes_keeps_it() {
     let f = fixture(|request| {
