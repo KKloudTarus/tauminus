@@ -2679,6 +2679,40 @@ async fn lines_a_git_filter_hides_keep_the_checkout() {
     assert_eq!(std::fs::read(kept).unwrap(), b"code\noutput\n");
 }
 
+/// A branch that is moved and put back is as before, except for its log.
+fn leave_commit(repo: &Path, branch: &str) {
+    let reference = format!("refs/heads/{branch}");
+    let base = git_sync(repo, &["rev-parse", &reference]);
+    let tree = format!("{base}^{{tree}}");
+    let work = git_sync(repo, &["commit-tree", "-p", &base, "-m", "work", &tree]);
+    git_sync(repo, &["update-ref", &reference, &work, &base]);
+    git_sync(repo, &["update-ref", &reference, &base, &work]);
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_commit_left_just_before_the_private_branch_goes_keeps_it() {
+    let f = fixture(|request| {
+        if let Some(private) = deleting_private(request) {
+            leave_commit(folder_of(request).parent().unwrap(), private);
+        }
+    })
+    .await;
+    let made = f.create("cart").await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
+        panic!("{end:?}");
+    };
+    assert!(error.to_string().contains("only its log names"), "{error}");
+    let left = format!("{branch}@{{1}}");
+    assert_eq!(
+        git(&f.repo, &["log", "-1", "--format=%s", &left]).await,
+        "work"
+    );
+    let kept = git(&f.repo, &["log", "--all", "--reflog", "--format=%s"]).await;
+    assert!(kept.lines().any(|line| line == "work"), "{kept}");
+}
+
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_commit_left_again_on_the_private_branch_keeps_it() {

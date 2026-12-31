@@ -4053,6 +4053,10 @@ pub struct ExecRequest {
     pub stdin: Option<Vec<u8>>,
     /// A cancelled or truncated transfer must not deliver a shorter stdin.
     pub atomic_stdin: bool,
+    /// For `git update-ref --stdin` with input that ends in `prepare`, as (log file of the ref,
+    /// commit): the adapter adds `commit` only if the log names no other commit. Git holds the
+    /// ref then, so nothing can write its log in between. Only this computer does it.
+    pub commit_if_log_names: Option<(String, String)>,
     /// Verified Git policy for a read-only command.
     pub git_snapshot: Option<GitReadSnapshot>,
     /// Run an index-only Git update against a temporary sibling of this index.
@@ -4117,6 +4121,7 @@ impl fmt::Debug for ExecRequest {
             .field("max_stderr", &self.max_stderr)
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field("atomic_stdin", &self.atomic_stdin)
+            .field("commit_if_log_names", &self.commit_if_log_names)
             .field("git_snapshot", &self.git_snapshot)
             .field("git_index_transaction", &self.git_index_transaction)
             .field("contained_file", &self.contained_file)
@@ -4157,6 +4162,7 @@ impl ExecRequest {
             max_stderr: 0,
             stdin: None,
             atomic_stdin: false,
+            commit_if_log_names: None,
             git_snapshot: None,
             git_index_transaction: None,
             contained_file: None,

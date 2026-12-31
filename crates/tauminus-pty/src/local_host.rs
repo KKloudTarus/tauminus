@@ -442,18 +442,7 @@ fn idle_checkout(
                 }
             } else {
                 // A commit made here and left again can have its name in this log alone.
-                folder == admin.join("logs")
-                    && name == "HEAD"
-                    && lines(&text).all(|line| {
-                        let mut ids = line.splitn(3, |byte| *byte == b' ');
-                        let mut known = || {
-                            ids.next().is_some_and(|id| {
-                                id == base.as_bytes()
-                                    || is_object_id(id) && id.iter().all(|digit| *digit == b'0')
-                            })
-                        };
-                        known() && known()
-                    })
+                folder == admin.join("logs") && name == "HEAD" && log_names_only(&text, base)
             };
             if !ours {
                 return Ok(false);
@@ -461,6 +450,19 @@ fn idle_checkout(
         }
     }
     Ok(true)
+}
+
+/// Whether a ref's log has no commit but `commit`, before and after each change.
+fn log_names_only(log: &[u8], commit: &str) -> bool {
+    lines(log).all(|line| {
+        let mut ids = line.splitn(3, |byte| *byte == b' ');
+        let mut known = || {
+            ids.next().is_some_and(|id| {
+                id == commit.as_bytes() || is_object_id(id) && id.iter().all(|digit| *digit == b'0')
+            })
+        };
+        known() && known()
+    })
 }
 
 fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1310,27 +1312,33 @@ async fn run_child_at(
 ) -> Result<ExecOutput, ExecError> {
     tokio::pin!(cancellation);
     let setup = directory.is_some();
-    let (mut child, mut stdin, stdout, stderr, group) = spawn_process_at(
+    let (mut child, mut stdin, mut stdout, stderr, group) = spawn_process_at(
         &request,
         directory.as_ref().map(|(path, id, _)| (*path, *id)),
     )?;
     drop(directory); // The child now owns its cwd. Project edits may proceed while setup runs.
-    let input = request.stdin.take();
-    let write_input = async {
-        if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
-            if let Err(error) = pipe.write_all(&bytes).await
-                && request.atomic_stdin
-            {
-                return Err(ExecError::Spawn(format!(
-                    "could not deliver complete command input: {error}"
-                )));
-            }
-            let _ = pipe.shutdown().await;
-            stdin = None;
-        }
-        Ok(())
-    };
+    let mut input = request.stdin.take();
     let work = async {
+        if let Some((log, commit)) = &request.commit_if_log_names
+            && let Some(pipe) = stdin.as_mut()
+            && let Some(prepare) = input.replace(b"commit\n".to_vec())
+        {
+            prepare_with_log(pipe, &mut stdout, &prepare, (log, commit)).await?;
+        }
+        let write_input = async {
+            if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
+                if let Err(error) = pipe.write_all(&bytes).await
+                    && request.atomic_stdin
+                {
+                    return Err(ExecError::Spawn(format!(
+                        "could not deliver complete command input: {error}"
+                    )));
+                }
+                let _ = pipe.shutdown().await;
+                stdin = None;
+            }
+            Ok(())
+        };
         let collect = collect(&mut child, stdout, stderr, &request, &group);
         tokio::pin!(collect);
         tokio::select! {
@@ -1364,11 +1372,47 @@ async fn run_child_at(
             Err(_) => ExecError::TimedOut,
         },
     };
+    if request.commit_if_log_names.is_some() {
+        // Without `commit` Git undoes the preparation at the end of its input. Windows would
+        // leave the locks of a process that is ended before.
+        drop(stdin.take());
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
     // The write future only borrows the pipe. Closing it before the process
     // group has been reaped would turn an interrupted batch into a valid EOF.
     group.cancel(&mut child).await;
     drop(stdin);
     Err(error)
+}
+
+/// Returns while Git holds the refs of its `update-ref` transaction, if their log names only
+/// `commit`. Nothing can move them or write to the log until the transaction ends.
+async fn prepare_with_log(
+    stdin: &mut ChildStdin,
+    stdout: &mut ChildStdout,
+    prepare: &[u8],
+    (log, commit): (&str, &str),
+) -> Result<(), ExecError> {
+    let failed = |error: std::io::Error| ExecError::Spawn(error.to_string());
+    stdin.write_all(prepare).await.map_err(failed)?;
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"prepare: ok\n") {
+        if stdout.read_buf(&mut answer).await.map_err(failed)? == 0 {
+            return Err(ExecError::ScopeChanged(
+                "Git could not hold the branch at its starting commit.".into(),
+            ));
+        }
+    }
+    let text = std::fs::read(log).map_err(|error| {
+        ExecError::ScopeChanged(format!("The log of the branch could not be read. {error}"))
+    })?;
+    if log_names_only(&text, commit) {
+        Ok(())
+    } else {
+        Err(ExecError::ScopeChanged(
+            "The branch was at another commit before, which only its log names.".into(),
+        ))
+    }
 }
 
 type Spawned = (
@@ -3293,12 +3337,14 @@ mod cancellation_tests {
             }
         }
 
-        #[cfg(unix)]
         fn hook(&self, name: &str, body: &str) {
-            use std::os::unix::fs::PermissionsExt as _;
             let path = self.0.join(".git/hooks").join(name);
             std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
     }
 
@@ -3306,6 +3352,63 @@ mod cancellation_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `hook` runs while Git holds the branch, before it says so.
+    async fn deletion_stopped_while_prepared(tag: &str, hook: &str, cancel: bool) {
+        let repo = GitTestRepo::new(tag).await;
+        repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+        let base = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).await).unwrap();
+        let base = base.trim();
+        repo.git(&["branch", "task"]).await;
+        let log = repo.0.join(".git/logs/refs/heads/task");
+        let written = std::fs::read(&log).unwrap();
+        let hook = format!("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n: > .git/ready\n{hook}\n");
+        repo.hook("reference-transaction", &hook);
+        let root = repo.0.to_str().unwrap();
+        let argv = ["git", "-C", root, "update-ref", "--no-deref", "--stdin"];
+        let input = format!("start\ndelete refs/heads/task {base}\nprepare\n");
+        let mut request =
+            ExecRequest::new(argv.map(str::to_owned).into()).with_stdin(input.into_bytes());
+        request.atomic_stdin = true;
+        request.commit_if_log_names = Some((log.to_str().unwrap().into(), base.into()));
+        let (stop, cancelled) = watch::channel(false);
+        let host = LocalHost::new();
+        let bound = host.bind(&HostRef::Local, false).await.unwrap();
+        let running =
+            tokio::spawn(async move { bound.run_cancellable(request, Some(cancelled)).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !repo.0.join(".git/ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(cancel);
+        let end = running.await.unwrap();
+        assert!(end.is_err(), "{end:?}");
+        assert_eq!(cancel, matches!(end, Err(ExecError::Cancelled)), "{end:?}");
+        std::fs::remove_file(repo.0.join(".git/hooks/reference-transaction")).unwrap();
+        assert_eq!(
+            repo.git(&["rev-parse", "task"]).await.trim_ascii(),
+            base.as_bytes()
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), written);
+        let locked = repo.0.join(".git/refs/heads/task.lock").exists()
+            || repo.0.join(".git/packed-refs.lock").exists();
+        // Only a killed Git leaves its locks, and those keep the branch.
+        assert_eq!(locked, !cancel);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_deletion_keeps_the_branch_and_leaves_no_lock() {
+        deletion_stopped_while_prepared("cancel-prepared", "sleep 1", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_deletion_whose_git_is_killed_keeps_the_branch() {
+        deletion_stopped_while_prepared("kill-prepared", "kill -9 $PPID", false).await;
     }
 
     #[tokio::test]

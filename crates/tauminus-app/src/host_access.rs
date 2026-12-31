@@ -2222,7 +2222,9 @@ fn remote_words(
     reviewed_setup: bool,
 ) -> Result<(Vec<String>, bool, bool), ExecError> {
     // The containment check runs only inside an index transaction's shell.
-    if request.contained_file.is_some() && request.git_index_transaction.is_none() {
+    if request.contained_file.is_some() && request.git_index_transaction.is_none()
+        || request.commit_if_log_names.is_some()
+    {
         return Err(pin_changed());
     }
     // Only the install path (the facts read, the steps and the stop check) and reviewed setup

@@ -1828,10 +1828,6 @@ async fn delete_reserved(
     if object_id(&read.stdout) != Some(commit) {
         return Err(TaskWorktreeError::Committed.to_string());
     }
-    let reference = format!("refs/heads/{private}");
-    never_moved(bound, common, &[&reference], commit, pins)
-        .await
-        .map_err(|error| error.to_string())?;
     let pattern = format!(r"^branch\.({branch}|{private})\.");
     let args = ["config", "--local", "--name-only", "--get-regexp", &pattern];
     let lock = git_path(common, "config.lock").map_err(|error| error.to_string())?;
@@ -1848,9 +1844,12 @@ async fn delete_reserved(
 
     let args = ["update-ref", "--no-deref", "--stdin"];
     let mut request = crate::project_git::request(common, &args, 4096, Duration::from_secs(120));
-    let transaction = format!("start\ndelete refs/heads/{private} {commit}\nprepare\ncommit\n");
+    let transaction = format!("start\ndelete refs/heads/{private} {commit}\nprepare\n");
     request.stdin = Some(transaction.into_bytes());
     request.atomic_stdin = true;
+    // The log goes with the branch, and can be all that names a commit left on it.
+    let log = format!("{common}/logs/refs/heads/{private}");
+    request.commit_if_log_names = Some((log, commit.to_owned()));
     request.pins = pins.to_vec();
     let result = bound
         .run_git_branch_merge(request, common.to_string(), private.to_owned())
