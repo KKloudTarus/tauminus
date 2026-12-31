@@ -138,7 +138,7 @@ impl Kept {
         if listed.wants_look(asked) {
             let (shells, agents) = (search.shells.clone(), Arc::clone(&search.agents));
             let screens = Arc::clone(&search.screens);
-            let work = move || shells.restore(&*local, Some((&agents, &*screens)));
+            let work = move || shells.restore(&local, Some((&agents, &*screens)));
             let all = tauri::async_runtime::spawn_blocking(work).await;
             listed.set(all.unwrap_or(false));
         }

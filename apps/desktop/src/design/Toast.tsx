@@ -56,6 +56,7 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
   return (
     <div
       className={cx("tm-toast", `tm-toast-${kind}`)}
+      data-block-obstacle
       role={kind === "error" ? "alert" : "status"}
       data-for-notice={item.action?.forNotice ? "" : undefined}
       onPointerEnter={(event) => setHovered(event.pointerType !== "touch")}

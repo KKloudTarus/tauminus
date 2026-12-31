@@ -49,7 +49,7 @@ xattr = "1.6.1"
 
 [dev-dependencies]
 tauminus-app = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 # Existing portable-pty dependency, MIT; reads WSL registration without starting a VM.

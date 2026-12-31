@@ -76,6 +76,110 @@ it("keeps the last file tab when an earlier connection lookup finishes late", as
   expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(SOURCE);
 });
 
+it("keeps a close waiting behind a save when a file open is cancelled", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const saveFile = f.files.save.bind(f.files);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(f.client.write).mockImplementationOnce(async (project, _scope, path, text, options) => {
+    await held;
+    return saveFile(project, path, text, options.expected);
+  });
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  const saving = f.store.save("p");
+  const closing = f.store.close("p");
+  f.store.cancelTabOpen("p");
+  release();
+  expect(await saving).toBe(true);
+  expect(await closing).toBe(true);
+  expect(f.store.getSnapshot().docs.has("p")).toBe(false);
+});
+
+it("cancels an open queued behind a save", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const saveFile = f.files.save.bind(f.files);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(f.client.write).mockImplementationOnce(async (project, _scope, path, text, options) => {
+    await held;
+    return saveFile(project, path, text, options.expected);
+  });
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  const saving = f.store.save("p");
+  f.store.open(f.request("src/main.py"));
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+  f.store.cancelTabOpen("p");
+  release();
+  expect(await saving).toBe(true);
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+});
+
+it("cancels an unseen open question and lets auto save run", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  const view = await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  await view.unmount();
+  f.store.open(f.request("src/app.ts"));
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+  f.store.cancelTabOpen("p");
+  expect(f.store.getSnapshot().asking).toBeUndefined();
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list (x");
+});
+
+it("keeps a visible open question when cancelTabOpen is called", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  f.store.open(f.request("src/app.ts"));
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  f.store.cancelTabOpen("p");
+  await expect.element(dialog).toBeVisible();
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+});
+
+it("a newer choice of the current file clears an unseen question for another file", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  const view = await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  await view.unmount();
+  f.store.open(f.request("src/app.ts"));
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+  f.store.open(f.request("notes.txt"));
+  expect(f.store.getSnapshot().asking).toBeUndefined();
+  expect(f.store.getSnapshot().docs.get("p")).toMatchObject({
+    path: "notes.txt",
+    dirty: true,
+  });
+});
+
+it("keeps a visible question for another file when the current file is selected again", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  f.store.open(f.request("src/app.ts"));
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  f.store.open(f.request("notes.txt"));
+  await expect.element(dialog).toBeVisible();
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+});
+
 it("updates the cursor position without recomputing document actions on each input", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

@@ -746,8 +746,9 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
   const loaded = useSyncExternalStore(store.subscribe, () => store.getSnapshot().loaded);
   // The sheet's dismiss, so a successful open puts an open sheet away.
   const { dismiss } = useFrame();
-  const open = useOpenRow(shell, dismiss);
-  const openRun = useOpenRun(shell, dismiss);
+  const putAway = () => dismiss();
+  const open = useOpenRow(shell, putAway);
+  const openRun = useOpenRun(shell, putAway);
 
   const heading = (
     <RegionHead

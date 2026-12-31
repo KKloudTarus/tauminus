@@ -103,7 +103,7 @@ export function tabActions(
     return first ? displayChord(first, shell.platform) : undefined;
   };
   const showFirst = (then: () => void) => () => {
-    shell.workspace.activateTab(tab.id);
+    shell.workspace.activateTab(tab.id, { chosen: false });
     then();
   };
   // The strip this tab sits in: the tabs of its host and project, in order.
@@ -127,16 +127,10 @@ export function tabActions(
   const others = strip.filter((t) => t.id !== tab.id);
   const left = strip.slice(0, Math.max(0, at));
   const right = strip.slice(at + 1);
-  // A split acts on the active tab, so this tab is shown first; its reason is read for this tab.
-  const splitEntry = (id: "pane.splitRight" | "pane.splitDown") => {
+  const splitEntry = (direction: "row" | "column") => {
     const why = splitReason(tab);
     if (why) return { reason: why };
-    return {
-      run: showFirst(() => {
-        const result = shell.commands.run(id);
-        if (result.status === "unavailable") shell.toast(result.reason);
-      }),
-    };
+    return { run: () => void shell.tabs.splitPane(direction, tab.id) };
   };
   const recording = shell.workspace.terminal(tab.focused)?.getRecording();
   const sessionItems: MenuEntry[] = [
@@ -212,13 +206,13 @@ export function tabActions(
       label: "Split Right",
       icon: <SplitPane />,
       ...withShortcut(chord("pane.splitRight")),
-      ...splitEntry("pane.splitRight"),
+      ...splitEntry("row"),
     },
     {
       label: "Split Down",
       icon: <SplitDown />,
       ...withShortcut(chord("pane.splitDown")),
-      ...splitEntry("pane.splitDown"),
+      ...splitEntry("column"),
     },
   );
   if (session) {

@@ -343,7 +343,10 @@ export function PhoneTerminalHeader({
   );
 }
 
-/** A composer belongs to the pane and live session that opened it. */
+/**
+ * A composer belongs to the pane and live session that opened it. It covers the pane, so a request
+ * for Find ends it: the bar is in the pane and takes the keyboard.
+ */
 export function usePhoneComposer(shell: Workbench, visible: boolean) {
   const { active, terminal, lockReason, watching } = usePhoneTerminalPlace(shell);
   const session = useSyncExternalStore(
@@ -367,10 +370,14 @@ export function usePhoneComposer(shell: Workbench, visible: boolean) {
   const secretGrant = useSyncExternalStore(terminal?.subscribe ?? noSubscribe, () =>
     secret ? terminal?.getDesktopControl()?.revision : undefined,
   );
+  const find = useSyncExternalStore(
+    terminal?.find.subscribe ?? noSubscribe,
+    () => terminal?.find.getState().focusRequest,
+  );
   const recipient =
     session === undefined || !input || secret || !!lockReason
       ? undefined
-      : JSON.stringify([active?.focused, session]);
+      : JSON.stringify([active?.focused, session, find]);
   const [open, setOpen] = useState<string>();
   return {
     composing: !!recipient && open === recipient,

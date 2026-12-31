@@ -71,14 +71,23 @@ pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
 /// When `pid` started, so that a number given to another process later is not
 /// taken for it.
 pub(crate) fn noted_start(pid: u32) -> Option<u64> {
-    Process::open(pid, false).ok()?.started().ok()
+    started(pid)
 }
 
-/// Whether `pid` runs and is the process that started at `noted`.
-pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
-    let Some(noted) = noted else { return false };
-    Process::open(pid, false)
-        .is_ok_and(|process| process.running() && process.started().ok() == Some(noted))
+/// Whether the process of which the system says that it started at `started` is
+/// the one whose start was noted. Here that always tells.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same call as on Unix, where nobody may be able to tell"
+)]
+pub(crate) fn is_noted(started: u64, noted: u64, _exact: bool) -> Option<bool> {
+    Some(started == noted)
+}
+
+/// When the process that has the number `pid` now started, `None` when nobody
+/// can tell. The system keeps it, so each answer about one process is the same.
+pub(crate) fn started(pid: u32) -> Option<u64> {
+    Process::open(pid, false).ok()?.started().ok()
 }
 
 /// Why a folder is not private.
@@ -235,10 +244,8 @@ mod tests {
     #[test]
     fn this_process_is_known_by_its_start() {
         let pid = std::process::id();
-        let start = noted_start(pid);
-        assert!(start.is_some());
-        assert!(is_same(pid, start));
-        assert!(!is_same(pid, start.map(|s| s + 1)));
-        assert!(!is_same(pid, None));
+        let (now, noted) = (started(pid).unwrap(), noted_start(pid).unwrap());
+        assert_eq!(is_noted(now, noted, false), Some(true));
+        assert_eq!(is_noted(now, noted + 1, false), Some(false));
     }
 }
