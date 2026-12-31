@@ -55,7 +55,7 @@ it.each([
     const client = {
       status: () => fake.status(),
       install: later(() => fake.install()),
-      remove: later(() => fake.remove()),
+      remove: later(async () => ({ ...(await fake.remove()), warning: "The link stays." })),
     };
     const first = await row(client);
     await first.getByRole("button", { name: action, exact: true }).click();
@@ -64,6 +64,35 @@ it.each([
     gate.open?.();
     await expect.element(again.getByText(status, { exact: true })).toBeVisible();
     await expect.element(again.getByRole("button", { name: next, exact: true })).toBeEnabled();
+    const warning = again.getByText("The link stays.").query();
+    expect(warning?.checkVisibility() ?? false).toBe(action === "Remove");
+  },
+);
+
+it.each([true, false])(
+  "refreshes after a failed remove (status available: %s)",
+  async (available) => {
+    const fake = fakeCommandLine({ installed: true });
+    let removed = false;
+    const screen = await row({
+      ...fake,
+      status: async () => {
+        if (removed && !available) throw new Error("cannot read");
+        return fake.status();
+      },
+      remove: async () => {
+        await fake.remove();
+        removed = true;
+        throw new Error("Path changed");
+      },
+    });
+    await screen.getByRole("button", { name: "Remove" }).click();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Could not remove: Path changed");
+    const status = screen.getByText("Not installed").query();
+    expect(status?.checkVisibility() ?? false).toBe(available);
+    expect(screen.getByRole("button").query()?.textContent).toBe(available ? "Install" : undefined);
   },
 );
 

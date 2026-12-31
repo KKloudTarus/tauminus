@@ -16,32 +16,34 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 
 type Action = "install" | "remove";
 
+type Result = { view?: CommandLineView | undefined; error: string };
+
 /** The change in progress, for a row mounted while it runs. */
-const pending = new WeakMap<
-  CommandLineClient,
-  { action: Action; done: Promise<CommandLineView> }
->();
+const pending = new WeakMap<CommandLineClient, Promise<Result>>();
+
+async function run(client: CommandLineClient, action: Action): Promise<Result> {
+  try {
+    return { view: await client[action](), error: "" };
+  } catch (e) {
+    // Remove can fail after deleting the copy.
+    const view = await client.status().catch(() => undefined);
+    return { view, error: `Could not ${action}: ${reason(e)}` };
+  }
+}
 
 export function CommandLine({ client }: { client: () => Promise<CommandLineClient> }) {
-  const [view, setView] = useState<CommandLineView>();
-  const [error, setError] = useState("");
+  const [{ view, error }, setResult] = useState<Result>({ error: "" });
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let current = true;
     client()
-      .then(async (c) => {
-        const change = pending.get(c);
-        await change?.done.catch((e: unknown) => {
-          if (current) setError(`Could not ${change.action}: ${reason(e)}`);
-        });
-        return c.status();
-      })
+      .then(async (c) => pending.get(c) ?? { view: await c.status(), error: "" })
       .then(
         (next) => {
-          if (current) setView(next);
+          if (current) setResult(next);
         },
         (e: unknown) => {
-          if (current) setError(`Could not check: ${reason(e)}`);
+          if (current) setResult({ error: `Could not check: ${reason(e)}` });
         },
       );
     return () => {
@@ -51,14 +53,14 @@ export function CommandLine({ client }: { client: () => Promise<CommandLineClien
   const change = async (action: Action) => {
     if (busy) return;
     setBusy(true);
-    setError("");
+    setResult({ view, error: "" });
     try {
       const c = await client();
-      const done = c[action]().finally(() => pending.delete(c));
-      pending.set(c, { action, done });
-      setView(await done);
+      const done = run(c, action).finally(() => pending.delete(c));
+      pending.set(c, done);
+      setResult(await done);
     } catch (e) {
-      setError(`Could not ${action}: ${reason(e)}`);
+      setResult({ error: `Could not ${action}: ${reason(e)}` });
     } finally {
       setBusy(false);
     }
