@@ -1791,7 +1791,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
     ) -> BoxFuture<'a, Result<Option<crate::ports::PinnedFile>, ExecError>> {
         // No repository configures or names attributes of its own.
         let policy = ["/config", "/config.worktree", "/info/attributes"];
-        let found = !policy.iter().any(|end| path.ends_with(end));
+        let found = !policy.iter().any(|end| path.ends_with(end)) && !path.contains("/logs/");
         let branch = if path.ends_with("/worktrees/clean/HEAD") {
             self.checkout().1
         } else if let Some(name) = path.strip_prefix("/srv/api/.git/worktrees/") {

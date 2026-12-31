@@ -820,8 +820,7 @@ impl Projects {
                 branch: tree.branch.clone(),
             });
         }
-        let branch = format!("refs/heads/{}", tree.branch);
-        never_moved(bound, place, &["HEAD", &branch], base, pins).await?;
+        never_moved(bound, repository, &tree.branch, base).await?;
         verify_index_flags(bound, place, pins).await?;
         let scope = ProjectScope {
             host: HostRef::Local,
@@ -2451,25 +2450,27 @@ async fn verify_index_flags(
     Ok(())
 }
 
-/// The logs of `references` go with the worktree, and can be all that names a commit.
+/// The logs of the checkout and its branch go with them, and can be all that names a commit.
+/// `git log -g` shows only the commit after each change, so the files are read.
 async fn never_moved(
     bound: &dyn BoundHostExec,
-    place: &HostPath,
-    references: &[&str],
+    repository: &WorktreeRepository,
+    branch: &str,
     base: &str,
-    pins: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
-    let args = [&["log", "-g", "--format=%H"], references, &["--"]].concat();
-    let log = pinned_read(bound, place, &args, 1024 * 1024, pins).await?;
-    if log
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .all(|line| line.is_empty() || line == base.as_bytes())
-    {
-        Ok(())
-    } else {
-        Err(TaskWorktreeError::Moved)
+    let head = format!("{}/logs/HEAD", repository.git_dir);
+    let branch = format!("{}/logs/refs/heads/{branch}", repository.common_dir);
+    for path in [head, branch] {
+        // A repository can keep no logs.
+        let log = bound
+            .inspect_file(&path)
+            .await
+            .map_err(|_| TaskWorktreeError::Check)?;
+        if log.is_some_and(|log| !crate::ports::log_names_only(&log.bytes, base)) {
+            return Err(TaskWorktreeError::Moved);
+        }
     }
+    Ok(())
 }
 
 async fn pinned_read(

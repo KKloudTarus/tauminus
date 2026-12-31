@@ -4090,6 +4090,23 @@ pub struct ExecRequest {
     pub forward_path: bool,
 }
 
+/// Whether a ref's log has no commit but `commit`, before and after each change.
+#[must_use]
+pub fn log_names_only(log: &[u8], commit: &str) -> bool {
+    log.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .all(|line| {
+            let mut ids = line.splitn(3, |byte| *byte == b' ');
+            let mut known = || {
+                ids.next().is_some_and(|id| {
+                    id == commit.as_bytes()
+                        || id.len() == commit.len() && id.iter().all(|digit| *digit == b'0')
+                })
+            };
+            known() && known()
+        })
+}
+
 impl ExecRequest {
     /// Zeroes the variables' values and stdin in place, then empties them.
     /// O(n) in their bytes.

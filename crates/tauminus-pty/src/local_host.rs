@@ -442,7 +442,9 @@ fn idle_checkout(
                 }
             } else {
                 // A commit made here and left again can have its name in this log alone.
-                folder == admin.join("logs") && name == "HEAD" && log_names_only(&text, base)
+                folder == admin.join("logs")
+                    && name == "HEAD"
+                    && tauminus_app::ports::log_names_only(&text, base)
             };
             if !ours {
                 return Ok(false);
@@ -450,19 +452,6 @@ fn idle_checkout(
         }
     }
     Ok(true)
-}
-
-/// Whether a ref's log has no commit but `commit`, before and after each change.
-fn log_names_only(log: &[u8], commit: &str) -> bool {
-    lines(log).all(|line| {
-        let mut ids = line.splitn(3, |byte| *byte == b' ');
-        let mut known = || {
-            ids.next().is_some_and(|id| {
-                id == commit.as_bytes() || is_object_id(id) && id.iter().all(|digit| *digit == b'0')
-            })
-        };
-        known() && known()
-    })
 }
 
 fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1406,7 +1395,7 @@ async fn prepare_with_log(
     let text = std::fs::read(log).map_err(|error| {
         ExecError::ScopeChanged(format!("The log of the branch could not be read. {error}"))
     })?;
-    if log_names_only(&text, commit) {
+    if tauminus_app::ports::log_names_only(&text, commit) {
         Ok(())
     } else {
         Err(ExecError::ScopeChanged(

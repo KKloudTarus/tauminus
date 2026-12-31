@@ -2711,6 +2711,22 @@ fn leave_commit(repo: &Path, branch: &str) {
 
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_commit_that_only_the_start_of_a_log_record_names_keeps_the_checkout() {
+    let f = fixture(|_| {}).await;
+    let made = f.create("cart").await;
+    leave_commit(&f.repo, "task/cart");
+    // What remains says only where the branch came from.
+    git(&f.repo, &["reflog", "delete", "task/cart@{1}"]).await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Moved), "{why}");
+    assert_eq!(path, made.tree.path);
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_commit_left_just_before_the_private_branch_goes_keeps_it() {
     let f = fixture(|request| {
         if let Some(private) = deleting_private(request) {
