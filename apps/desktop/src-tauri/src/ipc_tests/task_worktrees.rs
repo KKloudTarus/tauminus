@@ -2595,9 +2595,9 @@ impl BoundHostExec for FaultyCheckout {
     fn idle_checkout<'a>(
         &'a self,
         admin: &'a str,
-        settings: Option<&'a str>,
+        made: (&'a str, Option<&'a str>),
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.idle_checkout(admin, settings)
+        self.inner.idle_checkout(admin, made)
     }
 
     fn checkout_files<'a>(

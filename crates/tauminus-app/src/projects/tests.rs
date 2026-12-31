@@ -1830,7 +1830,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
     fn idle_checkout<'a>(
         &'a self,
         _: &'a str,
-        _: Option<&'a str>,
+        _: (&'a str, Option<&'a str>),
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(true) })
     }
@@ -1914,6 +1914,8 @@ impl crate::ports::BoundHostExec for WorktreeGit {
             )
         } else if has("--is-inside-work-tree") {
             ok(0, "true\n")
+        } else if has("log") && has("--format=%H") {
+            ok(0, &format!("{COMMIT}\n"))
         } else if has("worktree") && has("list") {
             let calls = self.calls.lock().unwrap();
             if calls

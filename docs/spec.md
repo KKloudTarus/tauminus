@@ -1619,6 +1619,8 @@ The app can update itself. It only checks agent CLIs on a host.
   setup commands. Stale branch settings block creation. On exit the app
   removes an unchanged checkout and its branch. Changes, ignored files,
   unfinished operations or any setting under the branch's name stop cleanup.
+  So do worktree settings Git did not copy, a log that names another commit
+  and files behind a clean filter.
   Each file is compared once more under a private name before it is deleted,
   so an edit made meanwhile stops cleanup too, and so does a program that can
   still write to a file. Linux and Windows say whether one can on a local

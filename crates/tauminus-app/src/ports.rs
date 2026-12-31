@@ -4268,7 +4268,7 @@ pub struct CheckoutRemoval<'a> {
     pub aside: &'a str,
     pub files: &'a CheckoutFiles,
     /// As in [`BoundHostExec::idle_checkout`].
-    pub settings: Option<&'a str>,
+    pub made: (&'a str, Option<&'a str>),
     pub pins: &'a [PathPin],
 }
 
@@ -4359,13 +4359,14 @@ pub trait BoundHostExec: Send + Sync + 'static {
     }
 
     /// Whether the checkout's Git directory holds only what an idle checkout has: no lock,
-    /// no operation in progress and nothing unknown. `settings` is the SHA-256 of the
-    /// `config.worktree` it was made with. An error when a program can still write to one of
+    /// no operation in progress and nothing Git did not write. `made` is the commit the checkout
+    /// was made at, the only one its logs may name, and the SHA-256 of the `config.worktree`
+    /// Git gave it. An error when a program can still write to one of
     /// its files, or when this host cannot tell.
     fn idle_checkout<'a>(
         &'a self,
         _admin: &'a str,
-        _settings: Option<&'a str>,
+        _made: (&'a str, Option<&'a str>),
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(false) })
     }

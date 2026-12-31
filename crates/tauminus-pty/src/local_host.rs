@@ -229,15 +229,17 @@ impl BoundHostExec for LocalBoundExec {
     fn idle_checkout<'a>(
         &'a self,
         admin: &'a str,
-        settings: Option<&'a str>,
+        (base, settings): (&'a str, Option<&'a str>),
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         let admin = PathBuf::from(admin);
-        let settings = settings.map(str::to_owned);
+        let (base, settings) = (base.to_owned(), settings.map(str::to_owned));
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || idle_checkout(&admin, None, settings.as_deref()))
-                .await
-                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
-                .map_err(not_removed)
+            tokio::task::spawn_blocking(move || {
+                idle_checkout(&admin, None, (&base, settings.as_deref()))
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+            .map_err(not_removed)
         })
     }
 
@@ -267,7 +269,8 @@ impl BoundHostExec for LocalBoundExec {
         } = removal;
         let [folder, admin, aside] = [folder, admin, aside].map(PathBuf::from);
         let files = removal.files.clone();
-        let settings = removal.settings.map(str::to_owned);
+        let (base, settings) = removal.made;
+        let (base, settings) = (base.to_owned(), settings.map(str::to_owned));
         let pins = removal.pins.to_vec();
         let all = files.len();
         Box::pin(async move {
@@ -277,7 +280,7 @@ impl BoundHostExec for LocalBoundExec {
                     &folder,
                     (&admin, &aside),
                     (&files, &mut deleted),
-                    settings.as_deref(),
+                    (&base, settings.as_deref()),
                     &pins,
                 );
                 (deleted, gone)
@@ -382,7 +385,7 @@ impl Drop for CheckoutIndexLock {
 fn idle_checkout(
     admin: &Path,
     held: Option<&str>,
-    settings: Option<&str>,
+    (base, settings): (&str, Option<&str>),
 ) -> std::io::Result<bool> {
     let mut folders = vec![admin.to_owned()];
     while let Some(folder) = folders.pop() {
@@ -399,38 +402,74 @@ fn idle_checkout(
             if entry.path().extension().is_some_and(|end| end == "lock") || kind.is_symlink() {
                 return Ok(false);
             }
-            // It goes with the record, and so would what a program still writes to it.
-            let _unwritten = if kind.is_file() {
-                Some(removal::unwritten(&entry.path())?)
-            } else {
-                None
-            };
-            if folder == admin {
-                match name {
-                    "logs" | "refs" if kind.is_dir() => folders.push(entry.path()),
-                    "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "index" | "commondir" | "gitdir"
-                        if kind.is_file() => {}
-                    "config.worktree"
-                        if kind.is_file()
-                            && settings
-                                == Some(sha256_hex(&std::fs::read(entry.path())?).as_str()) => {}
-                    _ if !kind.is_dir()
-                        && (name.starts_with("sharedindex.")
-                            || name.starts_with("fsmonitor--daemon")) => {}
-                    _ => return Ok(false),
-                }
-            } else if folder == admin.join("logs") {
-                if name != "HEAD" || !kind.is_file() {
+            if kind.is_dir() {
+                if folder == admin && !matches!(name, "logs" | "refs") {
                     return Ok(false);
                 }
-            } else if kind.is_dir() {
                 folders.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                // The socket holds nothing.
+                if folder == admin && name == "fsmonitor--daemon.ipc" {
+                    continue;
+                }
+                return Ok(false);
+            }
+            // It goes with the record, and so would what a program still writes to it.
+            let (mut file, _) = removal::unwritten(&entry.path())?;
+            let shared_index = name
+                .strip_prefix("sharedindex.")
+                .is_some_and(|id| is_object_id(id.as_bytes()));
+            if folder == admin
+                && (shared_index || matches!(name, "HEAD" | "index" | "commondir" | "gitdir"))
+            {
+                // The other checks read these through Git.
+                continue;
+            }
+            let mut text = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut text)?;
+            let ours = if folder == admin {
+                match name {
+                    "ORIG_HEAD" => text.trim_ascii_end() == base.as_bytes(),
+                    "FETCH_HEAD" => lines(&text).all(|line| {
+                        line.split(|byte| *byte == b'\t')
+                            .next()
+                            .is_some_and(is_object_id)
+                    }),
+                    "config.worktree" => settings == Some(sha256_hex(&text).as_str()),
+                    _ => false,
+                }
             } else {
+                // A commit made here and left again can have its name in this log alone.
+                folder == admin.join("logs")
+                    && name == "HEAD"
+                    && lines(&text).all(|line| {
+                        let mut ids = line.splitn(3, |byte| *byte == b' ');
+                        let mut known = || {
+                            ids.next().is_some_and(|id| {
+                                id == base.as_bytes()
+                                    || is_object_id(id) && id.iter().all(|digit| *digit == b'0')
+                            })
+                        };
+                        known() && known()
+                    })
+            };
+            if !ours {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+fn is_object_id(id: &[u8]) -> bool {
+    matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
 }
 
 #[test]
@@ -440,19 +479,27 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     let admin = temp.path();
     std::fs::create_dir_all(admin.join("refs/worktree/deep")).unwrap();
     std::fs::create_dir(admin.join("logs")).unwrap();
-    for file in [
-        "HEAD",
-        "ORIG_HEAD",
-        "FETCH_HEAD",
-        "index",
-        "logs/HEAD",
-        "commondir",
-        "gitdir",
-        "sharedindex.abc",
-        "fsmonitor--daemon.ipc",
+    let (base, other, none) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+    for (file, text) in [
+        ("HEAD", String::new()),
+        ("index", String::new()),
+        ("commondir", String::new()),
+        ("gitdir", String::new()),
+        ("ORIG_HEAD", format!("{base}\n")),
+        (
+            "FETCH_HEAD",
+            format!("{other}\tnot-for-merge\tbranch 'side' of origin\n"),
+        ),
+        (
+            "logs/HEAD",
+            format!("{none} {base} a <b> 1 +0000\n{base} {base} a <b> 2 +0000\treset\n"),
+        ),
+        (&format!("sharedindex.{other}"), String::new()),
     ] {
-        std::fs::write(admin.join(file), "").unwrap();
+        std::fs::write(admin.join(file), text).unwrap();
     }
+    let idle_checkout =
+        |admin: &Path, held, settings| idle_checkout(admin, held, (&base, settings));
     assert!(idle_checkout(admin, None, None).unwrap());
     let settings = admin.join("config.worktree");
     std::fs::write(&settings, "as made").unwrap();
@@ -467,7 +514,10 @@ fn only_idle_worktree_metadata_allows_cleanup() {
         "refs/worktree/deep/note",
         "locked",
         "index.lock",
+        "sharedindex.notes",
         "sharedindex.abc.lock",
+        "fsmonitor--daemon.ipc",
+        "fsmonitor--daemon.notes",
         "fsmonitor--daemon.lock",
         "BISECT_START",
         "NOTES_MERGE_REF",
@@ -479,6 +529,21 @@ fn only_idle_worktree_metadata_allows_cleanup() {
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(path).unwrap();
     }
+    let left = format!("{none} {base} a <b> 1 +0000\n{base} {other} a <b> 2 +0000\tcommit: work\n");
+    for (file, text) in [
+        ("ORIG_HEAD", other.as_str()),
+        ("ORIG_HEAD", "note"),
+        ("FETCH_HEAD", "note"),
+        ("logs/HEAD", "note"),
+        ("logs/HEAD", &left),
+    ] {
+        let path = admin.join(file);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::write(&path, text).unwrap();
+        assert!(!idle_checkout(admin, None, None).unwrap(), "{file}: {text}");
+        std::fs::write(&path, before).unwrap();
+    }
+    assert!(idle_checkout(admin, None, None).unwrap());
     std::fs::create_dir(admin.join("rebase-merge")).unwrap();
     assert!(!idle_checkout(admin, None, None).unwrap());
 }
@@ -488,7 +553,7 @@ fn remove_checkout(
     folder: &Path,
     (admin, aside): (&Path, &Path),
     (files, deleted): (&[(Vec<u8>, String)], &mut usize),
-    settings: Option<&str>,
+    made: (&str, Option<&str>),
     pins: &[PathPin],
 ) -> Result<bool, ExecError> {
     let link = folder.join(".git");
@@ -534,7 +599,7 @@ fn remove_checkout(
         _ => false,
     });
     let removed = match verify_pins(&moved) {
-        Ok(()) => remove_unrecorded(folder, &link, &saved.bytes, (admin, aside), settings)
+        Ok(()) => remove_unrecorded(folder, &link, &saved.bytes, (admin, aside), made)
             .map_err(not_removed),
         Err(error) => Err(error),
     };
@@ -559,11 +624,11 @@ fn remove_unrecorded(
     link: &Path,
     saved: &[u8],
     (admin, aside): (&Path, &Path),
-    settings: Option<&str>,
+    made: (&str, Option<&str>),
 ) -> std::io::Result<bool> {
     use std::io::Write as _;
 
-    if !idle_checkout(aside, Some(INDEX_LOCK), settings)? {
+    if !idle_checkout(aside, Some(INDEX_LOCK), made)? {
         return Ok(false);
     }
     std::fs::remove_file(link)?;

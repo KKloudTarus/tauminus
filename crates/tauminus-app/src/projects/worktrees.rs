@@ -328,6 +328,10 @@ pub enum TaskWorktreeError {
     SeveralProjects,
     #[error("The task branch no longer points at the commit it started at.")]
     Committed,
+    #[error(
+        "The task branch or its checkout was at another commit before. Its log would go with the worktree."
+    )]
+    Moved,
     #[error("Git could not finish removing the worktree. {0}")]
     Remove(String),
     #[error("The task ref stays as {name}. Starting commit {commit}. {reason}")]
@@ -558,6 +562,7 @@ impl Projects {
         let base = object_id(&head.stdout)
             .ok_or(TaskWorktreeError::Create)?
             .to_owned();
+        let settings = copied_settings(bound, &target.git_dir).await;
         let tree = self
             .add_task_checkout(
                 &project.id,
@@ -568,7 +573,6 @@ impl Projects {
                 bound,
             )
             .await?;
-        let settings = made_settings(bound, &tree.path).await;
         // The reads since the last check do not notice a switch.
         checkout::made_at(bound, &tree, &base, &pins).await?;
         Ok(AgentWorktree {
@@ -709,7 +713,7 @@ impl Projects {
             base,
             settings,
         } = worktree;
-        let settings = settings.as_deref();
+        let made = (base.as_str(), settings.as_deref());
         let identity = tree
             .identity
             .as_deref()
@@ -742,7 +746,7 @@ impl Projects {
         only_user(bound, common, tree, &pins).await?;
         self.verify_left_nothing(id, bound, (tree, &repository), base, &pins)
             .await?;
-        idle_checkout(bound, admin, settings).await?;
+        idle_checkout(bound, admin, made).await?;
 
         let name = checkout.file_name().ok_or(TaskWorktreeError::Selection)?;
         let hidden = git_path(&parent, &format!(".{name}-removing-{:016x}", nonce()))?;
@@ -754,7 +758,7 @@ impl Projects {
         let mut pins = pins_at(bound, last, checkout_id, &repository, &fixed).await?;
         self.verify_left_nothing(id, bound, (last, &repository), base, &pins)
             .await?;
-        idle_checkout(bound, admin, settings).await?;
+        idle_checkout(bound, admin, made).await?;
 
         let private = private_branch(&tree.branch);
         // Its reflog tells where it is when someone renames it again. Without the setting Git
@@ -773,10 +777,9 @@ impl Projects {
             .map_err(not_removed)?;
         self.verify_left_nothing(id, bound, (last, &repository), base, &pins)
             .await?;
-        idle_checkout(bound, admin, settings).await?;
+        idle_checkout(bound, admin, made).await?;
         let place = (waiting, admin);
-        let (guard, _writers) =
-            empty_checkout(&host, place, (files, settings), base, &pins, writers).await?;
+        let (guard, _writers) = empty_checkout(&host, place, files, made, &pins, writers).await?;
         let link = git_path(waiting, ".git")?;
         pins.retain(|pin| {
             !matches!(pin, PathPin::Dir { path, .. } | PathPin::FileSnapshot { path, .. }
@@ -817,6 +820,8 @@ impl Projects {
                 branch: tree.branch.clone(),
             });
         }
+        let branch = format!("refs/heads/{}", tree.branch);
+        never_moved(bound, place, &["HEAD", &branch], base, pins).await?;
         verify_index_flags(bound, place, pins).await?;
         let scope = ProjectScope {
             host: HostRef::Local,
@@ -1813,6 +1818,10 @@ async fn delete_reserved(
     if object_id(&read.stdout) != Some(commit) {
         return Err(TaskWorktreeError::Committed.to_string());
     }
+    let reference = format!("refs/heads/{private}");
+    never_moved(bound, common, &[&reference], commit, pins)
+        .await
+        .map_err(|error| error.to_string())?;
     let pattern = format!(r"^branch\.({branch}|{private})\.");
     let args = ["config", "--local", "--name-only", "--get-regexp", &pattern];
     let lock = git_path(common, "config.lock").map_err(|error| error.to_string())?;
@@ -1970,9 +1979,10 @@ async fn pinned_write(
     }))
 }
 
-async fn made_settings(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option<String> {
-    let admin = git_directory(bound, checkout, "--absolute-git-dir", &[]).await;
-    let path = git_path(&admin.ok()??, "config.worktree").ok()?;
+/// What Git copies into a checkout made from the one with the Git directory `source`. Read
+/// before the new one exists, so that nothing written there passes for Git's copy.
+async fn copied_settings(bound: &dyn BoundHostExec, source: &HostPath) -> Option<String> {
+    let path = git_path(source, "config.worktree").ok()?;
     let file = bound.inspect_file(path.as_str()).await.ok()??;
     Some(sha256_hex(&file.bytes))
 }
@@ -1980,9 +1990,9 @@ async fn made_settings(bound: &dyn BoundHostExec, checkout: &HostPath) -> Option
 async fn idle_checkout(
     bound: &dyn BoundHostExec,
     admin: &HostPath,
-    settings: Option<&str>,
+    made: (&str, Option<&str>),
 ) -> Result<(), TaskWorktreeError> {
-    match bound.idle_checkout(admin.as_str(), settings).await {
+    match bound.idle_checkout(admin.as_str(), made).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(TaskWorktreeError::Operation),
         Err(error) => Err(not_removed(error)),
@@ -1998,8 +2008,8 @@ fn not_removed(error: ExecError) -> TaskWorktreeError {
 async fn empty_checkout(
     host: &Arc<dyn BoundHostExec>,
     (place, admin): (&HostPath, &HostPath),
-    (files, settings): (CheckoutFiles, Option<&str>),
-    base: &str,
+    files: CheckoutFiles,
+    (base, settings): (&str, Option<&str>),
     pins: &[PathPin],
     writers: StoreLock,
 ) -> Result<(StoreLock, StoreLock), TaskWorktreeError> {
@@ -2032,7 +2042,7 @@ async fn empty_checkout(
                 admin: admin.as_str(),
                 aside: aside.as_str(),
                 files: &files,
-                settings: settings.as_deref(),
+                made: (&base, settings.as_deref()),
                 pins: &pins,
             };
             let (count, gone) = bound.remove_checkout(removal).await;
@@ -2041,7 +2051,7 @@ async fn empty_checkout(
                 Ok(true) => Ok(guard),
                 Ok(false) => {
                     drop(guard);
-                    idle_checkout(bound, &admin, settings.as_deref()).await?;
+                    idle_checkout(bound, &admin, (&base, settings.as_deref())).await?;
                     Err(TaskWorktreeError::Dirty)
                 }
                 Err(error) => Err(not_removed(error)),
@@ -2421,6 +2431,27 @@ async fn verify_index_flags(
         }
     }
     Ok(())
+}
+
+/// The logs of `references` go with the worktree, and can be all that names a commit.
+async fn never_moved(
+    bound: &dyn BoundHostExec,
+    place: &HostPath,
+    references: &[&str],
+    base: &str,
+    pins: &[PathPin],
+) -> Result<(), TaskWorktreeError> {
+    let args = [&["log", "-g", "--format=%H"], references, &["--"]].concat();
+    let log = pinned_read(bound, place, &args, 1024 * 1024, pins).await?;
+    if log
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .all(|line| line.is_empty() || line == base.as_bytes())
+    {
+        Ok(())
+    } else {
+        Err(TaskWorktreeError::Moved)
+    }
 }
 
 async fn pinned_read(

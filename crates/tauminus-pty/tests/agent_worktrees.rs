@@ -275,9 +275,9 @@ impl BoundHostExec for WatchedBound {
     fn idle_checkout<'a>(
         &'a self,
         admin: &'a str,
-        settings: Option<&'a str>,
+        made: (&'a str, Option<&'a str>),
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.idle_checkout(admin, settings)
+        self.inner.idle_checkout(admin, made)
     }
 
     fn checkout_files<'a>(
@@ -988,7 +988,7 @@ async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
             admin: record.0,
             aside: record.1,
             files: &files,
-            settings: None,
+            made: ("", None),
             pins,
         })
         .await
@@ -2405,47 +2405,6 @@ async fn a_branch_renamed_during_the_removal_does_not_keep_the_files_away() {
 }
 
 #[tokio::test]
-async fn a_checkout_switched_during_the_last_settings_read_is_not_reported_made() {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let hook = {
-        let reads = Arc::clone(&reads);
-        move |request: &ExecRequest| {
-            if request
-                .argv
-                .last()
-                .is_some_and(|word| word == "--absolute-git-dir")
-            {
-                let folder = folder_of(request);
-                if folder.ends_with("repo-task-cart") && reads.fetch_add(1, Ordering::SeqCst) == 1 {
-                    std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
-                    std::fs::write(folder.join("new.txt"), "new\n").unwrap();
-                    git_sync(&folder, &["switch", "-q", "side"]);
-                }
-            }
-        }
-    };
-    let f = fixture_with_history(hook).await;
-    git(&f.repo, &["branch", "side", "HEAD~1"]).await;
-    let base = git(&f.repo, &["rev-parse", "HEAD"]).await;
-
-    let made = f
-        .projects
-        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
-        .await;
-
-    assert!(reads.load(Ordering::SeqCst) > 1, "the hook did not run");
-    let Err(TaskWorktreeError::Interrupted { branch, path, .. }) = made else {
-        panic!("{made:?}");
-    };
-    assert_eq!(branch, "task/cart");
-    assert_eq!(git(&f.repo, &["rev-parse", "task/cart"]).await, base);
-    let kept = Path::new(&path);
-    assert!(registered(&f.repo, kept).await);
-    assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
-    assert_eq!(std::fs::read(kept.join("new.txt")).unwrap(), b"new\n");
-}
-
-#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_private_branch_renamed_without_reflogs_is_still_found() {
     let f = fixture(|request| {
@@ -2517,4 +2476,228 @@ async fn a_clean_checkout_stays_where_no_call_excludes_writers() {
     };
     assert_eq!((path, branch), (made.tree.path, made.tree.branch));
     assert!(why.to_string().contains("cannot tell"), "{why}");
+}
+
+/// Acts right before the `at`th Git call in the checkout `repo-task-cart`, and says whether it did.
+fn before_call(at: usize, act: fn(&Path)) -> (Arc<AtomicBool>, impl Fn(&ExecRequest)) {
+    let (calls, acted) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
+    let seen = Arc::clone(&acted);
+    let hook = move |request: &ExecRequest| {
+        if request.argv.iter().any(|word| word == "-C") {
+            let folder = folder_of(request);
+            if folder.ends_with("repo-task-cart") && calls.fetch_add(1, Ordering::SeqCst) == at {
+                act(&folder);
+                seen.store(true, Ordering::SeqCst);
+            }
+        }
+    };
+    (acted, hook)
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn settings_saved_at_any_step_after_the_registration_survive() {
+    let args = ["config", "--worktree", "user.name"];
+    for copied in [true, false] {
+        for at in 0.. {
+            let (acted, hook) = before_call(at, |folder| {
+                git_sync(folder, &["config", "--worktree", "user.name", "agent"]);
+            });
+            let f = fixture(hook).await;
+            git(&f.repo, &["config", "extensions.worktreeConfig", "true"]).await;
+            if copied {
+                git(&f.repo, &["config", "--worktree", "core.autocrlf", "false"]).await;
+            }
+            let created = f
+                .projects
+                .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+                .await;
+            let during = acted.load(Ordering::SeqCst);
+            let path = match created {
+                Ok(made) => match f.projects.finish_agent_worktree(&made).await {
+                    AgentWorktreeEnd::Kept { path, .. } => path.to_string(),
+                    end => panic!("{at}: {end:?}"),
+                },
+                Err(TaskWorktreeError::Interrupted { path, .. }) => path,
+                Err(error) => panic!("{at}: {error}"),
+            };
+            assert_eq!(git(Path::new(&path), &args).await, "agent", "{at}");
+            if !during {
+                assert!(at > 2, "the creation makes only {at} calls");
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_switched_at_any_step_of_the_creation_is_not_reported_made() {
+    for at in 0.. {
+        let (acted, hook) = before_call(at, |folder| {
+            std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+            std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+            git_sync(folder, &["switch", "-q", "side"]);
+        });
+        let f = fixture_with_history(hook).await;
+        git(&f.repo, &["branch", "side", "HEAD~1"]).await;
+        let base = git(&f.repo, &["rev-parse", "HEAD"]).await;
+
+        let made = f
+            .projects
+            .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+            .await;
+
+        if !acted.load(Ordering::SeqCst) {
+            assert!(at > 2 && made.is_ok(), "{at}: {made:?}");
+            break;
+        }
+        let Err(TaskWorktreeError::Interrupted { branch, path, .. }) = made else {
+            panic!("{at}: {made:?}");
+        };
+        assert_eq!(branch, "task/cart");
+        assert_eq!(git(&f.repo, &["rev-parse", "task/cart"]).await, base);
+        let kept = Path::new(&path);
+        assert!(registered(&f.repo, kept).await);
+        assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
+        assert_eq!(std::fs::read(kept.join("new.txt")).unwrap(), b"new\n");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_commit_that_only_a_log_names_keeps_the_worktree() {
+    // Unlike `git commit`, this leaves no message file behind.
+    let work = ["revert", "--no-edit", "HEAD"];
+    let subject = "Revert \"base\"";
+    let back = ["reset", "-q", "--hard", "HEAD~"];
+    let cases: [(&str, &[&[&str]], &str); 4] = [
+        ("branch", &[&work, &back], "HEAD@{1}"),
+        (
+            "detached",
+            &[
+                &["switch", "-q", "--detach"],
+                &work,
+                &["switch", "-q", "task/cart"],
+            ],
+            "HEAD@{1}",
+        ),
+        (
+            "branch log",
+            &[&work, &back, &["reflog", "expire", "--expire=now", "HEAD"]],
+            "task/cart@{1}",
+        ),
+        (
+            "no logs",
+            &[
+                &["config", "core.logAllRefUpdates", "false"],
+                &["reflog", "expire", "--expire=now", "--all"],
+                &work,
+                &back,
+            ],
+            "ORIG_HEAD",
+        ),
+    ];
+    for (name, steps, at) in cases {
+        let f = fixture(|_| {}).await;
+        let made = f.create("cart").await;
+        let checkout = Path::new(made.tree.path.as_str());
+        for step in steps {
+            git(checkout, step).await;
+        }
+        assert_eq!(
+            git(checkout, &["status", "--porcelain"]).await,
+            "",
+            "{name}"
+        );
+        assert_eq!(
+            git(checkout, &["log", "-1", "--format=%s", at]).await,
+            subject,
+            "{name}"
+        );
+
+        let end = f.projects.finish_agent_worktree(&made).await;
+
+        let AgentWorktreeEnd::Kept { path, .. } = end else {
+            panic!("{name}: {end:?}");
+        };
+        assert_eq!(path, made.tree.path);
+        assert_eq!(
+            git(checkout, &["log", "-1", "--format=%s", at]).await,
+            subject,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_worktree_git_was_used_in_without_work_is_removed() {
+    let f = fixture_with_history(|_| {}).await;
+    let made = f.create("cart").await;
+    let checkout = Path::new(made.tree.path.as_str());
+    git(checkout, &["fetch", "-q", f.repo.to_str().unwrap(), "main"]).await;
+    std::fs::write(checkout.join("file.txt"), "set aside\n").unwrap();
+    git(checkout, &["stash", "-q"]).await;
+    git(checkout, &["reset", "-q", "--hard"]).await;
+    git(checkout, &["switch", "-q", "--detach"]).await;
+    git(checkout, &["switch", "-q", "task/cart"]).await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+    assert_eq!(
+        git(&f.repo, &["show", "stash@{0}:file.txt"]).await,
+        "set aside"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn lines_a_git_filter_hides_keep_the_checkout() {
+    let f = fixture(|_| {}).await;
+    git(&f.repo, &["config", "filter.strip.clean", "sed /^output/d"]).await;
+    std::fs::write(f.repo.join(".gitattributes"), "*.nb filter=strip\n").unwrap();
+    std::fs::write(f.repo.join("a.nb"), "code\n").unwrap();
+    git(&f.repo, &["add", "."]).await;
+    git(&f.repo, &["commit", "-qm", "notebook"]).await;
+    let made = f.create("cart").await;
+    let checkout = Path::new(made.tree.path.as_str());
+    std::fs::write(checkout.join("a.nb"), "code\noutput\n").unwrap();
+    git(checkout, &["add", "a.nb"]).await;
+    assert_eq!(git(checkout, &["status", "--porcelain"]).await, "");
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { path, .. } = end else {
+        panic!("{end:?}");
+    };
+    let kept = Path::new(path.as_str()).join("a.nb");
+    assert_eq!(std::fs::read(kept).unwrap(), b"code\noutput\n");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_commit_left_again_on_the_private_branch_keeps_it() {
+    let f = fixture(|request| {
+        if let Some(private) = request.argv.iter().find_map(|arg| {
+            arg.strip_prefix("refs/heads/tauminus-removing/")?
+                .strip_suffix("^{commit}")
+        }) {
+            let repo = folder_of(request).parent().unwrap().to_owned();
+            let private = format!("tauminus-removing/{private}");
+            git_sync(&repo, &["switch", "-q", &private]);
+            git_sync(&repo, &["commit", "--allow-empty", "-qm", "work"]);
+            git_sync(&repo, &["reset", "-q", "--hard", "HEAD~"]);
+            git_sync(&repo, &["switch", "-q", "main"]);
+        }
+    })
+    .await;
+    let made = f.create("cart").await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    let left = format!("{branch}@{{1}}");
+    assert_eq!(
+        git(&f.repo, &["log", "-1", "--format=%s", &left]).await,
+        "work"
+    );
 }
