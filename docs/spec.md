@@ -1617,8 +1617,8 @@ The app can update itself. It only checks agent CLIs on a host.
 - Removing a worktree asks first and states whether its branch and changes
   are kept. An agent starts at the caller's commit without an upstream or
   setup commands. Stale branch settings block creation. On exit the app
-  removes an unchanged checkout and its branch. Changes, ignored files
-  or unfinished operations stop cleanup.
+  removes an unchanged checkout and its branch. Changes, ignored files,
+  unfinished operations or any setting under the branch's name stop cleanup.
   Each file is compared once more under a private name before it is deleted,
   so an edit made meanwhile stops cleanup too, and so does a program that can
   still write to a file. Linux and Windows say whether one can on a local

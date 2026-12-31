@@ -1248,16 +1248,24 @@ async fn a_branch_switched_to_whose_name_cannot_come_back_keeps_its_commit() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
 async fn a_new_task_of_the_same_name_inherits_no_branch_config() {
     let f = fixture(|_| {}).await;
     let first = f.create("cart").await;
-    git(&f.repo, &["config", "branch.task/cart.remote", "."]).await;
-    git(
-        &f.repo,
-        &["config", "branch.task/cart.merge", "refs/heads/main"],
-    )
-    .await;
+    let upstream = [
+        ("branch.task/cart.remote", "."),
+        ("branch.task/cart.merge", "refs/heads/main"),
+    ];
+    for (key, value) in upstream {
+        git(&f.repo, &["config", key, value]).await;
+    }
 
+    let end = f.projects.finish_agent_worktree(&first).await;
+    assert!(matches!(end, AgentWorktreeEnd::Kept { .. }), "{end:?}");
+    for (key, value) in upstream {
+        assert_eq!(git(&f.repo, &["config", key]).await, value);
+    }
+    git(&f.repo, &["config", "--remove-section", "branch.task/cart"]).await;
     let end = f.projects.finish_agent_worktree(&first).await;
     assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
     let private = git_status(
@@ -2295,6 +2303,56 @@ async fn a_save_through_a_file_opened_earlier_survives() {
         let kept = std::fs::read(Path::new(path.as_str()).join("large.bin")).unwrap();
         assert_eq!((&kept[..6], kept.len()), (&b"edited"[..], 32 << 20));
     }
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn settings_someone_wrote_for_the_branch_are_never_removed() {
+    let repo = Arc::new(Mutex::new(PathBuf::new()));
+    let hidden = Arc::clone(&repo);
+    let f = fixture(move |request| {
+        let repo = hidden.lock().unwrap();
+        if has(request, "worktree") && has(request, "remove") && !repo.as_os_str().is_empty() {
+            let private = git_sync(
+                &repo,
+                &[
+                    "branch",
+                    "--list",
+                    "--format=%(refname:short)",
+                    "tauminus-removing/*",
+                ],
+            );
+            let key = format!("branch.{private}.description");
+            git_sync(&repo, &["config", &key, "late text"]);
+        }
+    })
+    .await;
+    // The first is one no list of the user's settings would name.
+    for (index, key) in ["mynote", "description", "remote"].into_iter().enumerate() {
+        let made = f.create(&format!("kept{index}")).await;
+        let key = format!("branch.{}.{key}", made.tree.branch);
+        git(&f.repo, &["config", &key, "review text"]).await;
+
+        let end = f.projects.finish_agent_worktree(&made).await;
+
+        let AgentWorktreeEnd::Kept { path, branch, why } = end else {
+            panic!("{key}: {end:?}");
+        };
+        assert_eq!((&path, &branch), (&made.tree.path, &made.tree.branch));
+        assert!(why.to_string().contains(&branch), "{why}");
+        assert_eq!(git(&f.repo, &["config", &key]).await, "review text");
+    }
+
+    repo.lock().unwrap().clone_from(&f.repo);
+    let made = f.create("late").await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(branch.starts_with("tauminus-removing/late-"), "{branch}");
+    let key = format!("branch.{branch}.description");
+    assert_eq!(git(&f.repo, &["config", &key]).await, "late text");
+    assert_eq!(git(&f.repo, &["rev-parse", &branch]).await, made.base);
 }
 
 #[tokio::test]

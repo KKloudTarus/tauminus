@@ -3513,32 +3513,22 @@ fn a_file_deleted_before_git_fails_is_not_put_back() {
 }
 
 #[test]
-fn failed_private_config_cleanup_names_the_section_after_deletion() {
+fn a_description_of_the_branch_keeps_the_checkout_until_it_is_moved() {
     let f = AgentFixture::new("agent-worktree-config");
     let first = f.create("cart");
-    run_test_git(&f.root, &["config", "branch.task/cart.description", "old"]);
-    f.break_git(|request| {
-        has_words(request, &["--remove-section"]).then_some(Err(ExecError::TimedOut))
-    });
-    let end = f.finish(&first);
-    f.mend_git();
-    let AgentWorktreeEnd::CleanupFailed { error } = end else {
-        panic!("{end:?}");
-    };
-    assert_eq!(f.task_branches(), "");
-    let key = git_text(
-        &f.root,
-        &[
-            "config",
-            "--name-only",
-            "--get-regexp",
-            "^branch\\.tauminus-removing/",
-        ],
+    let key = "branch.task/cart.description";
+    run_test_git(&f.root, &["config", key, "review text"]);
+
+    let why = f.assert_kept(&first, f.finish(&first));
+
+    assert!(
+        matches!(&why, TaskWorktreeError::BranchSettings { branch } if branch == "task/cart"),
+        "{why:?}"
     );
-    let section = key.strip_suffix(".description").unwrap();
-    assert!(error.to_string().contains(section), "{error}");
-    let private = section.strip_prefix("branch.").unwrap();
-    assert_eq!(git_text(&f.root, &["branch", "--list", private]), "");
+    assert!(Path::new(first.tree.path.as_str()).is_dir());
+    assert_eq!(git_text(&f.root, &["config", key]), "review text");
+    run_test_git(&f.root, &["config", "--unset", key]);
+    assert!(matches!(f.finish(&first), AgentWorktreeEnd::Removed));
     let second = f.create("cart");
     assert!(matches!(f.finish(&second), AgentWorktreeEnd::Removed));
 }

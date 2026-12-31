@@ -152,7 +152,7 @@ async fn included_settings(
     has_settings(bound, &tree.path, &tree.branch, &pins).await
 }
 
-async fn has_settings(
+pub(super) async fn has_settings(
     bound: &dyn BoundHostExec,
     folder: &HostPath,
     branch: &str,

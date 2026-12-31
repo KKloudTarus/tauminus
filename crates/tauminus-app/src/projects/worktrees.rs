@@ -344,8 +344,10 @@ pub enum TaskWorktreeError {
         commit: String,
         reason: String,
     },
-    #[error("Git deleted the branch but could not clear the section branch.{name}.")]
-    BranchConfig { name: String },
+    #[error(
+        "The Git section branch.{branch} has settings, which would go with the branch. Move them before removing this agent task."
+    )]
+    BranchSettings { branch: String },
     #[error("{why} Git could not restore every file it had deleted. {error}")]
     Restore { why: String, error: String },
     #[error(
@@ -619,7 +621,7 @@ impl Projects {
                     error: why,
                 };
             }
-            TaskWorktreeError::BranchUnknown { .. } | TaskWorktreeError::BranchConfig { .. } => {
+            TaskWorktreeError::BranchUnknown { .. } => {
                 return AgentWorktreeEnd::CleanupFailed { error: why };
             }
             _ => {}
@@ -803,6 +805,12 @@ impl Projects {
         .await?;
         if object_id(&head.stdout) != Some(base) {
             return Err(TaskWorktreeError::Committed);
+        }
+        // Creation refuses a branch with settings and writes none, so these are someone's.
+        if checkout::has_settings(bound, place, &tree.branch, pins).await? {
+            return Err(TaskWorktreeError::BranchSettings {
+                branch: tree.branch.clone(),
+            });
         }
         verify_index_flags(bound, place, pins).await?;
         let scope = ProjectScope {
@@ -1763,27 +1771,10 @@ async fn delete_task_branch(
     commit: &str,
     pins: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
-    let (_, private) = names;
-    match delete_reserved(bound, common, names, commit, pins).await {
-        Err(why) => Err(left_branch(bound, common, private, commit, pins, why).await),
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            let section = format!("branch.{private}");
-            let args = ["config", "--local", "--remove-section", &section];
-            let mut request =
-                crate::project_git::request(common, &args, 4096, Duration::from_secs(15))
-                    .with_stderr(4096);
-            request.pins = pins.to_vec();
-            let cleared = bound.run(request).await;
-            if cleared.is_ok_and(|out| complete_read(&out) || missing_setting(&out)) {
-                Ok(())
-            } else {
-                Err(TaskWorktreeError::BranchConfig {
-                    name: private.to_owned(),
-                })
-            }
-        }
-    }
+    let Err(why) = delete_reserved(bound, common, names, commit, pins).await else {
+        return Ok(());
+    };
+    Err(left_branch(bound, common, names.1, commit, pins, why).await)
 }
 
 fn missing_setting(output: &ExecOutput) -> bool {
@@ -1802,7 +1793,7 @@ async fn delete_reserved(
     (branch, private): (&str, &str),
     commit: &str,
     pins: &[PathPin],
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let spec = format!("refs/heads/{private}^{{commit}}");
     let read = pinned_read(bound, common, &["rev-parse", "--verify", &spec], 256, pins)
         .await
@@ -1826,9 +1817,8 @@ async fn delete_reserved(
     let settings = checkout::optional_read(bound, common, &args, &config_pins)
         .await
         .ok_or_else(|| "Git could not read the branch settings.".to_owned())?;
-    let prefix = format!("branch.{private}.");
-    if settings.lines().any(|key| !key.starts_with(&prefix)) {
-        return Err(format!("Git left settings under branch.{branch}."));
+    if let Some(key) = settings.lines().next() {
+        return Err(format!("Git has the setting {key}."));
     }
 
     let args = ["update-ref", "--no-deref", "--stdin"];
@@ -1841,7 +1831,7 @@ async fn delete_reserved(
         .run_git_branch_merge(request, common.to_string(), private.to_owned())
         .await;
     match result {
-        Ok(output) if complete_read(&output) => Ok(!settings.is_empty()),
+        Ok(output) if complete_read(&output) => Ok(()),
         Err(error) => Err(error.to_string()),
         _ => Err("Git could not reserve the branch and delete it at its starting commit.".into()),
     }
