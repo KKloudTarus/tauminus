@@ -24,7 +24,7 @@ use specta::Type;
 use tauri::Manager as _;
 use tracing::warn;
 
-use crate::call_setup::{Helper, MOVED_ASIDE, NAME, replace};
+use crate::call_setup::{Helper, MOVED_ASIDE, NAME, put, replace};
 use crate::ipc::{CommandError, ErrorCode};
 
 #[cfg(unix)]
@@ -98,6 +98,14 @@ struct Record {
 }
 
 impl Record {
+    /// Remembers a copy with this `digest` that was moved `aside`.
+    fn moved(&mut self, aside: &Path, digest: Option<String>) {
+        let name = aside.file_name().and_then(|name| name.to_str());
+        if let (Some(name), Some(digest)) = (name, digest) {
+            self.old.push((name.to_owned(), digest));
+        }
+    }
+
     /// `None` for text that is not a record.
     fn parse(text: &str) -> Option<Self> {
         let is_digest =
@@ -282,21 +290,17 @@ impl CommandLine {
         }
     }
 
-    /// Puts the previous copy back, and records what is at the path then.
+    /// Puts the previous copy back, or leaves the current one whole, and
+    /// records what is at the path then.
     fn restore_owned(&self, copy: &[u8], record: &Record) {
-        if fs::read(&self.copy).ok().as_deref() != Some(copy) {
-            let _ = fs::write(&self.copy, copy);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&self.copy, fs::Permissions::from_mode(0o700));
-            }
+        let mut record = record.clone();
+        let current = fs::read(&self.copy).ok();
+        if let Ok(Some(aside)) = put(copy, &self.copy) {
+            record.moved(&aside, current.map(|bytes| digest_hex(&bytes)));
         }
         if let Ok(now) = fs::read(&self.copy) {
-            let _ = self.write_record(&Record {
-                copy: digest_hex(&now),
-                ..record.clone()
-            });
+            record.copy = digest_hex(&now);
+            let _ = self.write_record(&record);
         }
     }
 
@@ -319,9 +323,8 @@ impl CommandLine {
         let aside = replace(helper, &self.copy).map_err(|error| self.write_failed(&error))?;
         let mut record = previous.clone();
         record.marked = true;
-        let aside = aside.as_deref().and_then(Path::file_name);
-        if let Some(name) = aside.and_then(|name| name.to_str()) {
-            record.old.push((name.to_owned(), previous.copy.clone()));
+        if let Some(aside) = aside {
+            record.moved(&aside, Some(previous.copy.clone()));
         }
         let recorded = fs::read(&self.copy)
             .map_err(|error| self.write_failed(&error))

@@ -86,13 +86,17 @@ fn verified_copy(source: &Path, digest: &str, bin: &Path) -> io::Result<PinnedIm
 /// What the name of a running copy moved out of the way starts with.
 pub(crate) const MOVED_ASIDE: &str = "tauminus.old-";
 
-/// Puts a whole copy of `source` at `target`, unless it is there already. The
-/// folder is the user's to write: every other file made here gets a new name,
-/// created so that nothing already there is opened, and none is removed by its
-/// name. Gives where a copy that runs was moved, which only the caller may
-/// remove.
+/// [`put`] with what `source` holds.
 pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
-    let bytes = fs::read(source)?;
+    put(&fs::read(source)?, target)
+}
+
+/// Puts a program of `bytes` at `target`, whole or not at all, unless it is
+/// there already. The folder is the user's to write: every other file made
+/// here gets a new name, created so that nothing already there is opened, and
+/// none is removed by its name. Gives where a copy that runs was moved, which
+/// only the caller may remove.
+pub(crate) fn put(bytes: &[u8], target: &Path) -> io::Result<Option<PathBuf>> {
     if fs::read(target).is_ok_and(|now| now == bytes) {
         #[cfg(windows)]
         return Ok(None);
@@ -110,7 +114,7 @@ pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<Option<PathBuf
     let mut new = tempfile::Builder::new()
         .prefix("tauminus.new-")
         .tempfile_in(folder)?;
-    new.write_all(&bytes)?;
+    new.write_all(bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

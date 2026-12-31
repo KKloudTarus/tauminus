@@ -110,6 +110,27 @@ fn reinstall_restores_execute_permission_even_for_the_same_build() {
 }
 
 #[test]
+fn a_rollback_never_writes_into_the_copy_that_is_there() {
+    use std::io::Read as _;
+
+    let setup = setup();
+    let command = &setup.command;
+    assert!(installed(&command.install()));
+    let (_, record) = command.owned().unwrap();
+    let mut current = fs::File::open(&command.copy).unwrap();
+    command.restore_owned(b"the build before", &record);
+    // Written in place, a failure halfway would leave a broken copy.
+    let mut held = String::new();
+    current.read_to_string(&mut held).unwrap();
+    assert_eq!(held, "build one");
+    drop(current);
+    assert_eq!(fs::read(&command.copy).unwrap(), b"the build before");
+    let (_, record) = command.owned().unwrap();
+    assert_eq!(record.copy, digest_hex(b"the build before"));
+    assert!(installed(&command.install()));
+}
+
+#[test]
 fn an_update_replaces_the_installed_copy_at_the_same_path() {
     // The folder lives as long as the test does.
     let Setup {
