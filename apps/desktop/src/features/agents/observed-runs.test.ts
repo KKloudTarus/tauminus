@@ -8,6 +8,7 @@ import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import type { LayoutNode } from "@/features/workspace/layout.ts";
 
+import { displayStatus, statusLabel } from "./agents-list.ts";
 import { ObservedRuns } from "./observed-runs.ts";
 
 /** Just enough of a terminal: a session, a status and listeners called in order. */
@@ -75,6 +76,83 @@ function row(patch: Partial<ObservedAgentView> & { sessionId: string }): Observe
 }
 
 describe("ObservedRuns", () => {
+  it.each(["accepted", "rejected"])(
+    "keeps the next watched result Idle while the first mark is %s",
+    async (reply) => {
+      const source = new FakeObservedAgents();
+      const runs = new ObservedRuns(source, workspaceOf({ a: new FakeTerminal("1") }));
+      runs.subscribe(() => {});
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve, reject) => {
+        finish = reply === "accepted" ? resolve : () => reject(new Error("offline"));
+      });
+      const seen = vi
+        .spyOn(source, "seen")
+        .mockReturnValueOnce(pending)
+        .mockResolvedValue(undefined);
+      const complete = (resultSerial: string) => {
+        source.put(
+          row({
+            sessionId: "1",
+            activity: "idle",
+            result: "completed",
+            unseen: true,
+            resultSerial,
+          }),
+        );
+        return runs.markShown("o1", resultSerial);
+      };
+      const idle = () => {
+        const snapshot = runs.getSnapshot();
+        expect(statusLabel(snapshot.runs[0]!.row)).toBe("Idle");
+        const done = snapshot.runs.filter((run) => displayStatus(run.row).group === "done");
+        expect(done).toHaveLength(0);
+      };
+      const first = complete("1");
+      idle();
+      const second = complete("2");
+      idle();
+      expect(seen.mock.calls).toEqual([["o1", "1"]]);
+      finish();
+      const answer = await first.then(
+        () => "resolved",
+        (error: unknown) => String(error),
+      );
+      expect(answer).toBe(reply === "rejected" ? "Error: offline" : "resolved");
+      idle();
+      await second;
+      expect(seen.mock.calls).toEqual([
+        ["o1", "1"],
+        ["o1", "2"],
+      ]);
+      idle();
+      runs.dispose();
+    },
+  );
+
+  it("only sends the newest waiting mark for each pane", async () => {
+    const source = new FakeObservedAgents();
+    const runs = new ObservedRuns(source, workspaceOf({}));
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const seen = vi.spyOn(source, "seen").mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    const first = runs.markShown("o1", "1");
+    const second = runs.markShown("o1", "2");
+    const latest = runs.markShown("o1", "3");
+    await second;
+    await runs.markShown("o2", "1");
+    finish();
+    await Promise.all([first, latest]);
+    expect(seen.mock.calls).toEqual([
+      ["o1", "1"],
+      ["o2", "1"],
+      ["o1", "3"],
+    ]);
+    runs.dispose();
+  });
+
   it("tells its listeners of a change that another reader saw first", () => {
     const a = new FakeTerminal("1");
     const source = new FakeObservedAgents();

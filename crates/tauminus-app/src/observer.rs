@@ -961,6 +961,30 @@ impl Batch<'_> {
         Ok(settle(run, last, next, None, rule, &mut self.touched))
     }
 
+    /// The screen of a run it showed asking now asks something else: a new
+    /// request. Another source that holds the status told of its own already.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::status_report`].
+    pub fn asks_again(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != Some(process) {
+            return Err(Rejected::IdentityChanged);
+        }
+        if run.status.activity.needs_input() && run.status.source == Some(Source::Screen) {
+            run.request += 1;
+            self.touched.insert(run.id);
+        }
+        Ok(())
+    }
+
     /// What the run shows now came with the restore of its terminal from
     /// before this run of the app ([`Observation::restored`]).
     ///

@@ -2976,7 +2976,7 @@ describe("the seen watcher", () => {
   });
 
   it("marks a second result that arrives during a pending seen, with exactly two calls", async () => {
-    const { agents, key } = await hostRow();
+    const { app, agents, key } = await hostRow();
     // Hold the seen call open so a second result can land while it is pending.
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -2990,18 +2990,20 @@ describe("the seen watcher", () => {
     agents.now = 1_700_000_000_000;
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
-    // A second result arrives while the first seen is pending: it is skipped.
+    // The second mark waits for the first reply, but the pane is already watched.
     agents.report(key, { activity: "working" });
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await settle();
     expect(seen).toHaveBeenCalledTimes(1);
-    // The pending seen settles: the changed result is checked and marked too.
+    expect(app.agentSessions!.getSnapshot().groups[0]?.id).toBe("idle");
+    expect(region().getByRole("heading", { name: "Done (1)" }).elements()).toHaveLength(0);
     release();
     await waitFor(() => expect(seen).toHaveBeenCalledTimes(2));
     expect(agents.seenCalls).toHaveLength(2);
     // It does not loop once nothing more changed.
     await settle();
     expect(seen).toHaveBeenCalledTimes(2);
+    expect(app.agentSessions!.getSnapshot().groups[0]?.id).toBe("idle");
     seen.mockRestore();
   });
 

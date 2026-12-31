@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauminus_app::ports::{PaneSignal, RuleRef, ScreenCheckpoint};
+use tauminus_app::question;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
@@ -91,6 +92,12 @@ pub struct PaneScreen {
     idle: Option<(Arc<RuleSet>, Box<str>, Instant)>,
     /// A CLI typed by hand: no rule matching for long means Idle.
     typed_by_hand: bool,
+    /// The question last asked, until the rules report something else, and
+    /// whether it is settled: not half drawn, nor cut for the size before a
+    /// resize.
+    asked: Option<(String, bool)>,
+    /// A question not yet taken as `asked`, and since when it shows.
+    asking: Option<(String, Instant)>,
     /// Since when no rule has matched, on a CLI typed by hand.
     silent: Option<Instant>,
     /// Output was lost and the screen has not been read in sync since.
@@ -113,6 +120,8 @@ impl PaneScreen {
             withdrawn: None,
             idle: None,
             typed_by_hand: false,
+            asked: None,
+            asking: None,
             silent: None,
         }
     }
@@ -219,13 +228,14 @@ impl PaneScreen {
                     // A prompt, or the rules taking back what they said.
                     let prompt = matches!(
                         screen,
-                        PaneSignal::Evidence {
-                            evidence: Evidence::Screen(
-                                _,
-                                ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
-                            ),
-                            ..
-                        }
+                        PaneSignal::AnotherQuestion { .. }
+                            | PaneSignal::Evidence {
+                                evidence: Evidence::Screen(
+                                    _,
+                                    ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
+                                ),
+                                ..
+                            }
                     );
                     // Only the first: a later one would pass an older read of
                     // the screen, which then drops it.
@@ -326,6 +336,10 @@ impl PaneScreen {
     /// O(rows * cols).
     pub fn resize(&mut self, size: TerminalSize) {
         self.screen.resize(size);
+        // The CLI can cut the same question differently at another size.
+        if let Some((_, settled)) = &mut self.asked {
+            *settled = false;
+        }
         self.dirty = true;
     }
 
@@ -370,7 +384,8 @@ impl PaneScreen {
             .silent
             .filter(|_| !told)
             .map(|since| since + SILENCE_AFTER);
-        [changed, idle, silent].into_iter().flatten().min()
+        let asking = self.asking.as_ref().map(|(_, since)| *since + IDLE_AFTER);
+        [changed, idle, silent, asking].into_iter().flatten().min()
     }
 
     /// Runs `rules` (the set and whether it is an override) over the screen,
@@ -381,6 +396,9 @@ impl PaneScreen {
     ///   set has matched for [`IDLE_AFTER`];
     /// - for a CLI typed by hand, Idle after [`SILENCE_AFTER`] in which no
     ///   rule matched.
+    ///
+    /// The same rule with another question in its box, still there after
+    /// [`IDLE_AFTER`], returns [`PaneSignal::AnotherQuestion`].
     ///
     /// A screen no rule matches forgets the last outcome, and one a rule only
     /// holds keeps it. A screen that is not whole, or no rules at all, stop
@@ -411,6 +429,7 @@ impl PaneScreen {
     ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
+        let asking = self.asking.take();
         let off = rules.is_some_and(|(set, _)| set.rules().is_empty());
         let Some((set, overridden)) = rules.filter(|_| !off) else {
             self.forget();
@@ -441,8 +460,8 @@ impl PaneScreen {
             .is_some_and(|last| last.is(report, set, rule.name(), *overridden))
         {
             // A timer or typed prompt can change the matched text on every
-            // redraw. Only a different rule or report is a new outcome.
-            return None;
+            // redraw. Only a different rule, report or question is new.
+            return self.another_question(asking, now, at, report);
         }
         if report == ScreenReport::Idle {
             // Another set's rule of the same name starts its own wait.
@@ -454,7 +473,54 @@ impl PaneScreen {
                 return None;
             }
         }
-        Some(self.tell(at, report, set, rule.name(), *overridden, false))
+        let signal = self.tell(at, report, set, rule.name(), *overridden, false);
+        if matches!(report, ScreenReport::NeedsInput(_)) {
+            let question = question::boxed(&self.content);
+            if self.asked.is_none() {
+                self.asked = question.clone().map(|question| (question, false));
+            }
+            self.asking = question.map(|question| (question, now));
+        } else {
+            self.asked = None;
+        }
+        Some(signal)
+    }
+
+    /// A box drawn in parts shows half a question, so one counts only once it
+    /// has stayed for [`IDLE_AFTER`].
+    fn another_question(
+        &mut self,
+        asking: Option<(String, Instant)>,
+        now: Instant,
+        at: HostTime,
+        report: ScreenReport,
+    ) -> Option<PaneSignal> {
+        if !matches!(report, ScreenReport::NeedsInput(_)) {
+            return None;
+        }
+        let question = question::boxed(&self.content)?;
+        if matches!(&self.asked, Some((asked, true)) if *asked == question) {
+            return None;
+        }
+        let since = asking
+            .filter(|(held, _)| *held == question)
+            .map_or(now, |(_, since)| since);
+        if now < since + IDLE_AFTER {
+            self.asking = Some((question, since));
+            return None;
+        }
+        let same = self
+            .asked
+            .as_ref()
+            .is_none_or(|(asked, settled)| !settled && same_drawn(asked, &question));
+        self.asked = Some((question, true));
+        if same {
+            return None;
+        }
+        Some(PaneSignal::AnotherQuestion {
+            evidence: Evidence::Screen(self.stamp(at), report),
+            rule: self.reported.as_ref()?.rule.clone(),
+        })
     }
 
     /// Takes back what the rules said, which may be an earlier reader's: also
@@ -465,6 +531,7 @@ impl PaneScreen {
             return None;
         }
         self.withdrawn = Some(true);
+        self.asked = None;
         // It does not end a gap: the next evaluation does.
         self.dirty = self.lost;
         Some(PaneSignal::Evidence {
@@ -497,8 +564,11 @@ impl PaneScreen {
             return None;
         }
         self.reported = None;
-        (now >= since + SILENCE_AFTER)
-            .then(|| self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
+        if now < since + SILENCE_AFTER {
+            return None;
+        }
+        self.asked = None;
+        Some(self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
     }
 
     fn tell(
@@ -527,6 +597,17 @@ impl PaneScreen {
             rule: Some(rule),
         }
     }
+}
+
+/// Whether `now` can be `before` drawn further, or cut for another width: one
+/// starts with the other, up to where either was shortened.
+fn same_drawn(before: &str, now: &str) -> bool {
+    let kept = |text: &str| -> String {
+        let end = text.find('…').unwrap_or(text.len());
+        text[..end].split_whitespace().collect()
+    };
+    let (before, now) = (kept(before), kept(now));
+    before.starts_with(&now) || now.starts_with(&before)
 }
 
 #[cfg(test)]

@@ -663,10 +663,10 @@ fn reports_of(agent: &str) -> PaneStatus {
 /// Applies the evidence in `signals`, in order.
 fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
     signals.iter().fold(state, |state, signal| match signal {
-        PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-            state.apply(*evidence)
-        }
-        PaneSignal::StillWorking(evidence) => state.apply(*evidence),
+        PaneSignal::Evidence { evidence, .. }
+        | PaneSignal::Question { evidence, .. }
+        | PaneSignal::AnotherQuestion { evidence, .. }
+        | PaneSignal::StillWorking(evidence) => state.apply(*evidence),
         PaneSignal::Gap
         | PaneSignal::ReportsLost
         | PaneSignal::Redrawn
@@ -921,6 +921,10 @@ impl OutputTap for Counted {
 }
 
 impl ScreenModel for Watched {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        self.screens.screen_hash(size, contents)
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -1096,6 +1100,135 @@ async fn running(cli: &str, screen: &str) -> Typed {
 
 const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
 const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+
+#[tokio::test(start_paused = true)]
+async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
+    const KEPT: &str = "│ Allow execution of: ping?\r\n│ ● 1. Yes, allow once\r\n│   2. No (esc)\x1b[24;1HElapsed: 01";
+    const PING: &str = "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+    const DATE: &str = "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once";
+    let outputs = [
+        ("\x1b[24;1HElapsed: 02", true),
+        (
+            "\x1b[H\n\x1b[2K│   1. Yes, allow once\r\n│ ● 2. No (esc)",
+            true,
+        ),
+        ("", true),
+        ("\x1b[?25h", true),
+        ("\x1b]2;Gemini\x07", true),
+        (PING, true),
+        (DATE, false),
+    ];
+    // The first view asks for the same picture again before the first screen read.
+    let cases = outputs.map(|case| (case, false)).into_iter();
+    for ((output, restored), replayed) in cases.chain(outputs.map(|case| (case, true))) {
+        let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+        assert_eq!(
+            typed.hub.snapshot().rows,
+            [] as [tauminus_app::observer::Observation; 0]
+        );
+        typed.probe.set(
+            ProbeRoot::new(1),
+            ForegroundRead::Candidate(candidate("gemini-cli")),
+        );
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed.draws(&format!("\x1b[?1049h{KEPT}")).await;
+        typed.paints(Repaint::End { same: false }).await;
+        if !output.is_empty() {
+            typed.output(output.as_bytes()).await;
+        }
+        if replayed {
+            typed.paints(Repaint::Start { fresh: true }).await;
+            typed.draws(&format!("\x1b[?1049h{KEPT}{output}")).await;
+            typed.paints(Repaint::End { same: true }).await;
+        }
+        wait(3000).await;
+        let mark = || typed.hub.snapshot().rows[0].restored;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 1),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
+        typed.shows(GEMINI_WORKING).await;
+        wait(500).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed.shows(GEMINI_ASKS).await;
+        wait(500).await;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 2),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_gemini_question_under_the_same_rule_is_a_new_request() {
+    let ask = |command: &str, yes: &str, no: &str, seconds: u32| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ {yes} 1. Yes, allow once\r\n│ {no} 2. No (esc)\x1b[24;1HElapsed: {seconds}"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    for (screen, request) in [
+        (ask("ping", "●", " ", 1), 1),
+        (ask("ping", "●", " ", 2), 1),
+        (ask("ping", " ", "●", 3), 1),
+        // Half a box, then the whole one.
+        (
+            "\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into(),
+            1,
+        ),
+        (ask("date", "●", " ", 4), 1),
+        (ask("date", " ", "●", 5), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("date", "●", " ", 6), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("whoami", "●", " ", 7), 2),
+    ] {
+        typed.shows(&screen).await;
+        wait(250).await;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, request),
+            "{screen}"
+        );
+    }
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
+    wait(60_000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_after_a_silence_is_one_request() {
+    let ask = |command: &str| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    typed.shows(&ask("ping")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1));
+    typed.shows("\x1b[2J\x1b[HReady").await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+    typed.shows(&ask("date")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed).2, 2);
+}
 
 #[tokio::test(start_paused = true)]
 async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
@@ -1892,4 +2025,120 @@ async fn the_seven_recordings_without_reports_follow_the_truth() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+enum Then {
+    Shows(String),
+    Resized(u16),
+    RulesOff,
+}
+
+/// How many other questions a Gemini pane tells of after its first, each step
+/// taken so many ms after the one before.
+fn other_questions(steps: Vec<(u64, Then)>) -> usize {
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, "gemini-cli")
+        .unwrap();
+    let size = |cols| TerminalSize::new(cols, 24).unwrap();
+    let mut pane = PaneScreen::new(size(80), "gemini-cli", Arc::new(Sequence::new(1)));
+    let mut now = tokio::time::Instant::now();
+    let mut told = Vec::new();
+    let end = (5000, Then::Shows(String::new()));
+    for (after, then) in steps.into_iter().chain([end]) {
+        let until = now + Duration::from_millis(after);
+        while let Some(due) = pane.due(now).filter(|due| *due <= until) {
+            now = now.max(due);
+            told.extend(pane.evaluate(now, HostTime(1), Some(&rules)));
+        }
+        now = until;
+        match then {
+            Then::Shows(screen) => pane.feed(screen.as_bytes(), HostTime(1), &mut told),
+            Then::Resized(cols) => pane.resize(size(cols)),
+            Then::RulesOff => {
+                told.extend(pane.evaluate(now, HostTime(1), None));
+                pane.rules_changed();
+            }
+        }
+    }
+    assert!(matches!(
+        told[0],
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(_, ScreenReport::NeedsInput(_)),
+            ..
+        }
+    ));
+    told.iter()
+        .filter(|signal| matches!(signal, PaneSignal::AnotherQuestion { .. }))
+        .count()
+}
+
+#[test]
+fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
+    use Then::{Resized, RulesOff, Shows};
+    let ask = |command: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+        ))
+    };
+    let half = || Shows("\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into());
+    let cut = || Shows("\x1b[2J\x1b[H│ Allow execu…\r\n│ ● 1. Yes\r\n│   2. No".into());
+    let wrapped = |yes: &str, no: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ {yes} Yes, allow it now and for\r\n\
+             │   the rest of this session\r\n│ {no} No, cancel"
+        ))
+    };
+    let unnumbered = |command: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Do you want to proceed?\r\n│ Allow execution of: {command}\r\n\
+             │ ● Yes, allow once\r\n│   No"
+        ))
+    };
+    let cases = [
+        (
+            "a command that looks like an answer",
+            vec![(0, unnumbered("ping")), (900, unnumbered("date"))],
+            1,
+        ),
+        (
+            "replaced early",
+            vec![(0, ask("ping")), (150, ask("date"))],
+            1,
+        ),
+        (
+            "replaced late",
+            vec![(0, ask("ping")), (900, ask("date"))],
+            1,
+        ),
+        ("drawn in parts", vec![(0, half()), (150, ask("date"))], 0),
+        (
+            "replaced after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("date"))],
+            1,
+        ),
+        (
+            "the same after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("ping"))],
+            0,
+        ),
+        (
+            "cut shorter by a resize",
+            vec![(0, ask("ping")), (900, Resized(20)), (0, cut())],
+            0,
+        ),
+        (
+            "a selection that moves past a wrapped answer",
+            vec![(0, wrapped("●", " ")), (900, wrapped(" ", "●"))],
+            0,
+        ),
+        // The rules ask anew once they are back: that is the new request.
+        (
+            "replaced while the rules were off",
+            vec![(0, ask("ping")), (900, RulesOff), (0, ask("date"))],
+            0,
+        ),
+    ];
+    for (how, steps, others) in cases {
+        assert_eq!(other_questions(steps), others, "{how}");
+    }
 }

@@ -126,6 +126,54 @@ it.each(["failed", "completed"] as const)(
 );
 
 describe("AgentsStore", () => {
+  it.each(["accepted", "rejected"])(
+    "keeps the next watched result Idle while the first mark is %s",
+    async (reply) => {
+      const client = new FakeAgents();
+      const store = new AgentsStore(client);
+      store.start();
+      const { key } = session("$1", 1);
+      client.restore(key, "claude-code");
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve, reject) => {
+        finish = reply === "accepted" ? resolve : () => reject(new Error("offline"));
+      });
+      const seen = vi
+        .spyOn(client, "seen")
+        .mockReturnValueOnce(pending)
+        .mockResolvedValue(undefined);
+      const complete = () => {
+        client.report(key, { activity: "working" });
+        client.report(key, { activity: "idle", result: "completed", unseen: true });
+        return store.markShown(key, store.backendRows()[0]!.resultSerial);
+      };
+      const idle = () => {
+        const { groups } = store.getSnapshot();
+        expect(groups[0]?.id).toBe("idle");
+        expect(groups.find((group) => group.id === "done")?.rows.length ?? 0).toBe(0);
+      };
+      const first = complete();
+      idle();
+      const second = complete();
+      idle();
+      expect(seen.mock.calls).toEqual([[key, "desktop", "1"]]);
+      finish();
+      const answer = await first.then(
+        () => "resolved",
+        (error: unknown) => String(error),
+      );
+      expect(answer).toBe(reply === "rejected" ? "Error: offline" : "resolved");
+      idle();
+      await second;
+      expect(seen.mock.calls).toEqual([
+        [key, "desktop", "1"],
+        [key, "desktop", "2"],
+      ]);
+      idle();
+      store.dispose();
+    },
+  );
+
   it("marks only the result shown in the selected device class", async () => {
     const client = new FakeAgents();
     const store = new AgentsStore(client);

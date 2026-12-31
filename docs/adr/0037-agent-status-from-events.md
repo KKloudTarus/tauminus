@@ -635,16 +635,35 @@ and the set in force stays.
 
 ### The waits
 
-Both run on a timer, not on new output.
+They run on a timer, not on new output.
 
 - **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
   redraw can show an idle screen for a moment. A new version or override
   starts the wait over. Working and Needs input count at once.
+- **Another question** under the rule that already asked needs its text to stay
+  for 0.3 s, since a box can be drawn in parts. The text is what a bordered
+  dialog shows above its numbered answers, or all of it without numbers, so
+  neither the selection nor a timer outside the box counts. It is a new
+  request. A dialog without a border, or with unmarked answers, is told apart
+  only by its rule. Text that only goes on from
+  the first one drawn, or from the one before a resize, is the same question.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends
   Unconfirmed. Only a match stops the clock, however much is printed. An agent
   started from the app never uses it: silence proves nothing for the send gate.
+
+A confirmation waits for none of these. At the offer and again before the
+first byte, compare the active terminal screen, including the last glyph held
+for replay, cell positions, printed spaces and soft wraps. An incomplete
+picture, UTF-8 character or control sequence cannot authorize input. A resize
+that only adds or removes empty space beside the text changes nothing.
+
+Only the selector or button highlight in a recognized list at the end of the
+agent's permission dialog can move. Keep the answers and every other row.
+A mark in a multiline command, a line that looks like an elapsed time and a
+redrawn border can all be literal input. A change there sends nothing and
+requires a new confirmation, even when it would make no new notification.
 
 ### What is read
 

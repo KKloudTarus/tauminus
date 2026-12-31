@@ -54,7 +54,8 @@
 //! # Cost
 //!
 //! Records are in maps keyed by session key, launch key and stream id, so
-//! each update, gate check and attach is O(1) besides the key's own size.
+//! each update and attach is O(1) besides the key's own size. Checking a
+//! confirmation also reads the terminal grid.
 //! The list streams as changes: a subscriber gets every row once, then one
 //! change per update.
 
@@ -79,6 +80,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::ports::{AgentRuntimeError, CancelKey, OutputSink, PaneSignal, ScreenModel, SinkClosed};
+use crate::question::Shown;
 use crate::session::{SessionManager, TapKind};
 
 /// Changes a subscriber may fall behind by before it gets every row again.
@@ -272,6 +274,9 @@ struct PromptTicket {
     changed_at: HostTime,
     kind: Option<tauminus_domain::agent_status::InputKind>,
     source: Source,
+    /// What the pane showed: the status hears of another question late, and
+    /// of one that looks the same to its rule not at once.
+    shown: Shown,
 }
 
 /// The reason and, only for a live Needs input prompt, a one-use confirmation.
@@ -372,6 +377,7 @@ impl PendingInput {
             id,
             &guards,
             source_echo.as_deref().unwrap_or_default(),
+            ticket.as_ref().map(|ticket| ticket.shown),
             || {
                 if admitted.elapsed() <= HANDOFF {
                     start()
@@ -487,6 +493,7 @@ impl Book {
         key: &SessionKey,
         state: AgentState,
         source: Source,
+        shown: Shown,
     ) -> InputConfirmation {
         self.next_ticket += 1;
         // A per-process salt prevents an offer surviving an app restart.
@@ -507,6 +514,7 @@ impl Book {
                 changed_at: state.changed_at(),
                 kind: state.input_kind(),
                 source,
+                shown,
             },
         );
         offer
@@ -717,6 +725,7 @@ impl AgentSessions {
                 self.publish(&mut book, &key);
                 return Ok(());
             }
+            let mut another = false;
             let mut state = match signal {
                 PaneSignal::Evidence { evidence, rule } => {
                     let state = record.state.apply(*evidence);
@@ -735,6 +744,19 @@ impl AgentSessions {
                     state
                 }
                 PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
+                PaneSignal::AnotherQuestion { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    // Another source told of its own new question already.
+                    if state.confirmed_evidence() == Some(*evidence)
+                        && record.state.source() == Some(Source::Screen)
+                    {
+                        record.confirmed_rule = Some((*evidence, rule.clone()));
+                        another = true;
+                        state.question_changed()
+                    } else {
+                        state
+                    }
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => record.state.screen_redrawn(),
@@ -773,6 +795,7 @@ impl AgentSessions {
             }
             if state.activity().needs_input()
                 && (new_question
+                    || another
                     || !record.state.activity().needs_input()
                     || state.input_kind() != record.state.input_kind())
             {
@@ -1182,6 +1205,14 @@ impl AgentSessions {
                 Ok(())
             };
         };
+        let Some(shown) = self
+            .sessions
+            .shown_question(id, record.cli)
+            .map_err(|_| refused(Refusal::Gone, None))?
+        else {
+            book.prompt_tickets.remove(&id);
+            return Err(refused(Refusal::Changed, None));
+        };
         let same_prompt = book
             .prompt_tickets
             .get(&id)
@@ -1191,6 +1222,7 @@ impl AgentSessions {
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
                     && ticket.source == source
+                    && ticket.shown == shown
             })
             .map(|ticket| ticket.offer.clone());
         if let Some(offer) = &same_prompt
@@ -1198,7 +1230,8 @@ impl AgentSessions {
         {
             return Ok(());
         }
-        let offer = same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source));
+        let offer =
+            same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source, shown));
         Err(refused(
             if confirmed.is_some() {
                 Refusal::Changed

@@ -431,16 +431,14 @@ fn stamps_increase_across_sources_and_panes() {
     let rules = rules();
     let mut seqs = Vec::new();
     let mut take = |signal: &PaneSignal| match signal {
-        PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-            match evidence {
-                Evidence::Osc7501(stamp, _)
-                | Evidence::Screen(stamp, _)
-                | Evidence::Weak(stamp) => {
-                    seqs.push(stamp.seq);
-                }
-                other => panic!("{other:?}"),
+        PaneSignal::Evidence { evidence, .. }
+        | PaneSignal::Question { evidence, .. }
+        | PaneSignal::AnotherQuestion { evidence, .. } => match evidence {
+            Evidence::Osc7501(stamp, _) | Evidence::Screen(stamp, _) | Evidence::Weak(stamp) => {
+                seqs.push(stamp.seq);
             }
-        }
+            other => panic!("{other:?}"),
+        },
         PaneSignal::Gap
         | PaneSignal::ReportsLost
         | PaneSignal::Redrawn

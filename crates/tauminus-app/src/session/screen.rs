@@ -7,8 +7,10 @@
 use super::shell::{ShellState, ShellTracker};
 use super::{RECENT_OUTPUT, SessionError};
 use crate::ports::ScreenCheckpoint;
+use crate::question::Shown;
 use std::{fmt, sync::Arc, time::Instant};
 use tauminus_domain::TerminalSize;
+use tauminus_domain::agent_launch::AgentCli;
 use tokio::sync::broadcast;
 
 // Reserve space for both buffers, including the rows of a tall, narrow grid.
@@ -339,6 +341,7 @@ impl ScreenHistory {
         contents.extend(snapshot.utf8_prefix);
         Ok(ScreenCheckpoint {
             size: snapshot.size,
+            restored_text: None,
             contents,
             title,
             progress,
@@ -486,6 +489,34 @@ impl ScreenHistory {
 
     pub(super) fn size(&self) -> TerminalSize {
         self.size
+    }
+
+    /// Compare the same cells a new view gets, including the final glyph.
+    /// Feeding it to the live model would lose its join state on reattachment.
+    pub(super) fn shown_question(&mut self, cli: Option<AgentCli>) -> Option<Shown> {
+        self.materialize();
+        let terminal = self.emulator.as_ref()?;
+        if self.painting()
+            || !self.prefix.is_empty()
+            || !terminal.parser_in_ground_state()
+            || !terminal.checkpoint_available()
+        {
+            return None;
+        }
+        if self.last_glyph.is_empty() {
+            return Some(Shown::new(terminal, cli));
+        }
+        let (cols, rows) = terminal.size();
+        let mut view = if terminal.uses_packed_rows() {
+            avt::Terminal::packed_screen_model(cols, rows, PACKED_BYTES)
+        } else {
+            avt::Terminal::new(cols, rows)
+        }
+        .ok()?;
+        view.feed(terminal.dump_with_limit(ScreenSnapshot::MAX_BYTES)?);
+        view.set_first_row_continues(terminal.first_row_continues());
+        view.feed(self.last_glyph.as_str());
+        view.checkpoint_available().then(|| Shown::new(&view, cli))
     }
 
     /// The text before the cursor on its row. O(cols), once the model is

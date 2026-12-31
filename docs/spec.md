@@ -792,7 +792,12 @@ rebound.
 - No automatic input (snippet, broadcast, a prompt from another device, a
   startup command) goes into an agent in **Needs input** without a separate
   confirmation for that session, so a permission request is never answered by
-  accident ([ADR 0038](adr/0038-agents-on-guarded-hosts.md)).
+  accident ([ADR 0038](adr/0038-agents-on-guarded-hosts.md)). It counts once,
+  and only while the terminal still shows what was confirmed. Check the
+  complete display again before sending the first byte. Moving the selection
+  in a recognized answer list keeps the confirmation. A changed command,
+  including literal spaces or lines that resemble controls, requires a new
+  one. Send nothing while the display is incomplete.
 - Check the target and its current status at the point of sending. Skip an
   agent whose status is Unknown or cached and report the reason.
 
