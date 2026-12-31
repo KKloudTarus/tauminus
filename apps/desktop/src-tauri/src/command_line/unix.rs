@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use super::{Added, UserShells};
@@ -34,6 +35,13 @@ impl LocalBin {
         fs::read_link(self.link()).is_ok_and(|to| to == copy)
     }
 
+    /// What tells this link from a later one with the same target.
+    fn identity(&self) -> io::Result<String> {
+        let link = fs::symlink_metadata(self.link())?;
+        let (at, nanos) = (link.mtime(), link.mtime_nsec());
+        Ok(format!("{} {at}.{nanos:09}", link.ino()))
+    }
+
     fn failed(&self, error: &io::Error) -> String {
         format!("{}: {error}.", self.link().display())
     }
@@ -48,10 +56,13 @@ impl UserShells for LocalBin {
         fs::create_dir_all(&self.folder).map_err(|error| self.failed(&error))?;
         // Making a link never replaces what is there.
         match std::os::unix::fs::symlink(copy, self.link()) {
-            Ok(()) => Ok(Some(Added {
-                entry: self.link().display().to_string(),
-                made: false,
-            })),
+            Ok(()) => match self.identity() {
+                Ok(entry) => Ok(Some(Added { entry, made: false })),
+                Err(error) => {
+                    let _ = fs::remove_file(self.link());
+                    Err(self.failed(&error))
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if self.leads_to(copy) {
                     Ok(None)
@@ -67,7 +78,7 @@ impl UserShells for LocalBin {
     }
 
     fn remove(&self, copy: &Path, entry: Option<&str>, _made: bool) -> Result<(), String> {
-        let ours = entry.is_some_and(|entry| entry == self.link().display().to_string());
+        let ours = entry.is_some_and(|entry| self.identity().is_ok_and(|now| now == entry));
         if !ours || !self.leads_to(copy) {
             return Ok(());
         }

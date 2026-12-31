@@ -655,3 +655,41 @@ fn remove_leaves_a_link_the_user_made_to_the_same_place() {
     assert_eq!(fs::read_link(&link).unwrap(), command.copy);
     assert!(!command.copy.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn remove_leaves_a_link_the_user_made_in_place_of_installs() {
+    let Setup {
+        folder,
+        mut command,
+        ..
+    } = setup();
+    let home = folder.path().join("home");
+    command.shells = Box::new(unix::LocalBin::new(&home, None));
+    let link = home.join(".local/bin").join(NAME);
+    command.install().unwrap();
+    fs::remove_file(&link).unwrap();
+    // File times move in ticks of some milliseconds.
+    #[expect(clippy::disallowed_methods, reason = "a test with no async runtime")]
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::os::unix::fs::symlink(&command.copy, &link).unwrap();
+    assert!(command.remove().unwrap().warning.is_some());
+    assert_eq!(fs::read_link(&link).unwrap(), command.copy);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_home_folder_with_a_line_break_is_no_obstacle() {
+    let Setup {
+        folder,
+        mut command,
+        ..
+    } = setup();
+    let home = folder.path().join("alice\nprofile");
+    command.shells = Box::new(unix::LocalBin::new(&home, None));
+    assert!(installed(&command.install()));
+    assert!(installed(&command.install()));
+    assert_eq!(command.remove().unwrap().warning, None);
+    assert!(fs::symlink_metadata(home.join(".local/bin").join(NAME)).is_err());
+    assert!(!command.copy.exists() && !command.record().exists());
+}

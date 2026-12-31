@@ -53,7 +53,7 @@ trait UserShells: Send + Sync {
 /// What [`UserShells::add`] made where the user makes changes too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Added {
-    /// As it was written.
+    /// The entry as it was written, or what identifies the link. One line.
     entry: String,
     /// There was no list before.
     made: bool,
@@ -89,7 +89,7 @@ struct Record {
     /// It has [`MARK`]. An earlier build wrote the digest alone, which counts
     /// only beside its copy.
     marked: bool,
-    /// The `Path` entry or the link Install added, as it wrote it.
+    /// What [`Added::entry`] said of the `Path` entry or link Install added.
     entry: Option<String>,
     /// Install made the user's `Path` value too.
     made: bool,
