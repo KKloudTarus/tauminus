@@ -12,8 +12,9 @@ and this project adheres to
 
 - The `tauminus` command for agents. Install it on your `PATH` in **Settings →
   Agents & sessions → Command line**; every terminal on this computer is told how
-  to reach Tauminus with it. A `tauminus` file or link that Tauminus did not
-  make, where Install would put its own, is refused and never replaced
+  to reach Tauminus with it. A `tauminus` file, or a link to anything else,
+  where Install would put its own is refused and never replaced, and Remove
+  leaves a link you made yourself
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Windows New tab offers installed user WSL distributions without starting
   them during discovery. Explicit WSL shells keep report-only agent tracking
