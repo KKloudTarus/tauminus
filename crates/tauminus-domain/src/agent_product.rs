@@ -243,6 +243,9 @@ pub enum Channel {
 pub struct Install {
     pub source: InstallSource,
     pub channel: Fact<Channel>,
+    /// The source has used release numbers apart from the product, so its
+    /// folder alone cannot prove a product version.
+    pub renumbered: bool,
 }
 
 /// An operating system a product may run on natively.
@@ -598,6 +601,7 @@ const fn npm(package: &'static str) -> Install {
     Install {
         source: InstallSource::Npm(package),
         channel: Fact::Known(Channel::NpmTag("latest")),
+        renumbered: false,
     }
 }
 
@@ -605,6 +609,16 @@ const fn formula(name: &'static str) -> Install {
     Install {
         source: InstallSource::HomebrewFormula(name),
         channel: Fact::Known(Channel::Homebrew),
+        renumbered: false,
+    }
+}
+
+/// A formula whose version folders cannot prove a product version
+/// ([`Install::renumbered`]).
+const fn renumbered_formula(name: &'static str) -> Install {
+    Install {
+        renumbered: true,
+        ..formula(name)
     }
 }
 
@@ -612,6 +626,7 @@ const fn cask(name: &'static str) -> Install {
     Install {
         source: InstallSource::HomebrewCask(name),
         channel: Fact::Known(Channel::Homebrew),
+        renumbered: false,
     }
 }
 
@@ -619,6 +634,7 @@ const fn winget(id: &'static str) -> Install {
     Install {
         source: InstallSource::WinGet(id),
         channel: Fact::Known(Channel::WinGet),
+        renumbered: false,
     }
 }
 
@@ -627,6 +643,7 @@ const fn vendor(channel: Fact<Channel>) -> Install {
     Install {
         source: InstallSource::Vendor,
         channel,
+        renumbered: false,
     }
 }
 
@@ -810,6 +827,9 @@ static CATALOG: [Profile; 18] = [
     // `%LOCALAPPDATA%\hermes\bin\hermes.exe`, in Hermes's own folder (seen
     // installing 1.0.8 on Windows 11, 2026-12-23).
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
+    // Homebrew formula `hermes-agent` used its own numbering through
+    // 0.22.4_1 (2026-12-28). It switched to upstream 1.1.2 with
+    // version_scheme 1 on 2026-12-29. Old kegs still need an unknown version.
     screened(detected(
         AgentProduct::HermesAgent,
         "hermes",
@@ -819,7 +839,10 @@ static CATALOG: [Profile; 18] = [
             python("bin/hermes"),
             native("AppData/Local/hermes/bin/hermes.exe"),
         ]),
-        &[vendor(Fact::Known(Channel::SelfUpdate))],
+        &[
+            vendor(Fact::Known(Channel::SelfUpdate)),
+            renumbered_formula("hermes-agent"),
+        ],
         ALL_THREE,
         badge("hermes"),
     )),
@@ -842,6 +865,7 @@ static CATALOG: [Profile; 18] = [
             Install {
                 source: InstallSource::Npm("@mariozechner/pi-coding-agent"),
                 channel: Fact::Unknown,
+                renumbered: false,
             },
         ],
         ALL_THREE,
@@ -1075,7 +1099,8 @@ static CATALOG: [Profile; 18] = [
     ),
     // https://aider.chat/docs/install.html: PyPI `aider-chat` through
     // aider-install, uv, pipx or pip, and install scripts for macOS, Linux
-    // and Windows; `aider --upgrade` reinstalls from PyPI.
+    // and Windows; `aider --upgrade` reinstalls from PyPI. Homebrew formula
+    // `aider`.
     detected(
         AgentProduct::Aider,
         "aider",
@@ -1092,8 +1117,10 @@ static CATALOG: [Profile; 18] = [
             Install {
                 source: InstallSource::PyPi("aider-chat"),
                 channel: Fact::Known(Channel::PyPi),
+                renumbered: false,
             },
             vendor(Fact::Known(Channel::PyPi)),
+            formula("aider"),
         ],
         ALL_THREE,
         NO_KEYS,
