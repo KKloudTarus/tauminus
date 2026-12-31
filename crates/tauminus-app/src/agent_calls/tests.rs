@@ -183,6 +183,7 @@ impl AgentAdapter for Adapter {
             "PermissionRequest" => Some(AgentEvent::Asking),
             "Stop" => {
                 reply.stdout = held.join("\n");
+                reply.turn = text("turn");
                 Some(AgentEvent::Stopped(
                     Reason::Finished,
                     text("last_assistant_message"),
@@ -2826,4 +2827,135 @@ async fn a_first_task_held_after_its_turn_ended_is_offered_again() {
     assert_eq!(offered.count(), 2);
     assert_eq!(world.state(shell, &id).await, CallState::Working);
     assert_eq!(world.stops(&id, "BLUE").await.stdout, "");
+}
+
+/// The `Stop` hook of worker `id` for the turn `turn`.
+async fn stops_turn(world: &World, id: &str, turn: &str, answer: &str) -> String {
+    let payload = json!({"turn": turn, "last_assistant_message": answer});
+    world.hook(world.session(id), "Stop", payload).await.stdout
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_stop_does_not_end_the_turn_its_held_text_started() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(root, &id, "more").await, Ok(Sent::Held));
+    let more = "[tauminus from e0e0e0e0]\nmore";
+    assert_eq!(stops_turn(&world, &id, "t1", "BLUE").await, more);
+    assert_eq!(stops_turn(&world, &id, "t1", "BLUE").await, "");
+    assert_eq!(world.state(root, &id).await, CallState::Working);
+    let reports = || {
+        let texts = world.delivered().into_iter().map(|(_, text)| text);
+        let results = texts.filter(|text| text.contains("\nfinished\n"));
+        let answers: Vec<_> = results
+            .map(|text| text.rsplit('\n').next().unwrap().to_owned())
+            .collect();
+        answers
+    };
+    assert_eq!(reports(), ["BLUE"]);
+    stops_turn(&world, &id, "t2", "GREEN").await;
+    assert_eq!(reports(), ["BLUE", "GREEN"]);
+    // A message starts a turn before the hook of the last one runs again.
+    let sent = world.calls.send(root, &id, "again").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    stops_turn(&world, &id, "t2", "GREEN").await;
+    assert_eq!(world.state(root, &id).await, CallState::Working);
+    // Another turn may well give the same answer.
+    stops_turn(&world, &id, "t3", "GREEN").await;
+    assert_eq!(reports(), ["BLUE", "GREEN", "GREEN"]);
+    assert_eq!(world.state(root, &id).await, CallState::Idle);
+}
+
+/// Worker `x` with `one` held through an Esc, and a send of `two` whose
+/// delivery of `one` is inside the adapter.
+async fn delivering_what_an_esc_left(
+    world: &World,
+    shell: SessionId,
+) -> (String, tokio::task::JoinHandle<Result<Sent, CallError>>) {
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(shell, &id, "one").await, Ok(Sent::Held));
+    lock(&world.adapters.delivered).clear();
+    world.hook(world.session(&id), "Interrupt", json!({})).await;
+    world.adapters.deliver_gate.close();
+    let two = world.sending(shell, &id, "two").await;
+    world.adapters.deliver_gate.holds(1).await;
+    (id, two)
+}
+
+/// What the adapter took, without the sender lines.
+fn texts(world: &World) -> Vec<String> {
+    let texts = world.delivered().into_iter();
+    texts
+        .map(|(_, text)| text.split_once('\n').unwrap().1.to_owned())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_loses_its_client_loses_no_message() {
+    let world = world();
+    let shell = world.shell();
+    let (id, two) = delivering_what_an_esc_left(&world, shell).await;
+    two.abort();
+    settle().await;
+    let three = world.sending(shell, &id, "three").await;
+    world.adapters.deliver_gate.release(10);
+    assert_eq!(three.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(texts(&world), ["one", "two", "three"]);
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_ends_during_a_delivery_does_not_get_the_same_message() {
+    let world = world();
+    let shell = world.shell();
+    let (id, two) = delivering_what_an_esc_left(&world, shell).await;
+    let session = world.session(&id);
+    world.hook(session, "UserPromptSubmit", json!({})).await;
+    assert_eq!(world.stops(&id, "typed").await.stdout, "");
+    world.adapters.deliver_gate.release(10);
+    assert_eq!(two.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(texts(&world), ["one", "two"]);
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_is_closing_gets_no_message_and_its_end_counts_them() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(root, &id, "more").await, Ok(Sent::Held));
+    lock(&world.adapters.delivered).clear();
+    assert_eq!(world.calls.stop(root, &id).await, Ok(()));
+    assert_eq!(world.stops(&id, "late").await.stdout, "");
+    let refused = world.calls.send(root, &id, "too late").await;
+    assert_eq!(refused, Err(CallError::NotRunning));
+    world.exits(&id, 0).await;
+    let end = format!("[tauminus from {id}]\nstopped\nnot delivered: 1 held message");
+    assert_eq!(world.delivered(), [(0, end)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_counts_held_messages_whose_run_did_not_open() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.headless(root, "x").await;
+    world.works(&id).await;
+    assert_eq!(world.calls.send(root, &id, "one").await, Ok(Sent::Held));
+    world.launcher.open_gate.close();
+    *lock(&world.launcher.open_error) = Some("boom".into());
+    world.exits(&id, 0).await;
+    world.launcher.open_gate.holds(1).await;
+    world.calls.close_requested(world.session(&id));
+    world.launcher.open_gate.release(1);
+    settle().await;
+    let end = format!("[tauminus from {id}]\nclosed by the user\nnot delivered: 1 held message");
+    assert_eq!(world.delivered().pop(), Some((0, end)));
 }

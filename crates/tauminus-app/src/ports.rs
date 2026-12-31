@@ -5369,6 +5369,11 @@ impl fmt::Debug for Hook {
 pub struct HookReply {
     pub event: Option<tauminus_domain::agent_call::AgentEvent>,
     pub stdout: String,
+    /// For a hook that stops a turn, a name of that turn: the same each time
+    /// the CLI repeats the hook, and another for every other turn, also one
+    /// that went on with the held messages. `None` when it cannot be told:
+    /// each such hook then ends a turn.
+    pub turn: Option<String>,
 }
 
 impl fmt::Debug for HookReply {
@@ -5391,7 +5396,8 @@ pub enum Delivery {
 pub trait AgentAdapter: Send + Sync {
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;
     /// `held` are the messages waiting for the end of the turn: a hook that
-    /// stops the turn and writes `stdout` has delivered them all.
+    /// stops the turn and writes `stdout` has delivered them all. What it
+    /// answers to a turn it already stopped is not used.
     ///
     /// It runs under the call tree's lock: it must not block, and must not
     /// report through its [`AgentEvents`].

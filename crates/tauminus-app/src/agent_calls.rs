@@ -21,6 +21,13 @@
 //! `AgentAdapter::hook` is the one call made under it: taking the held
 //! messages and the change of the turn are one step.
 //!
+//! # One owner of the held messages
+//!
+//! They stay with the worker until its CLI has them. Whoever has the worker's
+//! `order` lock may hand them over: a delivery, which goes on without the
+//! client that asked for it, or the hook that ends a turn. A worker that is
+//! closing gets none, and its end counts them.
+//!
 //! # One report
 //!
 //! Each stop and end reaches a running opener once: by its own `wait` when
@@ -315,7 +322,8 @@ struct Entry {
     root: Option<String>,
     adapter: Arc<dyn AgentAdapter>,
     intro: String,
-    /// Keeps the messages to this agent in order.
+    /// Keeps the messages to this agent in order. Who has it may hand over
+    /// the held ones.
     order: Arc<tokio::sync::Mutex<()>>,
     /// Its terminal has opened and its process runs.
     open: bool,
@@ -335,6 +343,8 @@ struct Entry {
     turns: u64,
     /// Hooks that ended a turn: each one took what was held.
     stop_hooks: u64,
+    /// The turn the last of them ended, as the adapter names it.
+    stopped_turn: Option<String>,
     linked: bool,
     /// Its result is still wanted: listed and readable.
     kept: bool,
@@ -359,6 +369,7 @@ impl Entry {
             hook_result: None,
             turns: 0,
             stop_hooks: 0,
+            stopped_turn: None,
             linked: true,
             kept: true,
         }
@@ -366,6 +377,11 @@ impl Entry {
 
     fn ended(&self) -> bool {
         self.node.state == CallState::Ended
+    }
+
+    /// Ended, or about to: it takes no more work.
+    fn over(&self) -> bool {
+        self.ended() || self.closing.is_some()
     }
 
     fn link(&self) -> AgentLinkRecord {
@@ -942,12 +958,17 @@ impl AgentCalls {
             }) else {
                 return HookReply::default();
             };
+            // Taken when no delivery is under way: that one hands over the
+            // queue itself, and sees that the hook has run.
+            let order = Arc::clone(&entry.order);
+            let queue = order.try_lock();
             // A headless worker takes its held messages in its next run.
-            let held: &[String] = if entry.node.headless {
-                &[]
-            } else {
-                &entry.node.held
-            };
+            let held: &[String] =
+                if entry.node.headless || entry.closing.is_some() || queue.is_err() {
+                    &[]
+                } else {
+                    &entry.node.held
+                };
             let Ok((reply, taken)) = fitted_reply(entry.adapter.as_ref(), hook, &entry.intro, held)
             else {
                 warn!(cli, "a hook could not be read");
@@ -959,6 +980,13 @@ impl AgentCalls {
             let stops = matches!(event, AgentEvent::Stopped(..));
             if stops {
                 entry.stop_hooks += 1;
+                if reply.turn.is_some() {
+                    // A repeat must not end the turn that came after.
+                    if reply.turn == entry.stopped_turn {
+                        return HookReply::default();
+                    }
+                    entry.stopped_turn.clone_from(&reply.turn);
+                }
             }
             // A stop whose output carries held messages delivered them.
             let delivered = stops && !reply.stdout.is_empty() && taken > 0;
@@ -1072,10 +1100,10 @@ impl AgentCalls {
             over
         };
         drop(debt);
-        if let Some((token, text)) = held {
+        if let Some((token, held)) = held {
             let calls = self.clone();
             tokio::spawn(async move {
-                if let Err(error) = calls.resume(&token, text, true).await {
+                if let Err(error) = calls.resume(&token, held, true).await {
                     warn!(code = error.code(), "held messages did not start a run");
                 }
             });
@@ -1282,7 +1310,7 @@ impl AgentCalls {
         session: SessionId,
         code: Option<u32>,
         output: Option<String>,
-    ) -> (Option<Arc<Debt>>, Option<(LaunchToken, String)>) {
+    ) -> (Option<Arc<Debt>>, Option<(LaunchToken, Vec<String>)>) {
         let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
             return (None, None);
         };
@@ -1323,7 +1351,7 @@ impl AgentCalls {
             .map(|entry| {
                 entry.resuming = true;
                 let held = std::mem::take(&mut entry.node.held);
-                (entry.node.token.clone(), held.join("\n"))
+                (entry.node.token.clone(), held)
             });
         (debt, held)
     }
@@ -1377,7 +1405,7 @@ impl AgentCalls {
         let channel = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotFound)?;
-            if entry.ended() {
+            if entry.over() {
                 return Err(CallError::NotRunning);
             }
             if !entry.node.headless {
@@ -1391,72 +1419,89 @@ impl AgentCalls {
                 None
             }
         };
-        let Some((adapter, order)) = channel else {
-            // Once accepted, the resume finishes even if the client disconnects.
-            let calls = self.clone();
-            let token = token.clone();
-            let task = tokio::spawn(async move { calls.resume(&token, text, false).await });
-            task.await
-                .map_err(|error| CallError::Failed(error.to_string()))??;
-            return Ok(Sent::Delivered);
+        let (calls, token) = (self.clone(), token.clone());
+        // Once accepted, it finishes even if the client disconnects: nobody
+        // else could tell whether a text it was handing over has arrived.
+        let task = if let Some((adapter, order)) = channel {
+            let order = order.lock_owned().await;
+            tokio::spawn(async move {
+                let _order = order;
+                calls.deliver(&token, adapter.as_ref(), text).await
+            })
+        } else {
+            tokio::spawn(async move {
+                let resumed = calls.resume(&token, vec![text], false).await;
+                resumed.map(|()| Sent::Delivered)
+            })
         };
-        let _order = order.lock().await;
+        task.await
+            .map_err(|error| CallError::Failed(error.to_string()))?
+    }
+
+    /// Offers the agent the messages it holds, then `text`, each as it was
+    /// accepted: together they can be more than one delivery carries. A held
+    /// one leaves the queue once the CLI has it. The caller has `order`.
+    async fn deliver(
+        &self,
+        token: &LaunchToken,
+        adapter: &dyn AgentAdapter,
+        text: String,
+    ) -> Result<Sent, CallError> {
+        let mut emptying = false;
         loop {
-            let (turns, stop_hooks, earlier) = {
+            let (turns, stop_hooks, held) = {
                 let mut book = self.lock();
-                let entry = book.find_mut(token).filter(|entry| !entry.ended());
+                let entry = book.find_mut(token).filter(|entry| !entry.over());
                 let entry = entry.ok_or(CallError::NotRunning)?;
                 // Behind what a reply had no room for, while the turn that
-                // will take both goes on.
-                if !entry.node.held.is_empty() && entry.node.state != CallState::Idle {
+                // will take both goes on. A turn that ended without taking
+                // them, as at Esc, left them: they go first.
+                if !emptying && !entry.node.held.is_empty() && entry.node.state != CallState::Idle {
                     return hold(entry, text);
                 }
-                // A turn that ended without taking them, as at Esc, left them:
-                // they go first.
-                let earlier = std::mem::take(&mut entry.node.held);
-                (entry.turns, entry.stop_hooks, earlier)
+                let held = entry.node.held.first().cloned();
+                (entry.turns, entry.stop_hooks, held)
             };
-            // Each as it was accepted: together they can be more than one
-            // delivery carries.
-            let (mut sent, mut delivery) = (0, Ok(Delivery::Delivered));
-            for one in earlier.iter().chain([&text]) {
-                delivery = adapter.deliver(one).await;
-                if !matches!(delivery, Ok(Delivery::Delivered)) {
-                    break;
-                }
-                sent += 1;
-            }
+            let delivery = adapter.deliver(held.as_ref().unwrap_or(&text)).await;
             let mut book = self.lock();
-            let Some(entry) = book.find_mut(token) else {
-                return Err(CallError::NotRunning);
-            };
+            let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
             let same_turn = entry.turns == turns;
-            // What did not go keeps its place, before anything newer.
-            entry.node.held.splice(..0, earlier.into_iter().skip(sent));
-            if sent > 0 && same_turn && entry.node.state == CallState::Idle {
-                let session = entry.node.session;
-                drop(self.apply(&mut book, session, AgentEvent::Working));
-            }
-            let delivery = delivery.map_err(CallError::CannotReceive)?;
-            let Some(entry) = book.find_mut(token) else {
-                return Err(CallError::NotRunning);
-            };
-            match delivery {
-                Delivery::Delivered => return Ok(Sent::Delivered),
+            match delivery.map_err(CallError::CannotReceive)? {
+                Delivery::Delivered => {
+                    // An end has emptied the queue.
+                    if held.is_some() && !entry.ended() {
+                        entry.node.held.remove(0);
+                    }
+                    if same_turn && entry.node.state == CallState::Idle {
+                        let session = entry.node.session;
+                        drop(self.apply(&mut book, session, AgentEvent::Working));
+                    }
+                    if held.is_none() {
+                        return Ok(Sent::Delivered);
+                    }
+                    emptying = true;
+                }
                 Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
                 Delivery::Hold if same_turn && entry.stop_hooks == stop_hooks => {
                     return hold(entry, text);
                 }
                 // The hook that would have taken it has run: offer it again.
-                Delivery::Hold => {}
+                Delivery::Hold => emptying = false,
             }
         }
     }
 
-    /// Runs an idle headless worker again with `text`; the caller set
-    /// `resuming`. `held` texts were already accepted, so a run that does not
-    /// start is their turn's error.
-    async fn resume(&self, token: &LaunchToken, text: String, held: bool) -> Result<(), CallError> {
+    /// Runs an idle headless worker again with `texts`; the caller set
+    /// `resuming`. `held` ones were already accepted, so they are the worker's
+    /// again when the run does not start.
+    async fn resume(
+        &self,
+        token: &LaunchToken,
+        texts: Vec<String>,
+        held: bool,
+    ) -> Result<(), CallError> {
+        let task = texts.join("\n");
+        let held = if held { texts } else { Vec::new() };
         let (conversation, cli) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
@@ -1503,7 +1548,7 @@ impl AgentCalls {
                 folder: before.folder.clone().unwrap_or_default(),
                 args: Vec::new(),
                 intro: entry.intro.clone(),
-                task: text,
+                task,
                 resume: Some(conversation),
                 headless: true,
                 adapter,
@@ -1561,15 +1606,14 @@ impl AgentCalls {
         &self,
         book: &mut Book,
         token: &LaunchToken,
-        held: bool,
+        held: Vec<String>,
         cause: String,
         rekeyed: Option<(SessionId, &AgentNode)>,
     ) -> Option<Arc<Debt>> {
         let entry = book.find_mut(token)?;
         entry.resuming = false;
         let closing = entry.closing.take();
-        let promised = held || !entry.node.held.is_empty();
-        entry.node.held.clear();
+        entry.node.held.splice(..0, held);
         let session = if let Some((from, before)) = rekeyed {
             entry.node.restore_turn(before);
             // Back at the run that had exited.
@@ -1580,11 +1624,14 @@ impl AgentCalls {
             entry.node.session
         };
         if let Some(reason) = closing {
-            self.apply(book, session, AgentEvent::Ended(reason))
-        } else if promised {
-            self.fail_turn(book, session, cause)
-        } else {
+            return self.apply(book, session, AgentEvent::Ended(reason));
+        }
+        let entry = book.agents.get_mut(&session)?;
+        if entry.node.held.is_empty() {
             self.settle(book, session, Change::Updated)
+        } else {
+            entry.node.held.clear();
+            self.fail_turn(book, session, cause)
         }
     }
 
@@ -1636,6 +1683,7 @@ impl AgentCalls {
             entry.exited = false;
             entry.started = false;
             entry.hook_result = None;
+            entry.stopped_turn = None;
             if !parts.task_in_args {
                 entry.task.clone_from(&ctx.task);
             }
@@ -1675,7 +1723,7 @@ impl AgentCalls {
         let Some(entry) = book.agents.get_mut(&session) else {
             return;
         };
-        if !(entry.open && entry.started) {
+        if !(entry.open && entry.started) || entry.over() {
             return;
         }
         let Some(task) = entry.task.take() else {
@@ -1691,7 +1739,7 @@ impl AgentCalls {
                 let delivery = adapter.deliver(&task).await;
                 let mut book = calls.lock();
                 let run = book.agents.get_mut(&session);
-                let Some(entry) = run.filter(|entry| !entry.exited) else {
+                let Some(entry) = run.filter(|entry| !entry.exited && !entry.over()) else {
                     return;
                 };
                 match delivery {
