@@ -216,6 +216,9 @@ struct Shared {
     lookups: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Folders learned in memory whose write did not reach the disk (yet).
     unsaved_folders: Mutex<HashSet<HeldId>>,
+    /// The sessions this run opened itself. A row of an earlier run that has no
+    /// folder may have lost it, so only these can be over without one.
+    opened: Mutex<HashSet<HeldId>>,
     /// The hosts the helper was seen on, once they were read.
     helped: tokio::sync::Mutex<Option<Vec<String>>>,
     /// The sessions that are being ended in the background.
@@ -343,6 +346,7 @@ impl HostShells {
             writing: Mutex::default(),
             lookups: Mutex::default(),
             unsaved_folders: Mutex::default(),
+            opened: Mutex::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
             kept: Mutex::default(),
@@ -478,6 +482,7 @@ impl HostShells {
             host: &host.id,
             over: false,
         };
+        self.opened().insert(id);
         if let Err(why) = self.save(record).await {
             opening.over = true;
             self.forget(id).await;
@@ -861,13 +866,27 @@ impl HostShells {
         !unsaved && record.folder_confirmed && record.folder.as_deref() == folder
     }
 
-    fn folder_unknown(&self, id: HeldId) -> bool {
+    /// Whether this run opened it and no answer said where it is yet. Nobody
+    /// attached to it, so nothing runs in it.
+    fn never_answered(&self, id: HeldId) -> bool {
+        let name = id.to_string();
+        let fresh = self
+            .known()
+            .iter()
+            .any(|one| one.id == name && one.folder.is_none() && one.socket.is_none());
+        fresh && self.opened().contains(&id)
+    }
+
+    /// Where it is by now. Another lookup may have found it since a caller
+    /// copied its row.
+    fn folder_of(&self, id: HeldId) -> Option<String> {
         let name = id.to_string();
         let known = self.known();
-        known
-            .iter()
-            .find(|one| one.id == name)
-            .is_some_and(|one| one.folder.is_none())
+        known.iter().find(|one| one.id == name)?.folder.clone()
+    }
+
+    fn opened(&self) -> std::sync::MutexGuard<'_, HashSet<HeldId>> {
+        self.0.opened.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Vec<HostSession>> {
@@ -946,6 +965,12 @@ impl HostShells {
         let name = id.to_string();
         let writing = self.writing(&name).lock_owned().await;
         self.known().retain(|one| one.id != name);
+        self.opened().remove(&id);
+        self.0
+            .unsaved_folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         let store = Arc::clone(&self.0.store);
         let removed = blocking(move || {
             let _writing = writing;
@@ -1473,7 +1498,13 @@ async fn end_attempt_with(
     let mut suspended = match shells.upgrade().map(HostShells) {
         // Another attempt was here first, and nothing is left to end.
         Some(shells) if !shells.knows(id) => return Ok(EndResult::Ended),
-        Some(shells) => shells.suspend_folder(id).await?,
+        Some(shells) => {
+            let suspended = shells.suspend_folder(id).await?;
+            if let Some(current) = shells.folder_of(id) {
+                *folder = Some(current);
+            }
+            suspended
+        }
         None => None,
     };
     let result = end_suspended(
@@ -1551,11 +1582,13 @@ async fn end_suspended(
     if first.is_none() && !covered {
         return Err("the host does not have its folder".to_owned().into());
     }
-    let unknown = shells
+    let never_answered = shells
         .upgrade()
-        .is_some_and(|shells| HostShells(shells).folder_unknown(id));
-    if first.is_none() && folder.is_some() && !confirmed && !unknown {
-        if !more && list.covers_folder(folder.as_deref()) {
+        .is_some_and(|shells| HostShells(shells).never_answered(id));
+    if first.is_none() && !confirmed && !never_answered {
+        // A row without any folder keeps asking: a warning about it could not
+        // be dismissed.
+        if !more && folder.is_some() && list.covers_folder(folder.as_deref()) {
             return Err(NotEnded::UnconfirmedAbsence);
         }
         return Err("the host's folder is not confirmed".to_owned().into());
@@ -1715,7 +1748,7 @@ async fn end_suspended(
     ) {
         return Err("it still runs".to_owned().into());
     }
-    if folder.is_some() && !confirmed && !observed && !unknown {
+    if folder.is_some() && !confirmed && !observed && !never_answered {
         return Err("the host's folder is not confirmed".to_owned().into());
     }
     Ok(EndResult::Ended)
@@ -1906,6 +1939,7 @@ impl Kept {
 impl HolderDial for Kept {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
         Box::pin(async move {
+            let series = self.dial.take_unconfirmed();
             if let Some(stream) = self.dial.direct_known().await? {
                 if let Some(shells) = self.shells() {
                     let _turn = shells.lookup(self.dial.id()).lock_owned().await;
@@ -1913,13 +1947,10 @@ impl HolderDial for Kept {
                 }
                 return Ok(Dialled { stream, process: 0 });
             }
-            let lookup = self.begin_lookup().await.map_err(|why| {
-                self.dial.reset_unconfirmed();
-                super::down(why)
-            })?;
+            let lookup = self.begin_lookup().await.map_err(super::down)?;
             let result = self
                 .dial
-                .connect_listed()
+                .connect_listed(series)
                 .await
                 .map(|stream| Dialled { stream, process: 0 });
             lookup.done().await;
@@ -3525,6 +3556,184 @@ mod tests {
         }
     }
 
+    /// Nothing on disk says where it was, so an empty folder proves nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_without_a_known_folder_survives_an_unsaved_folder_and_a_restart() {
+        let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        for partial in [false, true] {
+            let id = HeldId::from_bytes([77; 16]);
+            let rows = Arc::new(Rows::default());
+            let store = Arc::new(FlakyNewFolderRows {
+                inner: rows.clone(),
+                fail: std::sync::atomic::AtomicBool::new(true),
+            });
+            let shells = shells_with(store, &ending_row(id, true));
+            let present = format!(
+                "{{\"folder\":\"/new\",\"missing\":false,\"lost_is_over\":true}}\n{{\"id\":\"{id}\",\"state\":\"running\"}}{}",
+                if partial { "\n{\"more\":true}" } else { "" }
+            );
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let mut folder = None;
+            let weak = Arc::downgrade(&shells.0);
+            let tried = end_attempt(&weak, &holders, id, None, &mut folder);
+            assert!(tried.await.is_err());
+            drop(shells);
+
+            let saved = rows.load().unwrap().remove(0);
+            let restarted = shells_with(rows.clone(), &saved);
+            let holders = scripted(vec![("hold-list", whole(old))]);
+            let mut folder = saved.folder;
+            let weak = Arc::downgrade(&restarted.0);
+            let tried = end_attempt(&weak, &holders, id, None, &mut folder);
+            assert!(tried.await.is_err(), "partial: {partial}");
+            assert_eq!(rows.load().unwrap().len(), 1, "partial: {partial}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_without_any_known_folder_asks_until_its_session_is_found() {
+        let id = HeldId::from_bytes([87; 16]);
+        let rows = Arc::new(Rows::default());
+        let shells = shells_with(rows.clone(), &ending_row(id, true));
+        let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
+        let found = format!("{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
+        // Asked at 0, 2, 6, 14, 30, 62 and then every 60 seconds.
+        let mut replies = vec![("hold-list", whole(empty)); 8];
+        replies.extend([
+            ("hold-list", whole(&found)),
+            ("hold-stop", whole("")),
+            ("hold-forget", whole("")),
+            ("hold-list", whole(new)),
+        ]);
+        let weak = Arc::downgrade(&shells.0);
+        let ending = tokio::spawn(end(weak, scripted(replies), id, None, None));
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert!(rows.load().unwrap()[0].ending, "a warning would stay");
+        tokio::time::timeout(Duration::from_secs(60), ending)
+            .await
+            .expect("it is found and ended")
+            .unwrap();
+        assert_eq!(rows.load().unwrap(), []);
+    }
+
+    /// Its warning could not be dismissed, and any folder would count.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_any_known_folder_never_counts_absences() {
+        let id = HeldId::from_bytes([88; 16]);
+        let rows = Arc::new(Rows::default());
+        let row = ending_row(id, false);
+        let shells = shells_with(rows.clone(), &row);
+        let empty = |folder| {
+            let line = format!("{{\"folder\":\"{folder}\",\"missing\":false}}");
+            ("hold-list", whole(&line))
+        };
+        let holders = scripted(
+            ["/old", "/other"]
+                .repeat(3)
+                .into_iter()
+                .map(empty)
+                .collect(),
+        );
+        let dial = shells.dial(&holders, id, None, None);
+        for _ in 0..6 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+        assert_eq!(rows.load().unwrap(), [row]);
+    }
+
+    /// The greeting of a reconnect gives up before a silent list does.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_given_up_during_its_list_starts_the_minute_again() {
+        let id = HeldId::from_bytes([89; 16]);
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        let shells = shells_with(Arc::new(Rows::default()), &row);
+        let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let host = Arc::new(ScriptedHost::new(vec![("hold-list", whole(empty)); 7]));
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: host.clone(),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, None, row.folder);
+        for _ in 0..3 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::sleep(Duration::from_secs(19)).await;
+        }
+        *host.stall.lock().unwrap() = Some("hold-list");
+        let given_up = tokio::time::timeout(Duration::from_secs(10), dial.dial()).await;
+        assert!(given_up.is_err());
+        for _ in 0..2 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+    }
+
+    /// Another lookup may find the session while a close waits for its turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_waited_asks_about_the_folder_found_meanwhile() {
+        for known in [None, Some("/old".to_owned())] {
+            let id = HeldId::from_bytes([78; 16]);
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, true);
+            row.folder_confirmed = known.is_some();
+            row.folder.clone_from(&known);
+            let shells = shells_with(rows.clone(), &row);
+            let turn = shells.lookup(id).lock_owned().await;
+            let empty = |folder| {
+                whole(&format!(
+                    "{{\"folder\":\"{folder}\",\"missing\":false,\"lost_is_over\":true}}"
+                ))
+            };
+            let host = Arc::new(ScriptedHost::new(vec![
+                ("hold-list", empty("/old")),
+                ("hold-list", empty("/new")),
+            ]));
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: host.clone(),
+                helper: "/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let ending = tokio::spawn(end(
+                Arc::downgrade(&shells.0),
+                holders,
+                id,
+                None,
+                known.clone(),
+            ));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(shells.remember_folder(id, "/new".into()).await);
+            drop(turn);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(host.replies.lock().unwrap().len(), 1, "known: {known:?}");
+            assert_eq!(rows.load().unwrap().len(), 1, "known: {known:?}");
+            tokio::time::timeout(Duration::from_secs(10), ending)
+                .await
+                .expect("an empty /new ends it")
+                .unwrap();
+            assert_eq!(rows.load().unwrap(), [], "known: {known:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_session_leaves_no_mark_of_an_unsaved_folder() {
+        let id = HeldId::from_bytes([79; 16]);
+        let store = Arc::new(FlakyRows {
+            inner: Arc::new(Rows::default()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let shells = shells_with(store.clone(), &ending_row(id, false));
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(shells.note_socket(id, "/old/one.sock").await);
+        assert!(unsaved_has(&shells, id));
+        store.fail.store(false, Ordering::SeqCst);
+        shells.remove(id).await.unwrap();
+        assert!(!unsaved_has(&shells, id));
+    }
+
     #[tokio::test]
     async fn a_folder_that_cannot_be_withdrawn_keeps_the_row_and_the_host_is_not_asked() {
         for folder in [None, Some("/old".to_owned())] {
@@ -4734,7 +4943,16 @@ mod tests {
                         "{socket:?}, final {last}, {absent}"
                     );
                     assert!(rows.load().unwrap()[0].ending);
-                    let folder = rows.load().unwrap()[0].folder.clone();
+                    let mut folder = rows.load().unwrap()[0].folder.clone();
+                    if folder.is_none() {
+                        // Nothing ever said where it was: an empty folder is
+                        // no proof that it is over.
+                        let weak = Arc::downgrade(&shells.0);
+                        let tried = end_attempt(&weak, &holders, id, None, &mut folder);
+                        assert!(tried.await.is_err(), "final {last}, {absent}");
+                        assert_eq!(rows.load().unwrap().len(), 1);
+                        continue;
+                    }
                     end(
                         Arc::downgrade(&shells.0),
                         holders,
@@ -5655,6 +5873,13 @@ mod tests {
                 let restored = self::shells(Arc::new(host.clone()), &store);
                 let sessions = SessionManager::new(crate::SessionConfig::default());
                 assert!(restored.restore(&sessions, None).await);
+                if socket.is_none() && !present {
+                    // Without a folder, a socket or the session itself, nothing
+                    // proves that it is over: the close stays pending.
+                    tokio::time::sleep(Duration::from_secs(200)).await;
+                    assert_eq!(store.ending(), Some(true));
+                    continue;
+                }
                 tokio::time::timeout(Duration::from_secs(30), async {
                     while store.ending().is_some() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
