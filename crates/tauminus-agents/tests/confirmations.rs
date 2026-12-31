@@ -339,7 +339,7 @@ async fn an_unchanged_question_takes_its_confirmation_once() {
     let first = gemini("ping", NUMBERED, 1);
     let mut cases = Vec::new();
     for redraw in [
-        "".into(),
+        String::new(),
         gemini("ping", NUMBERED, 2),
         gemini("ping", NUMBERED_NO, 2),
     ] {
