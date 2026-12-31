@@ -1616,16 +1616,20 @@ The app can update itself. It only checks agent CLIs on a host.
   timeline (section 16).
 - Removing a worktree asks first and states whether its branch and changes
   are kept. An agent starts at the caller's commit without an upstream or
-  setup commands. Stale branch settings block creation. On exit the app
-  removes an unchanged checkout and its branch. Changes, ignored files,
+  setup commands. Stale branch settings block creation. The cleanup of an
+  ended agent removes an unchanged checkout and its branch. Nothing calls it
+  yet. Changes, ignored files,
   unfinished operations or any setting under the branch's name stop cleanup.
   So do worktree settings Git did not copy, a log that names another commit
   and files behind a clean filter.
   Each file is compared once more under a private name before it is deleted,
   so an edit made meanwhile stops cleanup too, and so does a program that can
   still write to a file. Linux and Windows say whether one can on a local
-  disk. macOS, network and FUSE file systems and, from Windows, the files of
-  WSL do not, so the checkout stays there.
+  disk. On Linux that is ext, XFS, Btrfs, F2FS, ZFS, tmpfs or overlayfs.
+  Elsewhere, on macOS and, from Windows, in WSL the checkout stays. So does
+  one with a file that has a second name (hard link).
+  Git holds the branch while its log is read for the last time and deletes it
+  only if the log names no other commit.
   After a move the checkout stays at its hidden path if cleanup stops.
   Task worktrees lists hidden checkouts and private branches with their
   commits, also when a private branch was renamed since, as long as Git keeps
