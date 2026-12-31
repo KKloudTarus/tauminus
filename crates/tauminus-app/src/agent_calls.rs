@@ -63,7 +63,7 @@ use crate::ports::{
     HookReply, HostFs, LaunchCtx, ProjectFs, ProjectReadHandle, WorkerCli, WorkerLauncher,
     WorkerSlot,
 };
-use crate::state::{AgentLinkRecord, StateStore};
+use crate::state::{AgentLinkRecord, StateError, StateStore};
 
 /// How long one `wait` call lasts.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(50);
@@ -294,7 +294,7 @@ struct Shared {
     terminals: Arc<dyn CallTerminals>,
     files: Arc<dyn HostFs>,
     /// Link writes, made in this order by one task.
-    links: mpsc::UnboundedSender<LinkWrite>,
+    links: mpsc::UnboundedSender<(LinkWrite, oneshot::Sender<Result<(), StateError>>)>,
     /// Epoch milliseconds, and the instant they were read at.
     epoch: (u64, Instant),
     book: Mutex<Book>,
@@ -459,6 +459,19 @@ struct Run {
     resume: Option<String>,
     headless: bool,
     adapter: Arc<dyn AgentAdapter>,
+    /// The write of the link the run needs.
+    link: Saved,
+}
+
+/// How a link write ended.
+type Saved = oneshot::Receiver<Result<(), StateError>>;
+
+async fn link_saved(link: Saved) -> Result<(), String> {
+    match link.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("this agent could not be recorded: {error}")),
+        Err(_) => Err("this agent could not be recorded".into()),
+    }
 }
 
 /// Why a run did not start.
@@ -481,24 +494,25 @@ enum LinkWrite {
     Move(String, String),
     Delete(String),
     #[cfg(test)]
-    Flush(oneshot::Sender<()>),
+    Flush,
 }
 
-async fn write_links(store: Arc<dyn StateStore>, mut writes: mpsc::UnboundedReceiver<LinkWrite>) {
-    while let Some(write) = writes.recv().await {
+async fn write_links(
+    store: Arc<dyn StateStore>,
+    mut writes: mpsc::UnboundedReceiver<(LinkWrite, oneshot::Sender<Result<(), StateError>>)>,
+) {
+    while let Some((write, saved)) = writes.recv().await {
         let done = match write {
             LinkWrite::Put(link) => store.put_agent_link(link).await,
             LinkWrite::Move(from, to) => store.move_agent_link(from, to).await,
             LinkWrite::Delete(session) => store.delete_agent_link(session).await.map(drop),
             #[cfg(test)]
-            LinkWrite::Flush(done) => {
-                let _ = done.send(());
-                Ok(())
-            }
+            LinkWrite::Flush => Ok(()),
         };
-        if let Err(error) = done {
+        if let Err(error) = &done {
             warn!(%error, "an agent link could not be saved");
         }
+        let _ = saved.send(done);
     }
 }
 
@@ -741,31 +755,31 @@ impl AgentCalls {
                 .filter(|entry| entry.node.parent == Some(caller) && !entry.ended())
                 .count();
             limits.admit(depth, running).map_err(CallError::Limit)?;
-            let mut run = Run {
-                cli,
-                host: host.clone(),
-                folder: request.folder.clone(),
-                args: request.args,
-                intro: intro.clone(),
-                task: String::new(),
-                resume: None,
-                headless: request.headless,
-                adapter: Arc::clone(&adapter),
-            };
             let mut node = AgentNode::new(
                 session,
                 Some(caller),
                 token.clone(),
                 cli,
-                host,
-                Some(request.folder),
+                host.clone(),
+                Some(request.folder.clone()),
                 request.headless,
             );
             node.accept_task(&request.task, self.now());
-            let mut entry = Entry::new(node, adapter, intro);
+            let mut entry = Entry::new(node, Arc::clone(&adapter), intro.clone());
             entry.depth = depth + 1;
             entry.root = root;
-            self.write(LinkWrite::Put(entry.link()));
+            let mut run = Run {
+                cli,
+                host,
+                folder: request.folder,
+                args: request.args,
+                intro,
+                task: String::new(),
+                resume: None,
+                headless: request.headless,
+                adapter,
+                link: self.write(LinkWrite::Put(entry.link())),
+            };
             book.insert(entry);
             // Only now is the new ID among those the sender's must differ from.
             run.task = marked(&book.name(caller, Some(caller)), &request.task);
@@ -1008,7 +1022,7 @@ impl AgentCalls {
     /// Records a New agent launch with calls on, before it spawns.
     ///
     /// # Errors
-    /// The CLI has no adapter.
+    /// The CLI has no adapter, or the launch could not be recorded.
     pub async fn register(&self, agent: NewAgent) -> Result<Registered, CallError> {
         let clis = self.worker_clis(&agent.host).await?;
         let intro = intro::intro(&clis);
@@ -1025,9 +1039,9 @@ impl AgentCalls {
         let mut entry = Entry::new(node, Arc::clone(&adapter), intro.clone());
         entry.root = agent.folder;
         entry.open = true;
-        let mut book = self.lock();
-        self.write(LinkWrite::Put(entry.link()));
-        book.insert(entry);
+        let link = self.write(LinkWrite::Put(entry.link()));
+        link_saved(link).await.map_err(CallError::Failed)?;
+        self.lock().insert(entry);
         Ok(Registered { adapter, intro })
     }
 
@@ -1040,7 +1054,7 @@ impl AgentCalls {
             let debt = self.apply(&mut book, session, AgentEvent::Ended(failed));
             // The end drops it, unless something still refers to it.
             if book.agents.remove(&session).is_some() {
-                self.write(LinkWrite::Delete(session.hex()));
+                drop(self.write(LinkWrite::Delete(session.hex())));
             }
             debt
         };
@@ -1124,9 +1138,12 @@ impl AgentCalls {
         epoch.saturating_add(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn write(&self, write: LinkWrite) {
+    /// Queues a link write. Only an agent about to open waits for its end.
+    fn write(&self, write: LinkWrite) -> Saved {
+        let (done, saved) = oneshot::channel();
         // The writer lives as long as this sender.
-        let _ = self.shared.links.send(write);
+        let _ = self.shared.links.send((write, done));
+        saved
     }
 
     fn caller(&self, session: SessionId) -> Result<CallerTerminal, CallError> {
@@ -1232,7 +1249,7 @@ impl AgentCalls {
         let change = entry.node.apply(event, now);
         match change {
             Change::Unchanged => return None,
-            Change::Conversation => self.write(LinkWrite::Put(entry.link())),
+            Change::Conversation => drop(self.write(LinkWrite::Put(entry.link()))),
             Change::Stopped => entry.turns += 1,
             Change::Ended => {
                 entry.turns += 1;
@@ -1371,7 +1388,7 @@ impl AgentCalls {
             if let Some(entry) = book.agents.get_mut(&session) {
                 entry.linked = false;
             }
-            self.write(LinkWrite::Delete(session.hex()));
+            drop(self.write(LinkWrite::Delete(session.hex())));
         }
         while let Some(session) = book.agents.iter().find_map(|(session, entry)| {
             let over = entry.ended()
@@ -1542,20 +1559,21 @@ impl AgentCalls {
             };
             let before = entry.node.clone();
             entry.adapter = Arc::clone(&adapter);
+            // The new run has not exited.
+            entry.exited = false;
+            let intro = entry.intro.clone();
             let run = Run {
                 cli: before.cli,
                 host: before.host.clone(),
                 folder: before.folder.clone().unwrap_or_default(),
                 args: Vec::new(),
-                intro: entry.intro.clone(),
+                intro,
                 task,
                 resume: Some(conversation),
                 headless: true,
                 adapter,
+                link: self.rekey(&mut book, before.session, slot.session()),
             };
-            // The new run has not exited.
-            entry.exited = false;
-            self.rekey(&mut book, before.session, slot.session());
             (slot, run, before)
         };
         let session = slot.session();
@@ -1618,7 +1636,7 @@ impl AgentCalls {
             entry.node.restore_turn(before);
             // Back at the run that had exited.
             entry.exited = true;
-            self.rekey(book, from, before.session);
+            drop(self.rekey(book, from, before.session));
             before.session
         } else {
             entry.node.session
@@ -1644,7 +1662,7 @@ impl AgentCalls {
 
     /// Moves a headless worker to the session of its next run: its node, the
     /// parent of what it opened and the links.
-    fn rekey(&self, book: &mut Book, from: SessionId, to: SessionId) {
+    fn rekey(&self, book: &mut Book, from: SessionId, to: SessionId) -> Saved {
         if let Some(mut entry) = book.agents.remove(&from) {
             entry.node.session = to;
             book.agents.insert(to, entry);
@@ -1654,12 +1672,13 @@ impl AgentCalls {
                 entry.node.parent = Some(to);
             }
         }
-        self.write(LinkWrite::Move(from.hex(), to.hex()));
+        self.write(LinkWrite::Move(from.hex(), to.hex()))
     }
 
     /// Opens one run in the slot's session.
     async fn open(&self, slot: Box<dyn WorkerSlot>, run: Run) -> Result<(), Unopened> {
         let session = slot.session();
+        link_saved(run.link).await.map_err(Unopened::Terminal)?;
         let program = slot.program(run.cli, &run.host, &run.folder).await;
         let program = program.map_err(Unopened::Terminal)?;
         let ctx = LaunchCtx {
@@ -1811,9 +1830,7 @@ impl AgentCalls {
 
     #[cfg(test)]
     async fn flush_links(&self) {
-        let (done, flushed) = oneshot::channel();
-        self.write(LinkWrite::Flush(done));
-        let _ = flushed.await;
+        let _ = self.write(LinkWrite::Flush).await;
     }
 }
 

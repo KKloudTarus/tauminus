@@ -28,7 +28,7 @@ use crate::ports::{
     LaunchCtx, LaunchParts, ProjectFs, ProjectReadHandle, ProjectStage, RemoteEntry, WorkerCli,
     WorkerProgram, WorkerSlot,
 };
-use crate::state::{MemoryStateStore, StateStore};
+use crate::state::{MAX_AGENT_LINKS, MemoryStateStore, StateStore};
 
 const LIMITS: &str = "/src/shop/.tauminus/agents.yaml";
 
@@ -2961,6 +2961,51 @@ async fn a_task_its_run_never_took_does_not_go_to_the_next_run() {
     world.works(&id).await;
     assert_eq!(world.tasks(), ["first", "second", "third"]);
     assert!(world.delivered().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_link_cannot_be_saved_does_not_open() {
+    let world = world();
+    let root = world.root(0).await;
+    let row = |n: usize| AgentLinkRecord {
+        session: format!("{n:032x}"),
+        parent: None,
+        conversation: None,
+    };
+    let used = world.links().await.len();
+    for n in used..MAX_AGENT_LINKS {
+        world.store.put_agent_link(row(n)).await.unwrap();
+    }
+    let id = world.start(root, "x").await;
+    let status = changed(world.calls.wait(root, Some(&id)).await.unwrap());
+    let ended = (status.state, report(&status).0);
+    assert_eq!(ended, (CallState::Ended, "error"));
+    let why = report(&status).2.unwrap();
+    assert!(why.contains("agent links"), "{why}");
+    assert!(world.launches().is_empty());
+    let agent = NewAgent {
+        session: shell_id(0x20),
+        token: LaunchToken::from_bytes([0xe5; 16]),
+        cli: AgentCli::ClaudeCode,
+        host: HostRef::Local,
+        folder: Some("/src/shop".into()),
+    };
+    let refused = world.calls.register(agent.clone()).await.unwrap_err();
+    assert_eq!(refused.code(), "failed");
+    assert_eq!(world.ids(root).await, ["e0e0e0e0", id.as_str()]);
+    // With room again both open, and are stored whole.
+    world
+        .store
+        .delete_agent_link(row(used).session)
+        .await
+        .unwrap();
+    let id = world.start(root, "y").await;
+    world.works(&id).await;
+    let session = world.session(&id).hex();
+    let saved = world.links().await;
+    let saved = saved.iter().find(|(own, ..)| *own == session).unwrap();
+    assert_eq!(saved.1.as_deref(), Some(root.hex().as_str()));
+    assert_eq!(saved.2, Some(format!("conv-{id}")));
 }
 
 #[tokio::test(start_paused = true)]
