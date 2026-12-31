@@ -9,7 +9,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauminus_app::ports::BoxFuture;
 use tauminus_domain::SessionId;
@@ -29,6 +29,9 @@ mod wire;
 use unix as system;
 #[cfg(windows)]
 use windows as system;
+
+/// How long a start waits for the app before it to give its place up.
+const HANDOVER: Duration = Duration::from_secs(2);
 
 /// Answers the requests that arrive.
 pub trait CallHandler: Send + Sync + 'static {
@@ -67,16 +70,31 @@ impl std::fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// Listens. On Unix the socket is below `home` and its name comes from
-    /// `data`, so terminals that outlive the app find it again. On Windows the
-    /// pipe has a new random name. Call it inside a tokio runtime.
+    /// Listens where terminals that outlive the app find it again. On Unix the
+    /// socket is below `home` and its name comes from `data`. On Windows the
+    /// pipe has a random name that a file in `data` keeps. Call it inside a
+    /// tokio runtime. It waits a moment for an app that is just exiting.
     ///
     /// # Errors
     /// When the socket or pipe cannot be made private to this user, or
     /// something else has its place.
     pub fn bind(home: &Path, data: &Path) -> io::Result<Self> {
-        let (address, listener) = system::bind(home, data)?;
-        Ok(Self { address, listener })
+        let started = Instant::now();
+        loop {
+            match system::bind(home, data) {
+                // An update starts the new app just before the old one exits.
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && started.elapsed() < HANDOVER =>
+                {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the app is starting, and nothing else runs yet"
+                    )]
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                bound => return bound.map(|(address, listener)| Self { address, listener }),
+            }
+        }
     }
 
     /// What a terminal's `TAUMINUS_ENDPOINT` says.

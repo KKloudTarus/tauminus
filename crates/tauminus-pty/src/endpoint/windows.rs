@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `\\.\pipe\tauminus-agent-<32 random hex digits>`, for this user and logon
-//! alone and for no other computer. The first instance is made so that the
-//! name cannot be someone else's, and one instance always waits, so it stays
-//! taken.
+//! alone and for no other computer. The digits are drawn once and kept in the
+//! data folder, so terminals that outlive the app find it again. The first
+//! instance is made so that the name cannot be someone else's, and one
+//! instance always waits, so it stays taken.
 
 #![expect(
     unsafe_code,
@@ -12,11 +13,13 @@
 )]
 
 use std::ffi::c_void;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::ptr;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tracing::warn;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -36,7 +39,30 @@ pub(super) struct Listener {
     waiting: NamedPipeServer,
 }
 
-pub(super) fn bind(_home: &Path, _data: &Path) -> io::Result<(String, Listener)> {
+/// The file in the data folder with the digits of the pipe's name.
+const NAME_FILE: &str = "agent-pipe";
+
+pub(super) fn bind(_home: &Path, data: &Path) -> io::Result<(String, Listener)> {
+    listen_at(format!(r"\\.\pipe\tauminus-agent-{}", digits(data)?))
+}
+
+/// The digits this installation keeps, drawn when there are none yet.
+fn digits(data: &Path) -> io::Result<String> {
+    let path = data.join(NAME_FILE);
+    let is_ours = |text: &String| {
+        text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(kept) = fs::read_to_string(&path).ok().filter(is_ours) {
+        return Ok(kept);
+    }
+    let new = random_digits()?;
+    if let Err(error) = fs::write(&path, &new) {
+        warn!(%error, "terminals will not find tauminus again after a restart");
+    }
+    Ok(new)
+}
+
+fn random_digits() -> io::Result<String> {
     let mut random = [0_u8; 16];
     // SAFETY: the buffer is writable for the length given.
     let status = unsafe {
@@ -50,17 +76,20 @@ pub(super) fn bind(_home: &Path, _data: &Path) -> io::Result<(String, Listener)>
     if status != 0 {
         return Err(io::Error::other("no random bytes for a pipe name"));
     }
-    let name = format!(
-        r"\\.\pipe\tauminus-agent-{:032x}",
-        u128::from_be_bytes(random)
-    );
-    listen_at(name)
+    Ok(format!("{:032x}", u128::from_be_bytes(random)))
 }
 
 /// Listens at `name`, unless someone has it already.
 fn listen_at(name: String) -> io::Result<(String, Listener)> {
     let sddl = sddl()?;
-    let waiting = instance(&name, &sddl, true)?;
+    let waiting = instance(&name, &sddl, true).map_err(|error| {
+        // What the system says of a first instance that is not the first.
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(io::ErrorKind::AddrInUse, error)
+        } else {
+            error
+        }
+    })?;
     let listener = Listener {
         name: name.clone(),
         sddl,
@@ -235,10 +264,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_pipe_is_this_users_and_logons_alone_and_its_name_is_taken() {
-        let (name, _listener) = bind(Path::new("unused"), Path::new("unused")).unwrap();
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (name, _listener) = bind(Path::new("unused"), one.path()).unwrap();
         let random = name.strip_prefix(r"\\.\pipe\tauminus-agent-").unwrap();
         assert!(random.len() == 32 && random.bytes().all(|b| b.is_ascii_hexdigit()));
-        let (other, _second) = bind(Path::new("unused"), Path::new("unused")).unwrap();
+        let (other, _second) = bind(Path::new("unused"), two.path()).unwrap();
         assert_ne!(name, other);
         let client = OpenOptions::new()
             .read(true)
@@ -287,6 +317,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_name_stays_across_restarts_and_nobody_else_can_have_it() {
+        let data = tempfile::tempdir().unwrap();
+        let start = || bind(Path::new("unused"), data.path());
+        let (name, running) = start().unwrap();
+        let taken = start().map(drop).unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
+        drop(running);
+        let (again, running) = start().unwrap();
+        assert_eq!(again, name);
+        drop(running);
+        let squatter = ServerOptions::new().create(&name).unwrap();
+        assert!(start().is_err());
+        drop(squatter);
+        // What is no name is never used as one.
+        let file = data.path().join("agent-pipe");
+        for broken in ["", "x", &"A".repeat(32), r"..\pipe"] {
+            fs::write(&file, broken).unwrap();
+            let (new, _listener) = start().unwrap();
+            assert_ne!(new, name);
+            assert!(new.ends_with(&fs::read_to_string(&file).unwrap()));
+        }
+    }
+
+    #[tokio::test]
     async fn a_name_someone_else_has_is_refused() {
         let name = format!(r"\\.\pipe\tauminus-test-squat-{}", std::process::id());
         let _squatter = ServerOptions::new().create(&name).unwrap();
@@ -311,7 +365,8 @@ mod tests {
             );
             return;
         }
-        let (name, _listener) = bind(Path::new("unused"), Path::new("unused")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (name, _listener) = bind(Path::new("unused"), data.path()).unwrap();
         assert!(open(&remote(&name)).is_err());
         assert!(open(&name).is_ok());
     }

@@ -256,7 +256,8 @@ On Linux, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` replace
 The first folder holds `hosts.json`, `vault.json`, `state.db`, `history.db`,
 `settings.json`, `known_hosts`, recordings and transfer state. The local data
 folder holds shell integration scripts, web preview data and downloaded
-updates. The cache holds repository avatars.
+updates, and on Windows `agent-pipe`, the name of the pipe that the `tauminus`
+command uses. The cache holds repository avatars.
 
 If you turned on unlocking the vault with the system keychain, Tauminus also
 keeps an entry under the service name `io.github.kkloudtarus.tauminus` in the

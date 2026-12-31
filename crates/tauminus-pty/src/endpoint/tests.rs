@@ -301,6 +301,28 @@ async fn silent_and_slow_callers_hold_up_nobody_and_are_dropped() {
 }
 
 #[tokio::test]
+async fn a_restarted_app_is_found_where_the_one_before_was() {
+    let folder = tempfile::tempdir().unwrap();
+    let (home, data) = (folder.path().join("home"), folder.path().join("data"));
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let first = Endpoint::bind(&home, &data).unwrap();
+    let address = first.address().to_owned();
+    // The app that an update restarts is still exiting.
+    let exits = std::thread::spawn(move || {
+        #[expect(clippy::disallowed_methods, reason = "a thread of its own")]
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+    });
+    let second = Endpoint::bind(&home, &data).unwrap();
+    assert_eq!(second.address(), address);
+    exits.join().unwrap();
+    // One that stays keeps its place.
+    let refused = Endpoint::bind(&home, &data).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
 async fn a_reply_nobody_reads_is_given_up() {
     let server = server(short());
     let fits = MAX_LINE - answer_overhead();
