@@ -434,7 +434,8 @@ impl ScreenHistory {
         }
         .expect("TerminalSize guarantees nonzero dimensions");
         copy.keep_erased_screen(false);
-        copy.feed(emulator.dump_screen());
+        // With an unfinished sequence, which the text held back may be part of.
+        copy.feed(emulator.dump());
         copy.feed(self.last_glyph.as_str());
         if copy.checkpoint_available() {
             Ok(copy)
@@ -947,6 +948,16 @@ mod tests {
         let before = history.snapshot().unwrap().contents;
         assert_eq!(history.screen_text(true).unwrap(), "cafe\u{301}");
         assert_eq!(history.snapshot().unwrap().contents, before);
+    }
+
+    #[test]
+    fn a_mark_inside_an_unfinished_sequence_is_not_on_the_screen() {
+        for (start, shown) in [("A", "A\u{301}"), ("A\x1b]2;", "A")] {
+            let mut history = ScreenHistory::new(TerminalSize::new(20, 4).unwrap());
+            history.output(start.as_bytes());
+            history.output("\u{301}".as_bytes());
+            assert_eq!(history.screen_text(true).unwrap(), shown, "{start:?}");
+        }
     }
 
     #[test]
