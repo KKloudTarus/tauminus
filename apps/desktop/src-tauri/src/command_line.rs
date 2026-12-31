@@ -7,10 +7,10 @@
 //! app's data, so its path stays the same across updates. The user can write
 //! that folder, so a name alone makes no file Tauminus's: `<copy>.sha256`
 //! records the copy's SHA-256 digest, the old copies an update moved aside and
-//! the `Path` entry Install added, and Tauminus only replaces or removes what
-//! the record names and still matches. Windows adds `bin` to the user's `Path`;
-//! Unix links the copy into `~/.local/bin`, and both change only what is
-//! Tauminus's own.
+//! the `Path` entry or link Install added, and Tauminus only replaces or
+//! removes what the record names and still matches. Windows adds `bin` to the
+//! user's `Path`; Unix links the copy into `~/.local/bin`, and both change only
+//! what is Tauminus's own.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -37,18 +37,20 @@ mod windows;
 trait UserShells: Send + Sync {
     /// Whether they find `copy`.
     fn finds(&self, copy: &Path) -> Result<bool, String>;
-    /// Gives the entry it added to a list the user edits too, which only the
+    /// Gives what it added where the user makes changes too, which only the
     /// record can tell from theirs later.
     fn add(&self, copy: &Path) -> Result<Option<Added>, String>;
-    /// Removes what [`Self::add`] made for `copy`, and nothing else: from such
-    /// a list only `entry`, which the record kept, and the list itself when
-    /// `made` says that Install made it and nothing else is in it.
+    /// Removes what [`Self::add`] made for `copy`, and nothing else: only
+    /// `entry`, which the record kept, and the list it is in when `made` says
+    /// that Install made it and nothing else is in it.
     fn remove(&self, copy: &Path, entry: Option<&str>, made: bool) -> Result<(), String>;
+    /// What still leads to `copy` when [`Self::remove`] left it.
+    fn left(&self, copy: &Path) -> String;
     /// What may keep an installed command from being found.
     fn warning(&self) -> Option<String>;
 }
 
-/// What [`UserShells::add`] put in a list the user edits too.
+/// What [`UserShells::add`] made where the user makes changes too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Added {
     /// As it was written.
@@ -87,7 +89,7 @@ struct Record {
     /// It has [`MARK`]. An earlier build wrote the digest alone, which counts
     /// only beside its copy.
     marked: bool,
-    /// The `Path` entry Install added, as it wrote it.
+    /// The `Path` entry or the link Install added, as it wrote it.
     entry: Option<String>,
     /// Install made the user's `Path` value too.
     made: bool,
@@ -460,13 +462,11 @@ impl CommandLine {
             }
         }
         let mut view = self.view()?;
-        // What still lists the folder is not what Install added.
-        if self.shells.finds(&self.copy)?
-            && let Some(folder) = self.copy.parent()
-        {
+        // What still leads to the copy is not what Install added.
+        if self.shells.finds(&self.copy)? {
             view.warning = Some(format!(
-                "{} stays in your user Path: Tauminus has no record of adding it.",
-                folder.display()
+                "{} stays: Tauminus has no record of adding it.",
+                self.shells.left(&self.copy)
             ));
         }
         Ok(view)
@@ -529,6 +529,10 @@ impl UserShells for NoShells {
 
     fn remove(&self, _copy: &Path, _entry: Option<&str>, _made: bool) -> Result<(), String> {
         Err(self.0.to_owned())
+    }
+
+    fn left(&self, copy: &Path) -> String {
+        copy.display().to_string()
     }
 
     fn warning(&self) -> Option<String> {

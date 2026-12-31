@@ -628,3 +628,30 @@ fn a_status_read_waits_for_a_change_in_progress() {
     assert!(!status.unwrap().unwrap().installed);
     thread.join().unwrap();
 }
+
+/// The link in a home folder of the test's own.
+#[cfg(unix)]
+#[test]
+fn remove_leaves_a_link_the_user_made_to_the_same_place() {
+    let Setup {
+        folder,
+        mut command,
+        ..
+    } = setup();
+    let home = folder.path().join("home");
+    command.shells = Box::new(unix::LocalBin::new(&home, None));
+    let link = home.join(".local/bin").join(NAME);
+    // Install's own link goes, also after a second Install.
+    assert!(installed(&command.install()));
+    assert!(installed(&command.install()));
+    assert_eq!(fs::read_link(&link).unwrap(), command.copy);
+    assert_eq!(command.remove().unwrap().warning, None);
+    assert!(fs::symlink_metadata(&link).is_err());
+    // The user's, made before Install, stays, and Remove says so.
+    std::os::unix::fs::symlink(&command.copy, &link).unwrap();
+    assert!(installed(&command.install()));
+    let warning = command.remove().unwrap().warning.unwrap();
+    assert!(warning.contains(link.to_str().unwrap()), "{warning}");
+    assert_eq!(fs::read_link(&link).unwrap(), command.copy);
+    assert!(!command.copy.exists());
+}

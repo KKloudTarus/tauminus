@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The link in `~/.local/bin`. A file or link there that is not ours stays.
+//! The link in `~/.local/bin`. A file or link there that Install did not make
+//! stays, also a link to the same place that the user made.
 
 use std::ffi::OsString;
 use std::fs;
@@ -28,8 +29,8 @@ impl LocalBin {
         self.folder.join(super::NAME)
     }
 
-    /// Whether our own link to `copy` is there.
-    fn is_ours(&self, copy: &Path) -> bool {
+    /// Whether a link to `copy` is there, whoever made it.
+    fn leads_to(&self, copy: &Path) -> bool {
         fs::read_link(self.link()).is_ok_and(|to| to == copy)
     }
 
@@ -40,16 +41,19 @@ impl LocalBin {
 
 impl UserShells for LocalBin {
     fn finds(&self, copy: &Path) -> Result<bool, String> {
-        Ok(self.is_ours(copy))
+        Ok(self.leads_to(copy))
     }
 
     fn add(&self, copy: &Path) -> Result<Option<Added>, String> {
         fs::create_dir_all(&self.folder).map_err(|error| self.failed(&error))?;
         // Making a link never replaces what is there.
         match std::os::unix::fs::symlink(copy, self.link()) {
-            Ok(()) => Ok(None),
+            Ok(()) => Ok(Some(Added {
+                entry: self.link().display().to_string(),
+                made: false,
+            })),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if self.is_ours(copy) {
+                if self.leads_to(copy) {
                     Ok(None)
                 } else {
                     Err(format!(
@@ -62,12 +66,16 @@ impl UserShells for LocalBin {
         }
     }
 
-    // The link says itself whether it is ours, so nothing is recorded.
-    fn remove(&self, copy: &Path, _entry: Option<&str>, _made: bool) -> Result<(), String> {
-        if !self.is_ours(copy) {
+    fn remove(&self, copy: &Path, entry: Option<&str>, _made: bool) -> Result<(), String> {
+        let ours = entry.is_some_and(|entry| entry == self.link().display().to_string());
+        if !ours || !self.leads_to(copy) {
             return Ok(());
         }
         fs::remove_file(self.link()).map_err(|error| self.failed(&error))
+    }
+
+    fn left(&self, _copy: &Path) -> String {
+        self.link().display().to_string()
     }
 
     fn warning(&self) -> Option<String> {
@@ -115,13 +123,13 @@ mod tests {
         let folder = home.path().join(".local/bin");
         let copy = home.path().join("data/bin/tauminus");
         let bin = LocalBin::new(home.path(), Some(folder.clone().into_os_string()));
-        bin.add(&copy).unwrap();
-        bin.add(&copy).unwrap();
+        let added = bin.add(&copy).unwrap().unwrap();
+        assert_eq!(bin.add(&copy), Ok(None));
         assert_eq!(bin.finds(&copy), Ok(true));
         assert_eq!(fs::read_link(folder.join("tauminus")).unwrap(), copy);
         assert_eq!(bin.warning(), None);
-        bin.remove(&copy, None, false).unwrap();
-        bin.remove(&copy, None, false).unwrap();
+        bin.remove(&copy, Some(&added.entry), false).unwrap();
+        bin.remove(&copy, Some(&added.entry), false).unwrap();
         assert!(fs::symlink_metadata(folder.join("tauminus")).is_err());
         for path in [None, Some(OsString::from("/usr/bin:/bin"))] {
             let warning = LocalBin::new(home.path(), path).warning().unwrap();

@@ -202,6 +202,11 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
         Ok(())
     }
 
+    fn left(&self, copy: &Path) -> String {
+        let folder = copy.parent().unwrap_or(copy).display();
+        format!("{folder} in your user Path")
+    }
+
     fn warning(&self) -> Option<String> {
         None
     }
