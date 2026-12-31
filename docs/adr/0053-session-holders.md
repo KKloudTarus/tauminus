@@ -479,9 +479,10 @@ Windows 10 was not measured.
   retry. It does not count for the one-minute rules either, since a warning about
   it could not be dismissed: the app goes on asking until a list shows the
   session. For a closed tab it waits up to 60 seconds between two lists. A tab
-  that is open reconnects like any other, every 2 seconds. Only a session that this run opened,
-  and whose start no host answered yet, may be over without a known folder:
-  nobody attached to it, so its program never ran.
+  that is open reconnects like any other: after 50 milliseconds at first, then
+  after twice as long each time, up to 2 seconds. Only a session that this run
+  opened, and whose start no host answered yet, may be over without a known
+  folder: nobody attached to it, so its program never ran.
 - Looking for a session that is still in use follows the same rule. The app takes
   the confirmation back before it asks the host for a list, and gives it back when
   the list does not name another folder, also when the tab closes meanwhile. A
