@@ -174,6 +174,7 @@ impl AgentAdapter for Adapter {
         }
         let text = |key: &str| hook.payload[key].as_str().map(str::to_owned);
         let mut reply = HookReply::default();
+        reply.turn = text("turn");
         reply.event = match hook.event.as_str() {
             "SessionStart" => {
                 reply.stdout = intro.to_owned();
@@ -183,7 +184,6 @@ impl AgentAdapter for Adapter {
             "PermissionRequest" => Some(AgentEvent::Asking),
             "Stop" => {
                 reply.stdout = held.join("\n");
-                reply.turn = text("turn");
                 Some(AgentEvent::Stopped(
                     Reason::Finished,
                     text("last_assistant_message"),
@@ -2830,6 +2830,24 @@ async fn a_first_task_held_after_its_turn_ended_is_offered_again() {
     assert_eq!(world.stops(&id, "BLUE").await.stdout, "");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_first_task_answered_before_its_delivery_returns_stays_answered() {
+    let world = world();
+    let shell = world.shell();
+    let not_in_args = &world.adapters.task_not_in_args;
+    not_in_args.store(true, Ordering::SeqCst);
+    world.adapters.deliver_gate.close();
+    let id = world.start(shell, "Say BLUE").await;
+    world.works(&id).await;
+    world.adapters.deliver_gate.holds(1).await;
+    world.stops(&id, "BLUE").await;
+    world.adapters.deliver_gate.release(1);
+    settle().await;
+    let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
+    assert_eq!(status.state, CallState::Idle);
+    assert_eq!(report(&status), ("finished", Some("BLUE"), None));
+}
+
 /// The `Stop` hook of worker `id` for the turn `turn`.
 async fn stops_turn(world: &World, id: &str, turn: &str, answer: &str) -> String {
     let payload = json!({"turn": turn, "last_assistant_message": answer});
@@ -2868,6 +2886,109 @@ async fn a_repeated_stop_does_not_end_the_turn_its_held_text_started() {
     stops_turn(&world, &id, "t3", "GREEN").await;
     assert_eq!(reports(), ["BLUE", "GREEN", "GREEN"]);
     assert_eq!(world.state(root, &id).await, CallState::Idle);
+}
+
+/// The results the agent openers were told, by their last line.
+fn results(world: &World) -> Vec<String> {
+    let texts = world.delivered().into_iter().map(|(_, text)| text);
+    texts
+        .filter(|text| text.contains("\nfinished\n"))
+        .map(|text| text.rsplit('\n').next().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn hooks_of_every_earlier_turn_leave_the_newer_one_alone() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "x").await;
+    world.works(&id).await;
+    let session = world.session(&id);
+    stops_turn(&world, &id, "t1", "BLUE").await;
+    for (turn, answer) in [("t2", "GREEN"), ("t3", "RED")] {
+        let sent = world.calls.send(root, &id, "again").await;
+        assert_eq!(sent, Ok(Sent::Delivered));
+        let earlier = if turn == "t2" {
+            &["t1"][..]
+        } else {
+            &["t1", "t2"]
+        };
+        for old in earlier {
+            assert_eq!(stops_turn(&world, &id, old, "OLD").await, "");
+            world
+                .hook(session, "PermissionRequest", json!({"turn": old}))
+                .await;
+            assert_eq!(world.state(root, &id).await, CallState::Working, "{old}");
+        }
+        stops_turn(&world, &id, turn, answer).await;
+    }
+    // Nor do they change an idle worker.
+    for old in ["t1", "t2", "t3"] {
+        stops_turn(&world, &id, old, "OLD").await;
+        world
+            .hook(session, "UserPromptSubmit", json!({"turn": old}))
+            .await;
+        assert_eq!(world.state(root, &id).await, CallState::Idle, "{old}");
+    }
+    assert_eq!(results(&world), ["BLUE", "GREEN", "RED"]);
+    let read = world.calls.read(root, &id).await;
+    assert_eq!(read, Ok(Read::Answer("RED".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_whose_start_comes_late_is_reported_once() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.start(root, "x").await;
+    world.works(&id).await;
+    let session = world.session(&id);
+    stops_turn(&world, &id, "t1", "BLUE").await;
+    stops_turn(&world, &id, "t2", "GREEN").await;
+    world
+        .hook(session, "UserPromptSubmit", json!({"turn": "t2"}))
+        .await;
+    assert_eq!(world.state(root, &id).await, CallState::Idle);
+    assert_eq!(results(&world), ["BLUE", "GREEN"]);
+    // Esc with no turn to end is no stop.
+    world
+        .hook(session, "Interrupt", json!({"turn": "t3"}))
+        .await;
+    let read = world.calls.read(root, &id).await;
+    assert_eq!(read, Ok(Read::Answer("GREEN".into())));
+    // The same between a message and the word that it arrived.
+    world.adapters.deliver_gate.close();
+    let sending = world.sending(root, &id, "again").await;
+    world.adapters.deliver_gate.holds(1).await;
+    stops_turn(&world, &id, "t4", "RED").await;
+    world.adapters.deliver_gate.release(2);
+    assert_eq!(sending.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(world.state(root, &id).await, CallState::Idle);
+    let read = world.calls.read(root, &id).await;
+    assert_eq!(read, Ok(Read::Answer("RED".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_headless_run_takes_no_repeated_stop_and_may_number_its_turns_anew() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "x").await;
+    world.works(&id).await;
+    let first = world.session(&id);
+    stops_turn(&world, &id, "t1", "BLUE").await;
+    stops_turn(&world, &id, "t2", "GREEN").await;
+    stops_turn(&world, &id, "t1", "BLUE").await;
+    world.exits(&id, 0).await;
+    let read = world.calls.read(shell, &id).await;
+    assert_eq!(read, Ok(Read::Answer("GREEN".into())));
+    let sent = world.calls.send(shell, &id, "again").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    world.works(&id).await;
+    stops_turn(&world, &id, "t1", "RED").await;
+    let late = json!({"turn": "t2", "last_assistant_message": "GREEN"});
+    world.hook(first, "Stop", late).await;
+    world.exits(&id, 0).await;
+    let read = world.calls.read(shell, &id).await;
+    assert_eq!(read, Ok(Read::Answer("RED".into())));
 }
 
 /// Worker `x` with `one` held through an Esc, and a send of `two` whose

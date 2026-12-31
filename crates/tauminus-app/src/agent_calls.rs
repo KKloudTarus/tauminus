@@ -345,8 +345,9 @@ struct Entry {
     turns: u64,
     /// Hooks that ended a turn: each one took what was held.
     stop_hooks: u64,
-    /// The turn the last of them ended, as the adapter names it.
-    stopped_turn: Option<String>,
+    /// The turns of this run that hooks ended, as the adapter names them. Any
+    /// of them may be heard of again, so none is dropped before the run is.
+    ended_turns: HashSet<String>,
     linked: bool,
     /// Its result is still wanted: listed and readable.
     kept: bool,
@@ -371,7 +372,7 @@ impl Entry {
             hook_result: None,
             turns: 0,
             stop_hooks: 0,
-            stopped_turn: None,
+            ended_turns: HashSet::new(),
             linked: true,
             kept: true,
         }
@@ -998,20 +999,32 @@ impl AgentCalls {
                 return reply;
             };
             let stops = matches!(event, AgentEvent::Stopped(..));
+            let mut unseen = false;
+            if let Some(turn) = &reply.turn {
+                // A late or repeated hook must not touch the turn that came after.
+                if entry.ended_turns.contains(turn) {
+                    return HookReply::default();
+                }
+                if stops {
+                    entry.ended_turns.insert(turn.clone());
+                    // Its start is late, or was lost. Esc with no turn to end
+                    // is no stop.
+                    unseen = entry.node.state == CallState::Idle
+                        && !entry.node.headless
+                        && entry.closing.is_none()
+                        && !matches!(event, AgentEvent::Stopped(Reason::Esc, _));
+                }
+            }
             if stops {
                 entry.stop_hooks += 1;
-                if reply.turn.is_some() {
-                    // A repeat must not end the turn that came after.
-                    if reply.turn == entry.stopped_turn {
-                        return HookReply::default();
-                    }
-                    entry.stopped_turn.clone_from(&reply.turn);
-                }
             }
             // A stop whose output carries held messages delivered them.
             let delivered = stops && !reply.stdout.is_empty() && taken > 0;
             if delivered {
                 entry.node.held.drain(..taken);
+            }
+            if unseen {
+                drop(self.apply(&mut book, session, AgentEvent::Working));
             }
             let debt = self.observe(&mut book, session, event);
             if delivered {
@@ -1708,7 +1721,7 @@ impl AgentCalls {
             entry.exited = false;
             entry.started = false;
             entry.hook_result = None;
-            entry.stopped_turn = None;
+            entry.ended_turns.clear();
             // Also one that an earlier run never took goes.
             entry.task = ctx.task.clone().filter(|_| !parts.task_in_args);
             // A headless run works as soon as its process starts.
@@ -1756,10 +1769,14 @@ impl AgentCalls {
         let adapter = Arc::clone(&entry.adapter);
         let order = Arc::clone(&entry.order);
         let calls = self.clone();
-        let mut stop_hooks = entry.stop_hooks;
         tokio::spawn(async move {
             let _order = order.lock().await;
             loop {
+                let progress = |entry: &Entry| (entry.turns, entry.stop_hooks);
+                let before = calls.lock().agents.get(&session).map(progress);
+                let Some((turns, stop_hooks)) = before else {
+                    return;
+                };
                 let delivery = adapter.deliver(&task).await;
                 let mut book = calls.lock();
                 let run = book.agents.get_mut(&session);
@@ -1768,8 +1785,9 @@ impl AgentCalls {
                 };
                 match delivery {
                     Ok(Delivery::Delivered) => {
-                        // A turn the user typed ended meanwhile.
-                        if entry.node.state == CallState::Idle {
+                        // The hook that starts its turn may be yet to come. A
+                        // turn that ended meanwhile may have been this one.
+                        if entry.turns == turns && entry.node.state == CallState::Idle {
                             let debt = calls.apply(&mut book, session, AgentEvent::Working);
                             drop(book);
                             drop(debt);
@@ -1777,9 +1795,7 @@ impl AgentCalls {
                         return;
                     }
                     // The hook that would have taken it has run: offer it again.
-                    Ok(Delivery::Hold) if entry.stop_hooks != stop_hooks => {
-                        stop_hooks = entry.stop_hooks;
-                    }
+                    Ok(Delivery::Hold) if entry.stop_hooks != stop_hooks => {}
                     Ok(Delivery::Hold) => {
                         let held = hold(entry, task);
                         drop(book);

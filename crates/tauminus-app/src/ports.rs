@@ -5369,10 +5369,11 @@ impl fmt::Debug for Hook {
 pub struct HookReply {
     pub event: Option<tauminus_domain::agent_call::AgentEvent>,
     pub stdout: String,
-    /// For a hook that stops a turn, a name of that turn: the same each time
-    /// the CLI repeats the hook, and another for every other turn, also one
-    /// that went on with the held messages. `None` when it cannot be told:
-    /// each such hook then ends a turn.
+    /// A name of the turn the hook belongs to: the same for all its hooks, also
+    /// when the CLI repeats one, and another for every other turn of the run,
+    /// also one that went on with the held messages. A turn that a hook has
+    /// stopped is over, and later hooks with its name are ignored. `None` when
+    /// it cannot be told: each such stop then ends the turn that is running.
     pub turn: Option<String>,
 }
 
