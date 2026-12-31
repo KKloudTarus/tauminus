@@ -1717,25 +1717,13 @@ impl AgentCalls {
             Unopened::Adapter(cause) => (CallError::CannotReceive, cause),
             Unopened::Terminal(cause) => (CallError::Failed, cause),
         };
-        let debt = {
-            let mut book = self.lock();
-            // A run that already exited no longer owns the reservation.
-            if book
-                .agents
-                .get(&session)
-                .is_some_and(|entry| !entry.exited && !entry.ended())
-            {
-                self.abort_resume(
-                    &mut book,
-                    token,
-                    held,
-                    cause.clone(),
-                    Some((session, &before)),
-                )
-            } else {
-                None
-            }
-        };
+        let debt = self.abort_resume(
+            &mut self.lock(),
+            token,
+            held,
+            cause.clone(),
+            Some((session, &before)),
+        );
         drop(debt);
         Err(error(cause))
     }
@@ -1750,7 +1738,14 @@ impl AgentCalls {
         cause: String,
         rekeyed: Option<(SessionId, &AgentNode)>,
     ) -> Option<Arc<Debt>> {
-        let entry = book.find_mut(token)?;
+        // A run that already exited no longer owns the reservation.
+        let entry = match rekeyed {
+            Some((session, _)) => book
+                .agents
+                .get_mut(&session)
+                .filter(|entry| !entry.exited && !entry.ended()),
+            None => book.find_mut(token),
+        }?;
         entry.resuming = false;
         let closing = entry.closing.take();
         entry.discard_task();
@@ -1799,11 +1794,7 @@ impl AgentCalls {
     }
 
     /// Opens one run in the slot's session.
-    async fn open(
-        &self,
-        slot: Box<dyn WorkerSlot>,
-        run: Run,
-    ) -> Result<Option<Receipt>, Unopened> {
+    async fn open(&self, slot: Box<dyn WorkerSlot>, run: Run) -> Result<Option<Receipt>, Unopened> {
         let session = slot.session();
         link_saved(run.link).await.map_err(Unopened::Terminal)?;
         let program = slot.program(run.cli, &run.host, &run.folder).await;
