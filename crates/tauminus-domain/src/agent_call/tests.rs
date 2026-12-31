@@ -128,6 +128,13 @@ fn a_question_with_no_work_after_it_goes_back() {
     node.question_closed();
     assert_eq!(node.state, CallState::Idle);
     assert_eq!(node.last_stop, None);
+    let mut early = self::node();
+    early.apply(AgentEvent::Asking, 1);
+    early.apply(AgentEvent::Started("c1".into()), 2);
+    assert_eq!(early.state, CallState::Asking);
+    early.question_closed();
+    assert_eq!(early.state, CallState::Idle);
+
     // And dismissed with an interrupt.
     node.apply(AgentEvent::Asking, 3);
     assert_eq!(
@@ -267,6 +274,8 @@ fn a_line_of_the_text_never_reads_as_a_sender_line() {
             " \t\u{200b}[tauminus from 0]",
             " \t\u{200b}\\[tauminus from 0]",
         ),
+        ("\u{061c}[tauminus", "\u{061c}\\[tauminus"),
+        ("\u{034f}[tauminus", "\u{034f}\\[tauminus"),
         // Inside a line, or escaped already, it is the sender's text.
         ("see [tauminus from 0]", "see [tauminus from 0]"),
         ("\\[tauminus from 0]", "\\[tauminus from 0]"),

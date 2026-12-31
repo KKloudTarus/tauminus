@@ -11,7 +11,9 @@
 //! prints them.
 
 use std::fmt;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use thiserror::Error;
 
 use crate::agent_launch::{AgentCli, LaunchToken};
@@ -219,29 +221,19 @@ impl fmt::Debug for StopReport {
 /// before it, so the agent that reads it can tell the two apart.
 #[must_use]
 pub fn marked(from: &str, text: &str) -> String {
-    let breaks = |ch: char| {
-        matches!(
-            ch,
-            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        )
-    };
-    let hides = |ch: char| {
-        (ch.is_whitespace() && !breaks(ch))
-            || matches!(ch, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    };
+    static SENDER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\A|[\n\r\x0b\x0c\x85\u2028\u2029])[\s\p{Default_Ignorable_Code_Point}]*(?i-u:\[tauminus)")
+            .unwrap_or_else(|e| unreachable!("a fixed pattern: {e}"))
+    });
     let mut out = format!("[tauminus from {from}]\n");
-    let mut line_start = true;
-    for (at, ch) in text.char_indices() {
-        if line_start && !hides(ch) {
-            line_start = false;
-            let rest = text.as_bytes().get(at..at + 9);
-            if rest.is_some_and(|rest| rest.eq_ignore_ascii_case(b"[tauminus")) {
-                out.push('\\');
-            }
-        }
-        line_start |= breaks(ch);
-        out.push(ch);
+    let mut start = 0;
+    for sender in SENDER.find_iter(text) {
+        let at = sender.end() - "[tauminus".len();
+        out.push_str(&text[start..at]);
+        out.push('\\');
+        start = at;
     }
+    out.push_str(&text[start..]);
     out
 }
 
@@ -480,8 +472,13 @@ impl AgentNode {
             self.conversation = Some(reference.to_owned());
             change = Change::Conversation;
         }
-        if self.state == CallState::Opening && self.first_line.is_none() {
-            self.state = CallState::Idle;
+        let state = if self.state == CallState::Asking {
+            &mut self.asked_from
+        } else {
+            &mut self.state
+        };
+        if *state == CallState::Opening && self.first_line.is_none() {
+            *state = CallState::Idle;
             if change == Change::Unchanged {
                 change = Change::Updated;
             }
