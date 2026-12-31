@@ -5,7 +5,7 @@ use tauminus_domain::hold::Profile;
 #[cfg(unix)]
 use tauminus_domain::hold::WINDOW;
 
-use super::super::place::{self, boot};
+use super::super::place::{self, Known, boot};
 #[cfg(unix)]
 use super::super::testing::User;
 use super::super::testing::size;
@@ -20,6 +20,7 @@ fn record() -> Record {
         pid: Some(2),
         holder_start: None,
         pid_start: None,
+        exact_starts: true,
         started: 3,
         boot: boot(),
         version: "0.0.7".into(),
@@ -102,6 +103,50 @@ fn an_end_nobody_saw_is_kept_for_a_week_and_its_record_longer() {
     assert_eq!(holder.done, None);
     holder.time(start + week);
     assert_eq!(holder.done, Some(Done::Unread));
+}
+
+/// A record without a program is what a holder leaves that was lost while it
+/// started one, so one that never ran anything may not write it, not even for
+/// the moment until it is gone.
+#[test]
+fn a_holder_that_waits_is_stopped_without_a_record_and_runs_nothing() {
+    let dir = TestDir::new();
+    let mut holder = holder(&dir);
+    let asked = Came {
+        terminate: true,
+        ..Came::default()
+    };
+    holder.program = Program::Waiting(Box::new(Launch {
+        session: holder.session,
+        secret: Secret::from_bytes([2; 32]),
+        argv: vec![b"/usr/bin/true".to_vec()],
+        arg0: None,
+        cwd: b"/".to_vec(),
+        account: false,
+        env: Vec::new(),
+        size: size(80, 24),
+        folder: Vec::new(),
+        profile: Profile::default(),
+        full_access: false,
+        history: Launch::HISTORY,
+        note: Vec::new(),
+    }));
+    holder.heed(asked, Instant::now());
+    assert_eq!(holder.done, Some(Done::Settled));
+    assert_eq!(holder.place.files.known(), Known::Nothing);
+    // A client that asks in the same turn comes too late.
+    assert!(matches!(holder.start(), Err(StartFailure::Other)));
+    assert_eq!(holder.place.files.known(), Known::Nothing);
+    // One that ran something says that it was stopped.
+    holder.program = Program::Ended(Exit {
+        code: Some(0),
+        signal: None,
+        offset: 0,
+        at: 0,
+    });
+    holder.heed(asked, Instant::now());
+    let record = holder.place.files.known().record().unwrap();
+    assert!(record.stopped);
 }
 
 #[test]

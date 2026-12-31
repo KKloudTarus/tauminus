@@ -1758,6 +1758,36 @@ describe("TerminalController with TerminalView", () => {
       expect(take).toHaveBeenCalledTimes(1);
     });
 
+    it("keeps the unread warning of an agent on a host when its layout is left", async () => {
+      const { sessions, controller } = setup({
+        spec: {
+          kind: "plain-agent",
+          label: "Codex",
+          hostId: "web",
+          hostLabel: "web",
+          takeRequest: () => ({
+            hostId: "web",
+            cli: "codex",
+            args: [],
+            projectId: null,
+            folder: "/srv/app",
+            executable: null,
+          }),
+        },
+      });
+      controller.setUnseen(true);
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      expect(controller.unreadRecovery).toBe(false);
+      sessions.events.onExit(null, true, 0, "Its program still runs (process 4711).");
+      expect(controller.unreadRecovery).toBe(true);
+      expect(controller.keepsProcessOnSwitch).toBe(true);
+      controller.dispose({ preserveRecovery: true });
+      await controller.closed;
+      expect(sessions.session.close).not.toHaveBeenCalled();
+    });
+
     it("keeps Start new agent after a rejected attempt and opens once per click", async () => {
       const request: AgentStartView = {
         hostId: "web",

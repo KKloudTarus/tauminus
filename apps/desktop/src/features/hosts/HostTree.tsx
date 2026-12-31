@@ -389,7 +389,12 @@ export function HostTree({
   const onReveal = useRef((_tabId: string) => {});
   useLayoutEffect(() => {
     onReveal.current = (tabId) => {
-      if (!bringIntoView(`t:${tabId}`, false, onRevealStart)) onRevealMissed(tabId);
+      const key = `t:${tabId}`;
+      if (bringIntoView(key, false, onRevealStart)) return;
+      // A tab opened in this commit gets its row on the next render.
+      requestAnimationFrame(() => {
+        if (!bringIntoView(key, false, onRevealStart)) onRevealMissed(tabId);
+      });
     };
   });
   const onRevealHost = useRef((_host: string) => {});

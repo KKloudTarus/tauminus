@@ -100,6 +100,10 @@ pub(crate) struct SessionExit {
     /// The connection went away before the remote side ended; connecting
     /// again starts a new shell.
     pub(crate) lost: bool,
+    /// The connected holder left a durable warning requiring display proof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub(crate) recovery: Option<String>,
     /// Total bytes of output sent to this view before the exit, without the
     /// checkpoint it began with.
     // Export a non-null JS number. Serde still sends the full u64 count,
@@ -188,6 +192,9 @@ pub(crate) enum ErrorCode {
     WrongPassword,
     /// A system service, such as the OS keychain, is missing.
     Unavailable,
+    /// The tab closed, but its unread recovery warning is retained until restart.
+    /// This is not a retryable cleanup failure.
+    RecoveryKept,
     /// This host cannot do it.
     Unsupported,
     /// The state of the session forbids it, such as a transfer that is
@@ -272,7 +279,10 @@ impl From<SessionError> for CommandError {
         let code = match &error {
             SessionError::NotFound(_) => ErrorCode::NotFound,
             SessionError::ControlChanged | SessionError::ViewReplaced => ErrorCode::SessionChanged,
-            SessionError::ScreenCheckpointUnavailable => ErrorCode::Unavailable,
+            SessionError::ScreenCheckpointUnavailable | SessionError::RecoveryRecord(_) => {
+                ErrorCode::Unavailable
+            }
+            SessionError::RecoveryKept => ErrorCode::RecoveryKept,
             SessionError::Launch(LaunchError::FolderUnavailable { .. }) => {
                 ErrorCode::FolderUnavailable
             }
@@ -323,10 +333,11 @@ impl ChannelSink {
         }
     }
 
-    fn report_exit(&self, exit_code: Option<u32>, lost: bool) {
+    fn report_exit(&self, exit_code: Option<u32>, lost: bool, recovery: Option<&str>) {
         let _ = self.exit.send(SessionExit {
             exit_code,
             lost,
+            recovery: recovery.map(str::to_owned),
             output_bytes: self.sent.load(Ordering::Relaxed),
             checkpoints: self.checkpoints.load(Ordering::Relaxed),
         });
@@ -357,11 +368,15 @@ impl OutputSink for ChannelSink {
     }
 
     fn send_exit(&self, code: Option<u32>) {
-        self.report_exit(code, false);
+        self.report_exit(code, false, None);
     }
 
     fn send_lost(&self) {
-        self.report_exit(None, true);
+        self.report_exit(None, true, None);
+    }
+
+    fn send_recovery_lost(&self, warning: &str) {
+        self.report_exit(None, true, Some(warning));
     }
 
     fn send_screen(&self, at: u64, snapshot: tauminus_app::ScreenSnapshot) -> bool {

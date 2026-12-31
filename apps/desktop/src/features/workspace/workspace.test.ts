@@ -14,8 +14,10 @@ import {
 } from "./workspace.ts";
 
 class FakeTerminal implements PaneTerminal {
-  status: { kind: string; code?: number | null } = { kind: "running" };
+  status: { kind: string; code?: number | null; lost?: boolean } = { kind: "running" };
   disposed = 0;
+  preservedRecovery = false;
+  unreadRecovery = false;
   focused = 0;
   #listeners = new Set<() => void>();
 
@@ -32,12 +34,18 @@ class FakeTerminal implements PaneTerminal {
     this.focused += 1;
   }
 
-  dispose() {
+  dispose(options?: { preserveRecovery?: boolean }) {
+    this.preservedRecovery = options?.preserveRecovery === true;
     this.disposed += 1;
   }
 
-  exit(code: number | null) {
-    this.status = { kind: "exited", code };
+  fail() {
+    this.status = { kind: "failed" };
+    for (const listener of this.#listeners) listener();
+  }
+
+  exit(code: number | null, lost = false) {
+    this.status = { kind: "exited", code, ...(lost ? { lost: true } : {}) };
     for (const listener of this.#listeners) listener();
   }
 }
@@ -447,6 +455,24 @@ describe("Workspace panes", () => {
     expect(terminals.get(pane)?.disposed).toBe(1);
   });
 
+  it.each([false, true])(
+    "preserves unread recovery during automatic removal, last pane %s",
+    async (last) => {
+      const { workspace, terminals } = setup();
+      workspace.newTab(HOME_TERMINAL);
+      if (!last) workspace.split("row");
+      const pane = workspace.activeTab!.focused;
+      const terminal = terminals.get(pane)!;
+      terminal.exit(0);
+      await Promise.resolve();
+      expect(terminal.disposed).toBe(1);
+      expect(terminal.preservedRecovery).toBe(true);
+      expect(workspace.getSnapshot().tabs).toHaveLength(last ? 0 : 1);
+      const remaining = workspace.activeTab ? paneIds(workspace.activeTab.root) : [];
+      expect(remaining).not.toContain(pane);
+    },
+  );
+
   it.each([1, null])(
     "keeps a pane whose shell exits with %s, so the message stays readable",
     async (code) => {
@@ -556,6 +582,50 @@ describe("Workspace templates", () => {
     }
   });
 });
+
+it("distinguishes leaving a layout from explicitly closing its tabs", () => {
+  const { workspace, terminals } = setup();
+  workspace.newTab(HOME_TERMINAL);
+  const hidden = terminals.get(workspace.activeTab!.focused)!;
+  hidden.exit(null);
+  workspace.leaveLayout(() => false);
+  expect(hidden.disposed).toBe(1);
+  expect(hidden.preservedRecovery).toBe(true);
+  workspace.newTab(HOME_TERMINAL);
+  const closed = terminals.get(workspace.activeTab!.focused)!;
+  workspace.closeTab(workspace.activeTab!.id);
+  expect(closed.disposed).toBe(1);
+  expect(closed.preservedRecovery).toBe(false);
+});
+
+it("keeps a lost warning reachable when its retained pane reports its loss again", () => {
+  const { workspace, terminals } = setup();
+  workspace.newTab(HOME_TERMINAL);
+  const id = workspace.activeTab!.focused;
+  const terminal = terminals.get(id)!;
+  terminal.status = { kind: "exited", code: null, lost: true };
+  workspace.leaveLayout(() => true);
+  terminal.exit(null, true);
+  expect(workspace.getRetainedTerminals()).toHaveLength(1);
+  expect(terminal.disposed).toBe(0);
+  workspace.returnRetained(id);
+  expect(workspace.terminal(id)).toBe(terminal);
+  // A repeated lost status must retain the pane; ordinary exits still release it.
+});
+
+it.each([true, false])(
+  "keeps a retained pane that failed only for its unread warning: %s",
+  (unread) => {
+    const { workspace, terminals } = setup();
+    workspace.newTab(HOME_TERMINAL);
+    const terminal = terminals.get(workspace.activeTab!.focused)!;
+    workspace.leaveLayout(() => true);
+    terminal.unreadRecovery = unread;
+    terminal.fail();
+    expect(workspace.getRetainedTerminals()).toHaveLength(unread ? 1 : 0);
+    expect(terminal.disposed).toBe(unread ? 0 : 1);
+  },
+);
 
 it("returns and reuses retained panes without opening a new terminal", () => {
   const { workspace, terminals } = setup();

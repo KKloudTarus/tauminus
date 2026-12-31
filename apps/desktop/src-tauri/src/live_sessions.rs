@@ -219,6 +219,8 @@ pub(crate) struct AttachedSessionView {
     /// How it had ended already; `null` while it runs.
     end: Option<SessionEndView>,
     shell: ShellStateView,
+    /// A durable recovery warning must be shown before its record is dismissed.
+    recovery: bool,
     /// The input epoch the page before had reached.
     input_epoch: u32,
     /// The saved host it runs on; `null` for this computer.
@@ -255,18 +257,24 @@ fn unlisted() -> CommandError {
     )
 }
 
+/// Known sessions remain useful even when discovery could not list them all.
+#[derive(Debug, Clone, Serialize, Type)]
+pub(crate) struct SessionListingView {
+    sessions: Vec<LiveSessionView>,
+    /// Only a complete list proves that an absent session is gone.
+    complete: bool,
+}
+
 /// The sessions there are, so a restored workspace can match its tabs to
-/// them and find those no tab knows. Fails when that is not known.
+/// them and find those no tab knows, without inferring absence from a partial list.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn session_list(
     sessions: State<'_, Arc<SessionManager>>,
     agents: State<'_, AgentsState>,
     kept: State<'_, Arc<crate::held::Kept>>,
-) -> Result<Vec<LiveSessionView>, CommandError> {
-    if !kept.known(None).await {
-        return Err(unlisted());
-    }
+) -> Result<SessionListingView, CommandError> {
+    let complete = kept.known(None).await;
     let rows = agents.sessions.rows();
     let view = |one: SessionSummary| LiveSessionView {
         id: one.id.into(),
@@ -278,7 +286,10 @@ pub(crate) async fn session_list(
         end: one.end.map(Into::into),
         seen: one.seen,
     };
-    Ok(sessions.list().into_iter().map(view).collect())
+    Ok(SessionListingView {
+        sessions: sessions.list().into_iter().map(view).collect(),
+        complete,
+    })
 }
 
 /// Shows session `id` in this page. `on_output` gets a checkpoint of the
@@ -334,6 +345,7 @@ pub(crate) async fn session_attach(
         size: grid(attached.size),
         at: attached.at,
         end: attached.end.map(Into::into),
+        recovery: attached.recovery,
         shell: attached.shell.into(),
         input_epoch: u32::try_from(agents.sessions.input_epoch(id)).unwrap_or(u32::MAX),
         host_id: attached.meta.saved_host().map(|id| id.as_str().to_owned()),

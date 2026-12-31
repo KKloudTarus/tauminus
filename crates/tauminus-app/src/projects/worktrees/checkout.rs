@@ -12,12 +12,10 @@ async fn mutate(
     request: ExecRequest,
 ) -> Result<ExecOutput, TaskWorktreeError> {
     let output = bound.run(request).await.map_err(|source| match source {
+        source if source.is_busy() => TaskWorktreeError::HostBusy,
         ExecError::ScopeChanged(_) | ExecError::Spawn(_) => TaskWorktreeError::Execution(source),
         other => interrupted(tree, other),
     })?;
-    if let Some(source) = output.post_pin_error {
-        return Err(interrupted(tree, source));
-    }
     if output.code.is_none() {
         return Err(interrupted(
             tree,
@@ -61,8 +59,9 @@ pub(super) async fn register(
     bound: &dyn BoundHostExec,
     root: &HostPath,
     tree: &TaskWorktree,
+    start: &str,
     origin: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
+) -> Result<Option<String>, TaskWorktreeError> {
     let args = [
         "worktree",
         "add",
@@ -70,7 +69,7 @@ pub(super) async fn register(
         tree.branch.as_str(),
         "--",
         tree.path.as_str(),
-        "HEAD",
+        start,
     ];
     let mut request = crate::project_git::request(root, &args, 16_384, Duration::from_secs(120));
     let reference = format!("refs/heads/{}", tree.branch);
@@ -87,7 +86,6 @@ pub(super) async fn register(
         Duration::from_secs(10),
     )
     .with_stderr(256);
-    // Setup review pins on the source checkout hold through the registration.
     request.pins.extend_from_slice(origin);
     request.dispatch_pins.push(PathPin::Absent {
         path: tree.path.to_string(),
@@ -98,8 +96,37 @@ pub(super) async fn register(
     {
         return Err(TaskWorktreeError::BranchExists);
     }
-    if mutate(bound, tree, request).await?.code == Some(0) {
-        return Ok(());
+    if start != "HEAD" {
+        if has_settings(bound, root, &tree.branch, origin).await? {
+            return Err(TaskWorktreeError::StaleBranchConfig {
+                branch: tree.branch.clone(),
+            });
+        }
+        if super::symbolic_branch(bound, root, &reference, origin).await? {
+            return Err(TaskWorktreeError::BranchExists);
+        }
+    }
+    let output = mutate(bound, tree, request).await?;
+    if let Some(source) = output.post_pin_error {
+        // Git's own upstream settings change the config a saved host's review pinned.
+        if output.code == Some(0) && bound.ssh_connection_generation().is_some() {
+            return Ok(super::task_agent_identity(bound, &tree.path).await);
+        }
+        return Err(interrupted(tree, source));
+    }
+    if output.code == Some(0) {
+        if start != "HEAD" {
+            made_at(bound, tree, start, origin).await?;
+            // Git can include settings only where this branch is checked out.
+            if !matches!(
+                has_settings(bound, &tree.path, &tree.branch, origin).await,
+                Ok(false)
+            ) {
+                let why = format!("Check the Git section branch.{}.", tree.branch);
+                return Err(interrupted(tree, ExecError::Unresolved(why)));
+            }
+        }
+        return Ok(super::task_agent_identity(bound, &tree.path).await);
     }
     // Git can write the branch before failing to create the sibling directory.
     let source = match branch_exists(bound, check, &reference).await {
@@ -110,6 +137,48 @@ pub(super) async fn register(
     Err(interrupted(tree, source))
 }
 
+async fn has_settings(
+    bound: &dyn BoundHostExec,
+    folder: &HostPath,
+    branch: &str,
+    origin: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let pattern = format!(r"^branch\.{branch}\.");
+    let args = ["config", "--name-only", "--get-regexp", &pattern];
+    let mut request = crate::project_git::request(folder, &args, 16_384, Duration::from_secs(15))
+        .with_stderr(256);
+    request.pins = origin.to_vec();
+    match bound.run(request).await {
+        Ok(output) if super::missing_setting(&output) => Ok(false),
+        Ok(output) if super::complete_read(&output) => Ok(true),
+        _ => Err(TaskWorktreeError::Check),
+    }
+}
+
+async fn made_at(
+    bound: &dyn BoundHostExec,
+    tree: &TaskWorktree,
+    commit: &str,
+    origin: &[PathPin],
+) -> Result<(), TaskWorktreeError> {
+    let args = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
+    let mut request = crate::project_git::request(&tree.path, &args, 1024, Duration::from_secs(10))
+        .with_stderr(256);
+    request.pins.extend_from_slice(origin);
+    let reference = format!("refs/heads/{}", tree.branch);
+    if let Ok(output) = bound.run(request).await
+        && super::complete_read(&output)
+        && std::str::from_utf8(&output.stdout)
+            .is_ok_and(|text| text.lines().eq([commit, reference.as_str()]))
+    {
+        return Ok(());
+    }
+    Err(interrupted(
+        tree,
+        ExecError::Unresolved("The new checkout is not at the commit it was made from.".into()),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +186,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tauminus_domain::OsFamily;
+
+    const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     struct RegistrationReplies(Mutex<VecDeque<(&'static str, ExecOutput)>>);
 
@@ -137,7 +208,12 @@ mod tests {
                 "{:?}",
                 request.argv
             );
-            Box::pin(async move { Ok(output) })
+            Box::pin(async move {
+                match output.post_pin_error {
+                    Some(error) if error.is_busy() => Err(error),
+                    _ => Ok(output),
+                }
+            })
         }
     }
 
@@ -152,7 +228,10 @@ mod tests {
         }
     }
 
-    async fn register_with(replies: Vec<(&'static str, ExecOutput)>) -> TaskWorktreeError {
+    async fn register_with(
+        start: &str,
+        replies: Vec<(&'static str, ExecOutput)>,
+    ) -> TaskWorktreeError {
         let bound = RegistrationReplies(Mutex::new(replies.into()));
         let root = HostPath::parse(OsFamily::Posix, "/project").unwrap();
         let tree = TaskWorktree {
@@ -160,7 +239,9 @@ mod tests {
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
         };
-        let error = register(&bound, &root, &tree, &[]).await.unwrap_err();
+        let error = register(&bound, &root, &tree, start, &[])
+            .await
+            .unwrap_err();
         assert!(bound.0.into_inner().unwrap().is_empty());
         error
     }
@@ -174,16 +255,19 @@ mod tests {
                 Some(ExecError::ScopeChanged("checkout moved".into())),
             ),
         ] {
-            let error = register_with(vec![
-                ("branch", output(Some(0))),
-                (
-                    "add",
-                    ExecOutput {
-                        post_pin_error,
-                        ..output(code)
-                    },
-                ),
-            ])
+            let error = register_with(
+                "HEAD",
+                vec![
+                    ("branch", output(Some(0))),
+                    (
+                        "add",
+                        ExecOutput {
+                            post_pin_error,
+                            ..output(code)
+                        },
+                    ),
+                ],
+            )
             .await;
             assert!(
                 matches!(&error, TaskWorktreeError::Interrupted { branch, path, .. }
@@ -198,7 +282,7 @@ mod tests {
             stdout: b"refs/heads/task/review\n".to_vec(),
             ..output(Some(0))
         };
-        let collision = register_with(vec![("branch", present())]).await;
+        let collision = register_with("HEAD", vec![("branch", present())]).await;
         assert!(matches!(collision, TaskWorktreeError::BranchExists));
         for (after, unconfirmed) in [
             (output(Some(0)), false),
@@ -227,15 +311,63 @@ mod tests {
                 true,
             ),
         ] {
-            let error = register_with(vec![
-                ("branch", output(Some(0))),
-                ("add", output(Some(128))),
-                ("branch", after),
-            ])
+            let error = register_with(
+                "HEAD",
+                vec![
+                    ("branch", output(Some(0))),
+                    ("add", output(Some(128))),
+                    ("branch", after),
+                ],
+            )
             .await;
             assert_eq!(
                 matches!(error, TaskWorktreeError::Interrupted { .. }),
                 unconfirmed,
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_host_refuses_registration() {
+        let busy = ExecOutput {
+            post_pin_error: Some(ExecError::Unreachable(
+                crate::ports::EXEC_CHANNELS_BUSY.into(),
+            )),
+            ..output(None)
+        };
+        let error = register_with("HEAD", vec![("branch", output(Some(0))), ("add", busy)]).await;
+        assert!(matches!(error, TaskWorktreeError::HostBusy));
+    }
+
+    #[tokio::test]
+    async fn a_checkout_made_off_its_commit_or_branch_stays_and_is_named() {
+        let other = "b".repeat(40);
+        for made in [
+            format!("{other}\nrefs/heads/task/review\n"),
+            format!("{COMMIT}\nrefs/heads/main\n"),
+            format!("{COMMIT}\n"),
+        ] {
+            let error = register_with(
+                COMMIT,
+                vec![
+                    ("branch", output(Some(0))),
+                    ("config", output(Some(1))),
+                    ("symbolic-ref", output(Some(1))),
+                    ("add", output(Some(0))),
+                    (
+                        "--symbolic-full-name",
+                        ExecOutput {
+                            stdout: made.into_bytes(),
+                            ..output(Some(0))
+                        },
+                    ),
+                ],
+            )
+            .await;
+            assert!(
+                matches!(&error, TaskWorktreeError::Interrupted { branch, path, .. }
+                    if branch == "task/review" && path == "/project-task-review"),
                 "{error}"
             );
         }

@@ -1594,7 +1594,7 @@ describe("opening an Agents row", () => {
      * saves are rejected, or a third tab cannot be read. The agent's notice is clicked, and it
      * attached.
      */
-    async function attachedUnsaved(why: string, when = "before the page appears") {
+    async function attachedUnsaved(why: string, when = "before the page appears", width?: number) {
       const { workspace, sessions, answer } = await kept("plainAgent");
       const refused = { on: why === "the saves are rejected" };
       if (!refused.on) {
@@ -1620,7 +1620,7 @@ describe("opening an Agents row", () => {
       const made = await setup({ store: workspace, sessions });
       const { app, lifecycle } = made;
       if (when === "before the page appears") lifecycle.openAgentNotice(key);
-      const shownPage = await show(app);
+      const shownPage = await show(app, width);
       if (when !== "before the page appears") {
         await settle();
         lifecycle.openAgentNotice(key);
@@ -1716,6 +1716,117 @@ describe("opening an Agents row", () => {
         await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${shell}"]`)!);
         await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
         expect(app.workspace.activeTab?.id).toBe(shell);
+      },
+    );
+
+    /** As {@link attachedUnsaved}, on a phone. */
+    async function attachedUnsavedOnPhone(why: string) {
+      await page.viewport(490, 844);
+      onTestFinished(() => page.viewport(1200, 760));
+      const made = await attachedUnsaved(why, undefined, 490);
+      const command = page.getByRole("textbox", { name: "Command" });
+      await expect.element(command).toBeEnabled();
+      // The notice that the save failed is over the input for a while, longer under the pointer.
+      await page.getByRole("button", { name: "New tab" }).hover();
+      await vi.waitUntil(() => document.querySelector(".tm-toast") === null, { timeout: 9000 });
+      return { ...made, command };
+    }
+
+    it.each(
+      ["the saves are rejected", "another tab cannot be read"].flatMap((why) =>
+        ["Send", "a terminal key", "the expanded input"].map((how) => [why, how] as const),
+      ),
+    )(
+      "keeps the click while the person uses Command of its agent on a phone, when %s, with %s",
+      async (why, how) => {
+        const first = await attachedUnsavedOnPhone(why);
+        const { lifecycle, command, workspace, sessions, app, focused } = first;
+        await command.click();
+        await userEvent.keyboard("dev");
+        await expect.element(command).toHaveValue("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        if (how === "a terminal key")
+          await page.getByRole("toolbar", { name: "Terminal keys" }).getByText("Tab").click();
+        if (how === "the expanded input") {
+          await page.getByRole("button", { name: "Expand input" }).click();
+          await settle();
+          await userEvent.keyboard("x");
+        }
+        const send = how === "the expanded input" ? "Send to terminal" : "Send";
+        await page.getByRole("button", { name: send, exact: true }).click();
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        expect(app.workspace.activeTab?.focused).toBe(focused);
+
+        await leavePage(first, first.shownPage);
+        first.asked.mockRestore();
+        const saved = workspace.saved!;
+        await workspace.save({ ...saved, tabs: saved.tabs.slice(0, 2) });
+        await recovers(workspace, sessions);
+      },
+    );
+
+    it.each(["Find", "Hosts", "New tab"])(
+      "ends the click when the person goes from Command of its agent on a phone to %s",
+      async (where) => {
+        const { app, lifecycle, command } = await attachedUnsavedOnPhone(
+          "another tab cannot be read",
+        );
+        await command.click();
+        await userEvent.keyboard("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        if (where === "Find") app.commands.run("terminal.find");
+        else await page.getByRole("button", { name: where, exact: true }).click();
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      },
+    );
+
+    it.each(["closed", "open already"])(
+      "shows Find with the keyboard from the expanded Command on a phone, with Find %s before",
+      async (before) => {
+        const { app, lifecycle, command, terminal } = await attachedUnsavedOnPhone(
+          "another tab cannot be read",
+        );
+        const shell = app.workspace.getSnapshot().tabs.find((tab) => tab.id === "shell")!;
+        const terminals = [terminal, app.workspace.terminal(shell.focused)!];
+        const sent: string[][] = terminals.map(() => []);
+        const pasted = terminals.map((one, index) => {
+          const data = one.terminal.onData((text) => sent[index]!.push(text));
+          onTestFinished(() => data.dispose());
+          return vi.spyOn(one, "inputToPane");
+        });
+        if (before === "open already") terminal.find.open();
+        const find = page.getByRole("textbox", { name: "Find", exact: true });
+        await settle();
+        expect(lifecycle.doneClicks).toEqual(before === "closed" ? [] : [1]);
+        await command.click();
+        await userEvent.keyboard("dev");
+        await page.getByRole("button", { name: "Expand input" }).click();
+        await settle();
+
+        await userEvent.keyboard("{Control>}{Shift>}F{/Shift}{/Control}q");
+
+        await expect.element(find).toBeVisible();
+        await expect.element(find).toHaveFocus();
+        await expect.element(find).toHaveValue("q");
+        await expect.element(command).toHaveValue("dev");
+        await settle();
+        expect(sent).toEqual([[], []]);
+        for (const paste of pasted) expect(paste).not.toHaveBeenCalled();
+        // A bar that was open took the keyboard then, which ended the click.
+        expect(lifecycle.doneClicks).toEqual([1]);
+
+        // The input can be expanded again while Find is open.
+        await page.getByRole("button", { name: "Expand input" }).click();
+        const expanded = page.getByPlaceholder("Message the agent");
+        await expect.element(expanded).toHaveFocus();
+        await expect.element(expanded).toHaveValue("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        expect(sent).toEqual([[], []]);
+        for (const paste of pasted) expect(paste).not.toHaveBeenCalled();
       },
     );
 

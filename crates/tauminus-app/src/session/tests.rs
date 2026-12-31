@@ -3844,18 +3844,26 @@ mod live_sz {
 
 #[tokio::test(start_paused = true)]
 async fn close_waits_for_a_slow_pump() {
-    let h = Harness::new(config());
-    let (id, remote) = h.open_ok();
-    let sessions = Arc::clone(&h.sessions);
-    let closing = tokio::spawn(async move { sessions.close_and_wait(id).await });
-    settle().await;
-    assert_eq!(remote.terminations(), 1);
-    assert!(!closing.is_finished());
-    let _other = h.open_ok();
-    drop(remote);
-    settle().await;
-    assert!(closing.is_finished());
-    closing.await.unwrap().unwrap();
+    for automatic in [false, true] {
+        let h = Harness::new(config());
+        let (id, remote) = h.open_ok();
+        let sessions = Arc::clone(&h.sessions);
+        let closing = tokio::spawn(async move {
+            if automatic {
+                sessions.close_preserving_recovery(id).await
+            } else {
+                sessions.close_and_wait(id).await
+            }
+        });
+        settle().await;
+        assert_eq!(remote.terminations(), 1);
+        assert!(!closing.is_finished());
+        let _other = h.open_ok();
+        drop(remote);
+        settle().await;
+        assert!(closing.is_finished());
+        closing.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]

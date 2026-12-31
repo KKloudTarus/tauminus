@@ -179,7 +179,7 @@ export interface AgentGroupRows extends AgentGroup {
 }
 
 /** The fields the list sorts rows by: unseen first, then oldest start (9.2-R8). */
-export interface OrderedRow {
+interface OrderedRow {
   readonly unseen: boolean;
   readonly startOrder: string;
 }

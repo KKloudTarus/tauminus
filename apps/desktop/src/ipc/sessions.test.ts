@@ -25,6 +25,7 @@ const commands = vi.hoisted(() => ({
     .fn<typeof wireCommands.hostConnect>()
     .mockResolvedValue({ status: "ok", data: "44" }),
   sessionAttach: vi.fn<typeof wireCommands.sessionAttach>(),
+  sessionList: vi.fn<typeof wireCommands.sessionList>(),
   sessionAcknowledge: vi
     .fn<typeof wireCommands.sessionAcknowledge>()
     .mockResolvedValue({ status: "ok", data: null }),
@@ -121,6 +122,14 @@ function listener() {
 }
 
 describe("a session that runs already", () => {
+  it("exposes partial discovery without claiming absent sessions are gone", async () => {
+    const partial = { sessions: [], complete: false };
+    commands.sessionList.mockResolvedValueOnce({ status: "ok", data: partial });
+    await expect(tauriSessions.discovery!()).resolves.toEqual(partial);
+    commands.sessionList.mockResolvedValueOnce({ status: "ok", data: partial });
+    await expect(tauriSessions.list!()).rejects.toMatchObject({ code: "unavailable" });
+  });
+
   const size = { cols: 100, rows: 30 };
   const ID = "0123456789abcdef0123456789abcdef";
   const attached: AttachedSessionView = {
@@ -129,6 +138,7 @@ describe("a session that runs already", () => {
     size,
     at: 2 ** 32 + 5,
     end: null,
+    recovery: false,
     shell: {
       title: "vim",
       folder: null,
@@ -208,6 +218,42 @@ describe("a session that runs already", () => {
     );
     await first.acknowledge(3);
     expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith("1", 1, 3);
+    expect(session).not.toHaveProperty("shown");
+    expect(first).not.toHaveProperty("shown");
+  });
+
+  it("only asks for display acknowledgement of a durable recovery warning", async () => {
+    commands.sessionAttach.mockResolvedValueOnce({
+      status: "ok",
+      data: { ...attached, recovery: true, end: { exitCode: null, lost: true } },
+    });
+    const session = await tauriSessions.attach!(ID, listener().events, "local");
+    expect(session).toHaveProperty("shown", expect.any(Function));
+    await session.shown!();
+    expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
+  });
+
+  it("adds display confirmation when a connected holder leaves a durable warning", async () => {
+    let exit: Parameters<typeof wireCommands.sessionAttach>[3] | undefined;
+    commands.sessionAttach.mockImplementationOnce(async (_id, _kind, _output, ended) => {
+      exit = ended;
+      return { status: "ok", data: attached };
+    });
+    const { events } = listener();
+    const report = vi.spyOn(events, "onExit");
+    const session = await tauriSessions.attach!(ID, events, "local");
+    expect(session).not.toHaveProperty("shown");
+    exit!.onmessage({
+      exitCode: null,
+      lost: true,
+      recovery: "Program still runs (process 4711).",
+      outputBytes: 0,
+      checkpoints: 0,
+    });
+    expect(report).toHaveBeenCalledWith(null, true, 0, "Program still runs (process 4711).");
+    expect(session).toHaveProperty("shown", expect.any(Function));
+    await session.shown!();
+    expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
   });
 
   it.each([
@@ -407,7 +453,7 @@ describe("opening a saved host", () => {
     expect(commands.hostConnect).not.toHaveBeenCalled();
   });
 
-  it("cancels an in-flight dial and closes a shell when success beats the cancellation", async () => {
+  it("cancels an in-flight dial and returns a committed shell for its owner to close", async () => {
     const reply = deferred<Reply<string>>();
     commands.hostOpenBegin.mockResolvedValueOnce(ok(11));
     commands.hostConnect.mockReturnValueOnce(reply.promise);
@@ -417,8 +463,11 @@ describe("opening a saved host", () => {
     expect(commands.hostOpenCancel).toHaveBeenCalledWith(11);
     reply.resolve(ok("45"));
 
-    await expect(opened).rejects.toMatchObject({ code: "cancelled" });
-    expect(commands.sessionClose).toHaveBeenCalledWith("45");
+    const session = await opened;
+    expect(session.id).toBe("45");
+    expect(commands.sessionClose).not.toHaveBeenCalled();
+    await session.close();
+    expect(commands.sessionClose).toHaveBeenCalledWith("45", null);
   });
 
   it("stops listening for cancellation after handing over a session", async () => {
@@ -429,6 +478,28 @@ describe("opening a saved host", () => {
     abort.abort();
     expect(commands.hostOpenCancel).not.toHaveBeenCalled();
     expect(commands.sessionClose).not.toHaveBeenCalled();
+  });
+
+  it("hands a late cancelled host handle to checked cleanup so a typed refusal can be retried", async () => {
+    const reply = deferred<Reply<string>>();
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(13));
+    commands.hostConnect.mockReturnValueOnce(reply.promise);
+    commands.sessionClose
+      .mockResolvedValueOnce({
+        status: "error",
+        error: { code: "unavailable", message: "the host kept the warning" },
+      })
+      .mockResolvedValueOnce(ok(null));
+    const { abort, opened } = savedOpen(SAVED);
+    await vi.waitFor(() => expect(commands.hostConnect).toHaveBeenCalledOnce());
+    abort.abort();
+    reply.resolve(ok("late-host"));
+    const session = await opened;
+    expect(session.id).toBe("late-host");
+    expect(commands.sessionClose).not.toHaveBeenCalled();
+    await expect(session.close()).rejects.toMatchObject({ code: "unavailable" });
+    await session.close();
+    expect(commands.sessionClose).toHaveBeenCalledTimes(2);
   });
 
   it("passes the full output byte count through the exit channel", async () => {

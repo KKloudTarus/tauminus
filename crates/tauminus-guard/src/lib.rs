@@ -56,7 +56,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
 
 /// What this system's helper can be started with.
 const MODES: &str = if cfg!(any(unix, windows)) {
-    "<hold | hold-list [--folder P] | hold-forget [--folder P] ID | hold-stop [--folder P] ID | hold-connect [--folder P] ID | version>"
+    "<hold | hold-list [--folder P] | hold-forget [--folder P] [--told] ID | hold-stop [--folder P] ID | hold-connect [--folder P] ID | version>"
 } else {
     "version"
 };
