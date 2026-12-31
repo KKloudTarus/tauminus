@@ -4526,6 +4526,68 @@ mod tests {
         );
     }
 
+    /// Restores `row` and says when its session ended, if it did in `within`.
+    async fn reconnect_ends(
+        row: &HostSession,
+        host: Arc<ScriptedHost>,
+        within: Duration,
+    ) -> Option<Duration> {
+        let rows = Arc::new(Rows::default());
+        rows.save(row).unwrap();
+        let shells = shells_with_host(rows.clone(), host);
+        let sessions = SessionManager::new(crate::SessionConfig::default());
+        let started = tokio::time::Instant::now();
+        assert!(shells.restore(&sessions, None).await);
+        let ended = tokio::time::timeout(within, async {
+            while sessions.list().iter().all(|one| one.end.is_none()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            started.elapsed()
+        });
+        let ended = ended.await.ok();
+        assert_eq!(sessions.list().len(), 1);
+        assert_eq!(rows.load().unwrap().len(), 1);
+        ended
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_without_any_known_folder_goes_on_without_a_warning() {
+        let row = ending_row(HeldId::from_bytes([90; 16]), false);
+        let empty = |folder| {
+            let line = format!("{{\"folder\":\"{folder}\",\"missing\":false}}");
+            ("hold-list", whole(&line))
+        };
+        // It asks every two seconds.
+        let replies = ["/old", "/other"].repeat(100).into_iter().map(empty);
+        let host = Arc::new(ScriptedHost::new(replies.collect()));
+        let ended = reconnect_ends(&row, host.clone(), Duration::from_secs(180)).await;
+        assert_eq!(ended, None);
+        assert!(
+            host.replies.lock().unwrap().len() < 150,
+            "it goes on asking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_starts_the_minute_again_after_a_silent_list() {
+        let mut row = ending_row(HeldId::from_bytes([91; 16]), false);
+        row.folder = Some("/old".into());
+        let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let host = Arc::new(ScriptedHost::new(vec![("hold-list", whole(empty)); 80]));
+        let silent = Duration::from_secs(50);
+        tokio::spawn({
+            let host = host.clone();
+            async move {
+                tokio::time::sleep(silent).await;
+                *host.stall.lock().unwrap() = Some("hold-list");
+            }
+        });
+        let ended = reconnect_ends(&row, host.clone(), Duration::from_secs(180)).await;
+        let ended = ended.expect("the new minute ends too");
+        assert_eq!(*host.stall.lock().unwrap(), None, "a list was silent");
+        assert!(ended >= silent + Duration::from_secs(60), "{ended:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_retry_resets_its_minute_after_an_unrelated_answer() {
         let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
