@@ -1719,3 +1719,75 @@ fn homebrew_node_entry_point_needs_no_known_runner() {
         versioned("0.74.0", VersionFrom::InstallPath)
     );
 }
+
+/// Older casks linked their platform-named executable as codex.
+#[test]
+fn legacy_codex_casks_keep_source_and_version() {
+    for version in ["0.77.0", "0.142.4"] {
+        for binary in [
+            "codex-aarch64-apple-darwin",
+            "codex-x86_64-apple-darwin",
+            "codex-aarch64-unknown-linux-musl",
+            "codex-x86_64-unknown-linux-musl",
+        ] {
+            let target = format!("/opt/homebrew/Caskroom/codex/{version}/{binary}");
+            let found = link(
+                "codex",
+                "/opt/homebrew/bin/codex",
+                &target,
+                EntryKind::Native,
+            );
+            let installs = resolve(&[found], &[], OsFamily::Posix);
+            assert_eq!(
+                installs[0].identity.product(),
+                Some(AgentProduct::Codex),
+                "{target}"
+            );
+            assert_eq!(
+                installs[0].source,
+                Fact::Known(InstallSource::HomebrewCask("codex")),
+                "{target}"
+            );
+            assert_eq!(
+                installs[0].version,
+                versioned(version, VersionFrom::InstallPath),
+                "{target}"
+            );
+            // The running-program rule has never accepted this basename:
+            // it is not a catalog command. Keep that boundary.
+            assert_eq!(homebrew_program(&target), None);
+        }
+    }
+}
+
+#[test]
+fn legacy_codex_cask_names_do_not_admit_helpers_or_other_casks() {
+    for binary in [
+        "codex-helper",
+        "codex-aarch64-apple-darwin-helper",
+        "codex-aarch64-unknown-linux-gnu",
+    ] {
+        assert_homebrew_helper(
+            "codex",
+            AgentProduct::Codex,
+            "/opt/homebrew/Caskroom/codex/0.142.4",
+            "codex-aarch64-apple-darwin",
+            binary,
+        );
+    }
+    for (command, cask) in [("codex", "other"), ("claude", "claude-code")] {
+        let target = format!("/opt/homebrew/Caskroom/{cask}/0.142.4/codex-aarch64-apple-darwin");
+        let found = link(
+            command,
+            &format!("/opt/homebrew/bin/{command}"),
+            &target,
+            EntryKind::Native,
+        );
+        assert_eq!(
+            resolve(&[found], &[], OsFamily::Posix)[0]
+                .identity
+                .product(),
+            None
+        );
+    }
+}

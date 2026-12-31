@@ -720,7 +720,19 @@ fn install_path(
 fn brew_command(product: AgentProduct, target: &str) -> bool {
     let command = target.rsplit('/').next().unwrap_or_default();
     let profile = product.profile();
-    profile.aliases.iter().any(|alias| alias.command == command)
+    // Older codex casks linked a platform-named binary.
+    // Keep this exception inside that product's own cask, not a prefix match.
+    let legacy_codex = product == AgentProduct::Codex
+        && brew(target, "Caskroom", "codex").is_some()
+        && matches!(
+            command,
+            "codex-aarch64-apple-darwin"
+                | "codex-x86_64-apple-darwin"
+                | "codex-aarch64-unknown-linux-musl"
+                | "codex-x86_64-unknown-linux-musl"
+        );
+    legacy_codex
+        || profile.aliases.iter().any(|alias| alias.command == command)
         || profile
             .entry_points
             .known()
