@@ -1207,6 +1207,70 @@ async fn another_gemini_question_under_the_same_rule_is_a_new_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_changed_space_after_a_resize_is_a_new_request_live_and_restored() {
+    let ask = |command: &str, yes: &str, no: &str, seconds: u32| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ {yes} 1. Yes, allow once\r\n│ {no} 2. No (esc)\x1b[24;1HElapsed: {seconds}"
+        )
+    };
+    let first = ask("printf 'a b'", "●", " ", 1);
+    for restored in [false, true] {
+        let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+        if restored {
+            typed.probe.set(
+                ProbeRoot::new(1),
+                ForegroundRead::Candidate(candidate("gemini-cli")),
+            );
+            typed.paints(Repaint::Start { fresh: true }).await;
+            typed.draws(&format!("\x1b[?1049h{first}")).await;
+            typed.paints(Repaint::End { same: false }).await;
+        } else {
+            typed
+                .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+                .await;
+            typed.output(format!("\x1b[?1049h{first}").as_bytes()).await;
+        }
+        wait(3000).await;
+        let mark = || typed.hub.snapshot().rows[0].restored;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{restored}");
+        assert_eq!(mark(), restored.then_some((1, 0)));
+
+        let narrow = TerminalSize::new(60, 24).unwrap();
+        typed
+            .events
+            .send(TerminalEvent::Resized(narrow))
+            .await
+            .unwrap();
+        for (screen, request) in [
+            ("\x1b[?25h".into(), 1),
+            (ask("printf 'a b'", "●", " ", 2), 1),
+            (ask("printf 'a b'", " ", "●", 3), 1),
+        ] {
+            typed.output(screen.as_bytes()).await;
+            wait(1000).await;
+            assert_eq!(
+                asked(&typed),
+                (Activity::NeedsInput, 0, request),
+                "{restored} {screen}"
+            );
+            assert_eq!(mark(), restored.then_some((1, 0)), "{restored} {screen}");
+        }
+
+        let narrower = TerminalSize::new(50, 24).unwrap();
+        typed
+            .events
+            .send(TerminalEvent::Resized(narrower))
+            .await
+            .unwrap();
+        typed
+            .output(ask("printf 'ab'", "●", " ", 4).as_bytes())
+            .await;
+        wait(6200).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{restored}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_question_after_a_silence_is_one_request() {
     let ask = |command: &str| {
         format!(
@@ -2072,14 +2136,15 @@ fn other_questions(steps: Vec<(u64, Then)>) -> usize {
         .count()
 }
 
+fn ask(command: &str) -> Then {
+    Then::Shows(format!(
+        "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+    ))
+}
+
 #[test]
 fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
     use Then::{Resized, RulesOff, Shows};
-    let ask = |command: &str| {
-        Shows(format!(
-            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
-        ))
-    };
     let half = || Shows("\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into());
     let cut = || Shows("\x1b[2J\x1b[H│ Allow execu…\r\n│ ● 1. Yes\r\n│   2. No".into());
     let wrapped = |yes: &str, no: &str| {
@@ -2136,6 +2201,76 @@ fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
             "replaced while the rules were off",
             vec![(0, ask("ping")), (900, RulesOff), (0, ask("date"))],
             0,
+        ),
+    ];
+    for (how, steps, others) in cases {
+        assert_eq!(other_questions(steps), others, "{how}");
+    }
+}
+
+#[test]
+fn a_changed_space_is_another_question_unless_a_row_ends_there() {
+    use Then::Resized;
+    let cases = [
+        (
+            "a space taken out after a resize",
+            vec![
+                (0, ask("printf 'a b'")),
+                (900, Resized(60)),
+                (0, ask("printf 'ab'")),
+            ],
+            1,
+        ),
+        (
+            "a space put in after a resize",
+            vec![
+                (0, ask("printf 'ab'")),
+                (900, Resized(60)),
+                (0, ask("printf 'a b'")),
+            ],
+            1,
+        ),
+        (
+            "a space taken out early",
+            vec![(0, ask("printf 'a b'")), (150, ask("printf 'ab'"))],
+            1,
+        ),
+        // A new width wraps between words, or inside a long one.
+        (
+            "wrapped at a space by a resize",
+            vec![
+                (0, ask("printf 'a b'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ b'")),
+            ],
+            0,
+        ),
+        (
+            "wrapped inside a word by a resize",
+            vec![
+                (0, ask("printf 'ab'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ b'")),
+            ],
+            0,
+        ),
+        (
+            "unwrapped by a resize",
+            vec![
+                (0, ask("printf 'a\r\n│ b c'")),
+                (900, Resized(120)),
+                (0, ask("printf 'ab c'")),
+            ],
+            0,
+        ),
+        (
+            "a space taken out beside a wrap",
+            vec![
+                (0, ask("printf 'a b c'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ bc'")),
+            ],
+            1,
         ),
     ];
     for (how, steps, others) in cases {

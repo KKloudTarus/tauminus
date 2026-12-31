@@ -647,6 +647,8 @@ They run on a timer, not on new output.
   request. A dialog without a border, or with unmarked answers, is told apart
   only by its rule. Text that only goes on from
   the first one drawn, or from the one before a resize, is the same question.
+  A row can end at a space or inside a word, so that compares spaces only
+  inside a row.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends

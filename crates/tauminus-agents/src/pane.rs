@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauminus_app::ports::{PaneSignal, RuleRef, ScreenCheckpoint};
-use tauminus_app::question;
+use tauminus_app::question::{self, Question};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
@@ -95,9 +95,9 @@ pub struct PaneScreen {
     /// The question last asked, until the rules report something else, and
     /// whether it is settled: not half drawn, nor cut for the size before a
     /// resize.
-    asked: Option<(String, bool)>,
+    asked: Option<(Question, bool)>,
     /// A question not yet taken as `asked`, and since when it shows.
-    asking: Option<(String, Instant)>,
+    asking: Option<(Question, Instant)>,
     /// Since when no rule has matched, on a CLI typed by hand.
     silent: Option<Instant>,
     /// Output was lost and the screen has not been read in sync since.
@@ -490,7 +490,7 @@ impl PaneScreen {
     /// has stayed for [`IDLE_AFTER`].
     fn another_question(
         &mut self,
-        asking: Option<(String, Instant)>,
+        asking: Option<(Question, Instant)>,
         now: Instant,
         at: HostTime,
         report: ScreenReport,
@@ -512,7 +512,7 @@ impl PaneScreen {
         let same = self
             .asked
             .as_ref()
-            .is_none_or(|(asked, settled)| !settled && same_drawn(asked, &question));
+            .is_none_or(|(asked, settled)| !settled && asked.same_drawn(&question));
         self.asked = Some((question, true));
         if same {
             return None;
@@ -597,17 +597,6 @@ impl PaneScreen {
             rule: Some(rule),
         }
     }
-}
-
-/// Whether `now` can be `before` drawn further, or cut for another width: one
-/// starts with the other, up to where either was shortened.
-fn same_drawn(before: &str, now: &str) -> bool {
-    let kept = |text: &str| -> String {
-        let end = text.find('…').unwrap_or(text.len());
-        text[..end].split_whitespace().collect()
-    };
-    let (before, now) = (kept(before), kept(now));
-    before.starts_with(&now) || now.starts_with(&before)
 }
 
 #[cfg(test)]
