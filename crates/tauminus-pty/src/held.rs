@@ -1504,8 +1504,8 @@ esac"#
                 .into(),
             ..LocalShell::default()
         };
-        let command = IntegratedPtyLauncher::new(crate::ShellIntegration::new("/nowhere".into()))
-            .command(&shell);
+        let command =
+            IntegratedPtyLauncher::new(ShellIntegration::new("/nowhere".into())).command(&shell);
         let Ok(program) = argv_of(&command, &shell) else {
             panic!("the command of a plain shell has a program");
         };
