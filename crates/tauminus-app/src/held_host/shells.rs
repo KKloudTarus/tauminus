@@ -4574,18 +4574,24 @@ mod tests {
         row.folder = Some("/old".into());
         let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
         let host = Arc::new(ScriptedHost::new(vec![("hold-list", whole(empty)); 80]));
-        let silent = Duration::from_secs(50);
-        tokio::spawn({
+        let started = tokio::time::Instant::now();
+        let silent = tokio::spawn({
             let host = host.clone();
             async move {
-                tokio::time::sleep(silent).await;
+                tokio::time::sleep(Duration::from_secs(50)).await;
                 *host.stall.lock().unwrap() = Some("hold-list");
+                while host.stall.lock().unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                started.elapsed()
             }
         });
         let ended = reconnect_ends(&row, host.clone(), Duration::from_secs(180)).await;
         let ended = ended.expect("the new minute ends too");
-        assert_eq!(*host.stall.lock().unwrap(), None, "a list was silent");
-        assert!(ended >= silent + Duration::from_secs(60), "{ended:?}");
+        // The greeting gives up 10 seconds after the silent list was asked for.
+        let given_up = silent.await.unwrap() + Duration::from_secs(10);
+        let minute = ended.checked_sub(given_up).expect("after the silence");
+        assert!(minute >= Duration::from_secs(60), "{minute:?}");
     }
 
     #[tokio::test(start_paused = true)]
