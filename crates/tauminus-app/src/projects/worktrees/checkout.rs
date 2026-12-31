@@ -190,7 +190,7 @@ pub(super) async fn optional_read(
     )
 }
 
-async fn made_at(
+pub(super) async fn made_at(
     bound: &dyn BoundHostExec,
     tree: &TaskWorktree,
     commit: &str,

@@ -2404,6 +2404,106 @@ async fn a_branch_renamed_during_the_removal_does_not_keep_the_files_away() {
     assert_eq!(status.await, "!! .env");
 }
 
+#[tokio::test]
+async fn a_checkout_switched_during_the_last_settings_read_is_not_reported_made() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let reads = Arc::clone(&reads);
+        move |request: &ExecRequest| {
+            if request
+                .argv
+                .last()
+                .is_some_and(|word| word == "--absolute-git-dir")
+            {
+                let folder = folder_of(request);
+                if folder.ends_with("repo-task-cart") && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+                    std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+                    git_sync(&folder, &["switch", "-q", "side"]);
+                }
+            }
+        }
+    };
+    let f = fixture_with_history(hook).await;
+    git(&f.repo, &["branch", "side", "HEAD~1"]).await;
+    let base = git(&f.repo, &["rev-parse", "HEAD"]).await;
+
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await;
+
+    assert!(reads.load(Ordering::SeqCst) > 1, "the hook did not run");
+    let Err(TaskWorktreeError::Interrupted { branch, path, .. }) = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(branch, "task/cart");
+    assert_eq!(git(&f.repo, &["rev-parse", "task/cart"]).await, base);
+    let kept = Path::new(&path);
+    assert!(registered(&f.repo, kept).await);
+    assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
+    assert_eq!(std::fs::read(kept.join("new.txt")).unwrap(), b"new\n");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_private_branch_renamed_without_reflogs_is_still_found() {
+    let f = fixture(|request| {
+        if let Some(private) = deleting_private(request) {
+            git_sync(
+                &folder_of(request),
+                &["branch", "-m", private, "task/stolen"],
+            );
+        }
+    })
+    .await;
+    git(&f.repo, &["config", "core.logAllRefUpdates", "false"]).await;
+    let made = f.create("away").await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "task/stolen");
+    for name in ["task/stolen", "elsewhere"] {
+        if name != "task/stolen" {
+            git(&f.repo, &["branch", "-m", "task/stolen", name]).await;
+        }
+        let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("{name}: {rows:?}");
+        };
+        assert_eq!(row.branch, name);
+        assert!(row.recovery.as_deref().unwrap().contains(&made.base));
+    }
+}
+
+#[tokio::test]
+async fn only_the_former_name_itself_identifies_a_renamed_branch() {
+    let f = fixture(|_| {}).await;
+    for (from, to) in [
+        ("tauminus-removing/demo", "task/unrelated"),
+        ("tauminus-removing/demo-0123", "other"),
+    ] {
+        git(&f.repo, &["branch", from]).await;
+        git(&f.repo, &["branch", "-m", from, to]).await;
+    }
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert_eq!(rows, []);
+
+    let made = f.create("cart").await;
+    git(&f.repo, &["worktree", "remove", made.tree.path.as_str()]).await;
+    git(&f.repo, &["branch", "-D", "task/cart"]).await;
+    git(&f.repo, &["branch", "task/cart2"]).await;
+    git(&f.repo, &["branch", "-m", "task/cart2", "saved"]).await;
+    let end = f.projects.finish_agent_worktree(&made).await;
+    assert!(
+        matches!(end, AgentWorktreeEnd::CleanupFailed { .. }),
+        "{end:?}"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_clean_checkout_stays_where_no_call_excludes_writers() {

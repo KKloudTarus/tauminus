@@ -3536,14 +3536,16 @@ fn a_description_of_the_branch_keeps_the_checkout_until_it_is_moved() {
 #[test]
 fn a_private_branch_lost_from_sight_reports_its_name_and_the_commit() {
     let f = AgentFixture::new("agent-worktree-unknown");
-    run_test_git(&f.root, &["config", "core.logAllRefUpdates", "false"]);
     let made = f.create("lost");
     f.break_git(|request| {
         if has_words(request, &["update-ref", "--no-deref", "--stdin"]) {
             let input = std::str::from_utf8(request.stdin.as_deref().unwrap()).unwrap();
             let reference = input.split_whitespace().nth(2).unwrap();
             let private = reference.strip_prefix("refs/heads/").unwrap();
-            git_now(&folder_of(request), &["branch", "-m", private, "elsewhere"]);
+            // Unlike `git branch -m`, this leaves no trace of the former name.
+            let common = folder_of(request);
+            git_now(&common, &["branch", "--no-track", "elsewhere", private]);
+            git_now(&common, &["update-ref", "-d", reference]);
             return Some(Err(ExecError::Unresolved("lost".into())));
         }
         None

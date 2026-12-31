@@ -569,6 +569,8 @@ impl Projects {
             )
             .await?;
         let settings = made_settings(bound, &tree.path).await;
+        // The reads since the last check do not notice a switch.
+        checkout::made_at(bound, &tree, &base, &pins).await?;
         Ok(AgentWorktree {
             project: project.id,
             tree,
@@ -755,7 +757,10 @@ impl Projects {
         idle_checkout(bound, admin, settings).await?;
 
         let private = private_branch(&tree.branch);
-        let args = ["branch", "-m", &tree.branch, &private];
+        // Its reflog tells where it is when someone renames it again. Without the setting Git
+        // makes none in a repository that keeps no reflogs.
+        let log = "core.logAllRefUpdates=true";
+        let args = ["-c", log, "branch", "-m", &tree.branch, &private];
         checkout_write(bound, common, &args, &pins).await?;
         last.branch = private;
         pins = pins_at(bound, last, checkout_id, &repository, &fixed).await?;
@@ -1042,7 +1047,8 @@ impl Projects {
             return Err(TaskWorktreeError::List);
         }
         let renamed: Vec<_> = renamed_branches(&log.stdout)
-            .map(|(branch, _)| format!("refs/heads/{branch}"))
+            .filter(|(_, former, _)| is_private(former))
+            .map(|(branch, _, _)| format!("refs/heads/{branch}"))
             .collect();
         let private = format!("refs/heads/{REMOVING}");
         let format = "--format=%(refname) %(objectname)";
@@ -1879,7 +1885,10 @@ async fn surviving_branch(
     if !complete_read(&log) {
         return Err(TaskWorktreeError::Check);
     }
-    let found: Vec<_> = renamed_branches(&log.stdout).collect();
+    let found: Vec<_> = renamed_branches(&log.stdout)
+        .filter(|(_, former, _)| *former == private)
+        .map(|(branch, _, given)| (branch, given))
+        .collect();
     // A copy of the branch has its reflog too.
     let kept = found.iter().find(|(branch, given)| branch == given);
     match (kept, found.as_slice()) {
@@ -1889,11 +1898,19 @@ async fn surviving_branch(
     }
 }
 
-/// Where private branches lie. Every name below it ends in a [`nonce`].
+/// Where private branches lie.
 const REMOVING: &str = "tauminus-removing/";
 const RENAMED: &str = "Branch: renamed refs/heads/";
 
-/// Asks for the branches that were once called `private`, a whole name or its start.
+/// Whether [`private_branch`] can have made this name.
+fn is_private(branch: &str) -> bool {
+    branch
+        .strip_prefix(REMOVING)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(name, suffix)| task_name(name) && removal_nonce(suffix))
+}
+
+/// Asks for the branches whose former name starts with `private`.
 fn rename_search(repository: &HostPath, private: &str) -> ExecRequest {
     let filter = format!("--grep-reflog={RENAMED}{private}");
     let args = [
@@ -1908,14 +1925,14 @@ fn rename_search(repository: &HostPath, private: &str) -> ExecRequest {
         .with_stderr(4096)
 }
 
-/// Pairs of the name a branch has now and the one it got instead of its private name.
-fn renamed_branches(log: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+/// The name a branch has now, a former one and the one it got instead of that.
+fn renamed_branches(log: &[u8]) -> impl Iterator<Item = (&str, &str, &str)> {
     log.split(|byte| *byte == b'\n').filter_map(|line| {
         let line = std::str::from_utf8(line).ok()?;
         let (branch, rest) = line.split_once("@{")?;
         let (_, renamed) = rest.split_once(RENAMED)?;
-        let (_, given) = renamed.split_once(" to refs/heads/")?;
-        Some((branch, given))
+        let (former, given) = renamed.split_once(" to refs/heads/")?;
+        Some((branch, former, given))
     })
 }
 
@@ -2448,11 +2465,7 @@ fn interrupted_branches(root: &HostPath, output: &[u8], renamed: &[String]) -> V
             let line = std::str::from_utf8(line).ok()?;
             let (reference, tip) = line.split_once(' ')?;
             let branch = reference.strip_prefix("refs/heads/")?;
-            let private = || {
-                let (name, suffix) = branch.strip_prefix(REMOVING)?.rsplit_once('-')?;
-                Some(task_name(name) && removal_nonce(suffix))
-            };
-            if !renamed.iter().any(|name| name == reference) && private() != Some(true) {
+            if !renamed.iter().any(|name| name == reference) && !is_private(branch) {
                 return None;
             }
             let commit = object_id(tip.as_bytes())?;
