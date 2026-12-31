@@ -2072,6 +2072,8 @@ mod tests {
         reachable: bool,
         replies: Mutex<std::collections::VecDeque<(&'static str, String)>>,
         stall: Mutex<Option<&'static str>>,
+        /// When each command came, and whether it got no answer.
+        asks: Mutex<Vec<(tokio::time::Instant, bool)>>,
         gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         asked: Option<Arc<tokio::sync::Notify>>,
     }
@@ -2082,6 +2084,7 @@ mod tests {
                 reachable: false,
                 replies: Mutex::new(replies.into()),
                 stall: Mutex::default(),
+                asks: Mutex::default(),
                 gate: Mutex::default(),
                 asked: None,
             }
@@ -2096,6 +2099,7 @@ mod tests {
                 reachable: false,
                 replies: Mutex::new(replies.into()),
                 stall: Mutex::default(),
+                asks: Mutex::default(),
                 gate: Mutex::new(Some(gate)),
                 asked: Some(asked),
             }
@@ -2144,6 +2148,8 @@ mod tests {
                     false
                 }
             };
+            let now = tokio::time::Instant::now();
+            self.asks.lock().unwrap().push((now, stalled));
             Box::pin(async move {
                 let (reader, mut writer) = tokio::io::duplex(4096);
                 tokio::spawn(async move {
@@ -4575,22 +4581,24 @@ mod tests {
         let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
         let host = Arc::new(ScriptedHost::new(vec![("hold-list", whole(empty)); 80]));
         let started = tokio::time::Instant::now();
-        let silent = tokio::spawn({
+        tokio::spawn({
             let host = host.clone();
             async move {
                 tokio::time::sleep(Duration::from_secs(50)).await;
                 *host.stall.lock().unwrap() = Some("hold-list");
-                while host.stall.lock().unwrap().is_some() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                started.elapsed()
             }
         });
         let ended = reconnect_ends(&row, host.clone(), Duration::from_secs(180)).await;
         let ended = ended.expect("the new minute ends too");
-        // The greeting gives up 10 seconds after the silent list was asked for.
-        let given_up = silent.await.unwrap() + Duration::from_secs(10);
-        let minute = ended.checked_sub(given_up).expect("after the silence");
+        let asks = host.asks.lock().unwrap();
+        let mut after = asks.iter().skip_while(|(_, silent)| !silent);
+        assert!(
+            after.next().is_some(),
+            "it ended before the silence: {ended:?}"
+        );
+        // The host answers it at once, so it is also when the reply came.
+        let (fresh, _) = after.next().expect("a list after the silent one");
+        let minute = (started + ended).duration_since(*fresh);
         assert!(minute >= Duration::from_secs(60), "{minute:?}");
     }
 
