@@ -465,6 +465,9 @@ struct Run {
     link: Saved,
 }
 
+/// Held messages, and the worker whose next run takes them.
+type HeldFor = (LaunchToken, Vec<String>);
+
 /// How a link write ended.
 type Saved = oneshot::Receiver<Result<(), StateError>>;
 
@@ -1330,7 +1333,7 @@ impl AgentCalls {
         session: SessionId,
         code: Option<u32>,
         output: Option<String>,
-    ) -> (Option<Arc<Debt>>, Option<(LaunchToken, Vec<String>)>) {
+    ) -> (Option<Arc<Debt>>, Option<HeldFor>) {
         let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
             return (None, None);
         };

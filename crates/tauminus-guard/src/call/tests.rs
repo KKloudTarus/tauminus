@@ -343,7 +343,8 @@ fn the_guide_is_the_design_text_byte_for_byte() {
     use sha2::{Digest as _, Sha256};
     assert_eq!(GUIDE.len(), 4_001);
     let digest = Sha256::digest(GUIDE);
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = |hex, byte| format!("{hex}{byte:02x}");
+    let digest = digest.iter().fold(String::new(), hex);
     assert_eq!(
         digest,
         "fe3c5249e0a84bd8a5d1ac85fd4421d18f9e42bb0ef138b280992bf054867980"
