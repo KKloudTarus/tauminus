@@ -37,14 +37,19 @@ pub fn parse(text: &str) -> Result<Limits, LimitsError> {
         })
 }
 
-/// Whether `text` holds no value: only blank lines, comments and `---`.
+/// Whether `text` holds no value: only blank lines, comments and one `---`.
 fn is_empty(text: &str) -> bool {
+    // A second `---` starts another document, and an indented one is a value.
+    let mut started = false;
     text.trim_start_matches('\u{feff}').lines().all(|line| {
-        let line = line.trim();
         let line = match line.strip_prefix("---") {
-            Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => rest.trim_start(),
+            Some(rest) if !started && (rest.is_empty() || rest.starts_with([' ', '\t'])) => {
+                started = true;
+                rest
+            }
             _ => line,
         };
+        let line = line.trim_start();
         line.is_empty() || line.starts_with('#')
     })
 }
@@ -159,6 +164,7 @@ mod tests {
             "\u{feff}# no\n",
             "{}",
             "---\n",
+            "# x\n--- # y\n\n",
         ] {
             assert_eq!(parse(text), Ok(defaults), "{text:?}");
         }
@@ -202,6 +208,7 @@ mod tests {
             ("~\n", 1, "mapping"),
             ("null\n", 1, "mapping"),
             ("# x\n--- ~\n", 2, "mapping"),
+            ("  ---\n", 1, "mapping"),
             ("max_depth: !!str 2\n", 1, "max_depth"),
             ("max_children: !!str 3\n", 1, "max_children"),
         ] {
@@ -211,5 +218,6 @@ mod tests {
         }
         assert!(parse("max_depth: [").is_err());
         assert!(parse("max_depth: 1\n---\nmax_depth: 2\n").is_err());
+        assert!(parse("---\n---\n").is_err());
     }
 }
