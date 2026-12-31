@@ -657,7 +657,28 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
 A program in a Homebrew keg or cask is its product when the catalog names
 that formula or cask, the prefix is one Homebrew uses and the file is the
 product's command (`agent_inventory::homebrew_program`): the inventory's
-rule, read for a running program on macOS and Linux alike.
+rule, read for a running program on macOS and Linux alike. It holds for a
+script of that name that Python runs too, as the `aider` and `hermes-agent`
+formulas have in their kegs. The command of the `cursor-cli` cask is a shell
+script that execs the Node beside it, so Cursor CLI is told by that Node and the
+script it runs, each at its own path in the cask
+(`agent_inventory::homebrew_file`). Before the script operand, only the
+launcher's valueless `--disable-sigusr1` and `--use-system-ca` switches are
+accepted. Evaluation, report options and `--check` are rejected by this
+recognition rule, even with the cask's own Node. This restriction is local
+to the Homebrew launcher.
+
+The inventory checks each Homebrew target against the product's commands or
+catalog entry points before confirming it or grouping it by package. A link
+to `litellm`, `hermes-acp` or the cask's Node stays unconfirmed, including
+beside a real command. Cursor's `agent` and `cursor-agent` links to the same
+launcher remain one install. A version folder must be a nonempty component
+other than `.` or `..`.
+
+Hermes's formula used separate numbering through `0.22.4_1`, measured on
+2026-12-28. Homebrew switched to upstream `1.1.2` with `version_scheme 1` on
+2026-12-29. Inventory still leaves the product version unknown for this
+formula so old `0.22.4` kegs are not reported as Hermes product versions.
 
 Installed another way than with Homebrew, the same products are found on macOS as
 on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
@@ -670,9 +691,8 @@ release's `index.js` on the Node beside it, and Linux does not tell the program
 of its process.
 
 Not found on macOS: Pi, which retitles itself, and Oh My Pi's npm package, which
-runs under Bun, both as on Linux; and three from Homebrew, which run a script in
-their keg or cask with an interpreter: the `cursor-cli` cask and the `aider` and
-`hermes-agent` formulas. None of the three was measured.
+runs under Bun, both as on Linux. The `aider` and `hermes-agent` formulas and the
+`cursor-cli` cask were measured on macOS alone, not with Homebrew on Linux.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with

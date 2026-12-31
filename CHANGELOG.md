@@ -57,8 +57,7 @@ and this project adheres to
 - An agent CLI typed into a local terminal on macOS now gets a row in the agent
   list, as on Windows and Linux, and it goes when the CLI ends. One that first
   asks for a sign-in or a setup has no row until it is past that, at most the
-  mark on its tab. Pi, Oh My Pi from npm and Hermes from Homebrew lose the mark
-  their tab had by name
+  mark on its tab. Pi and Oh My Pi from npm lose the mark their tab had by name
   ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052),
   [#1175](https://github.com/KKloudTarus/tauminus/issues/1175)).
 
@@ -132,6 +131,11 @@ and this project adheres to
   detailed log names the environment a terminal starts with but no longer
   holds its values
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
+- Homebrew inventory scans keep links to package helpers unconfirmed, even
+  beside a real agent command. Cursor CLI detection accepts only its launcher's
+  supported Node switches before the script, so inline evaluation, report
+  filenames and syntax checks do not create a Cursor badge or row.
+
 - A host session whose folder confirmation was lost during a restart stops
   retrying after repeated complete but inconclusive lists spanning a minute.
   A closed tab offers its warning after the next start; a tab that reconnects

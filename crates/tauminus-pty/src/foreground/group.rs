@@ -34,8 +34,8 @@
 //! product's native binary, or the command in the product's own Homebrew
 //! folder, or Node runs a catalog script that is the session, or the process
 //! shows what the product's slot names ([`ProcessEvidence`], #1130): a file
-//! of its own it keeps open, or the script or launcher its Python runs. A
-//! one-shot
+//! of its own it keeps open, the script or launcher its Python runs, or the
+//! script Node runs in its Homebrew folder. A one-shot
 //! invocation is another process. Exactly one agent, with every other
 //! member running below it (its tools) or a wrapper it runs below (a shell
 //! script, Node starting Codex), is a [`ForegroundRead::Candidate`]. Any
@@ -65,7 +65,7 @@ use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
     ProbeRoot, ProcessIdentity, ReadFailure, Unavailable,
 };
-use tauminus_domain::agent_inventory::homebrew_program;
+use tauminus_domain::agent_inventory::{homebrew_file, homebrew_program};
 use tauminus_domain::agent_product::evidence::{self, ProcessEvidence};
 use tauminus_domain::agent_product::{AgentProduct, EntryKind, EntryPoint, by_entry_point};
 
@@ -540,10 +540,25 @@ fn identify(
             let mut arguments = arguments()?;
             let after = arguments.get_mut(1..).unwrap_or_default();
             // The script is the first argument that is not an option.
-            if let Some(script) = after.iter_mut().find(|a| !a.starts_with('-'))
-                && let Some(real) = resolve(script)
+            if let Some(at) = after.iter().position(|a| !a.starts_with('-'))
+                && let Some(real) = resolve(&after[at])
             {
-                *script = real;
+                // Cursor's Homebrew launcher passes only these valueless Node
+                // switches. Anything else could consume this path as data or
+                // select evaluation or syntax checking instead of running it.
+                let launcher_switches = after[..at].iter().all(|argument| {
+                    matches!(argument.as_str(), "--disable-sigusr1" | "--use-system-ca")
+                });
+                let own = processes().find(|(product, evidence)| {
+                    launcher_switches
+                        && matches!(evidence, ProcessEvidence::HomebrewScript { node, script }
+                            if homebrew_file(*product, executable, node)
+                                && homebrew_file(*product, &real, script))
+                });
+                if let Some((product, _)) = own {
+                    return Ok(agent(product, &after[at + 1..]));
+                }
+                after[at] = real;
             }
             match node(after) {
                 // A product that retitles itself shows only its title in
@@ -571,21 +586,26 @@ fn python_run(
                 matches!(evidence, ProcessEvidence::PythonInline { interpreter, line }
                     if lies_at(executable, interpreter) && code.lines().any(|l| l == *line))
             });
-            (found, after)
+            (found.map(|(product, _)| product), after)
         }
         [script, after @ ..] if !script.starts_with('-') => {
             let Some(real) = resolve(script) else {
                 return Kind::Other;
             };
-            let found = processes().find(|(_, evidence)| {
-                matches!(evidence, ProcessEvidence::PythonScript(scripts)
-                    if scripts.iter().any(|own| lies_at(&real, own)))
+            // A formula's command may be a console script in its keg.
+            let brewed = observed(homebrew_program(&real).into_iter());
+            let found = brewed.map(|(product, _)| product).or_else(|| {
+                processes().find_map(|(product, evidence)| {
+                    matches!(evidence, ProcessEvidence::PythonScript(scripts)
+                        if scripts.iter().any(|own| lies_at(&real, own)))
+                    .then_some(product)
+                })
             });
             (found, after)
         }
         _ => return Kind::Other,
     };
-    found.map_or(Kind::Other, |(product, _)| agent(product, after))
+    found.map_or(Kind::Other, |product| agent(product, after))
 }
 
 /// The observed products whose slot says what their Linux process shows.

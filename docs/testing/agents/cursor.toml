@@ -38,3 +38,12 @@ source = "install script, ~/.local/share/cursor-agent"
 inventory = { outcome = "unsupported", detail = "found, but only its name speaks for it, so the check says inconclusive, with version and source unknown: ~/.local/bin/cursor-agent, a link to ~/.local/share/cursor-agent/versions/<release>/cursor-agent; the host check's own script, run on macOS without the desktop app (the_installed_agent_clis, 2026-12-27)" }
 presence = { outcome = "blocked", detail = "the macOS adapter names it in every start by the script its own Node runs, ~/.local/share/cursor-agent/versions/<release>/index.js, but its start screen (Press any key to log in) turns on no terminal mode, so the passive observer showed no row: 10 of 10 typed starts got the badge, and none of 10 behind a 2.5 s sleep; a row needs its own screen, which was not reached without setting it up; no wrong row, and --help, --version and echo gave none; the observer lab (#1046), 2026-12-27, 5 starts each with builds and tests running on the machine, no prompt sent" }
 activity = { outcome = "blocked", detail = "not measured: no row, and no prompt sent" }
+
+[[run]]
+os = "macOS 26.5.2, Apple silicon"
+date = "2026-12-28"
+version = "2026.12.23-045d656"
+source = "Homebrew cask cursor-cli"
+inventory = { outcome = "pass", detail = "confirmed by its cask folder; source Homebrew cask cursor-cli, version 2026.12.23-045d656 from the folder's name; the host check's own script, run on macOS without the desktop app (the_installed_agent_clis, 2026-12-28)" }
+presence = { outcome = "blocked", detail = "the macOS adapter names it in every start by the script the cask's own Node runs, Caskroom/cursor-cli/<release>/dist-package/index.js, but its start screen (Press any key to log in) turns on no terminal mode, so the passive observer showed no row: 10 of 10 typed starts got the badge, and none of 10 behind a 2.5 s sleep; a row needs its own screen, which was not reached without setting it up; no wrong row, and --help, --version and echo gave none; the observer lab (#1046), 2026-12-28, with shell integration on and off, 5 starts each, no prompt sent" }
+activity = { outcome = "blocked", detail = "not measured: no row, and no prompt sent" }

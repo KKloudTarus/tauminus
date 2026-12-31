@@ -198,6 +198,14 @@ pub enum ProcessEvidence {
         interpreter: &'static str,
         line: &'static str,
     },
+    /// The Node shipped in the product's own Homebrew cask or keg running a
+    /// script of it, both as paths below its version folder. The command there
+    /// is a shell script that starts it, so neither holds the command's name.
+    /// Another Node with that path among its arguments may run something else.
+    HomebrewScript {
+        node: &'static str,
+        script: &'static str,
+    },
 }
 
 /// What Node is when it runs one of the product's scripts.
