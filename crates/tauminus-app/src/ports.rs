@@ -650,7 +650,8 @@ pub enum TerminalEvent {
     Exited {
         code: Option<u32>,
         /// The signal that ended the program, where the stream knows its
-        /// number (a held session's holder says it). `None` says nothing.
+        /// number (a held session's holder says it, and Linux for a direct
+        /// terminal). `None` says nothing.
         signal: Option<i32>,
     },
     /// The stream ended with no exit report from the remote side: this side closed the

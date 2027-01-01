@@ -710,8 +710,18 @@ mod unix {
         );
 
         handle.terminator.kill();
-        let (_, code) = collect_until_exit(&mut handle.events).await;
-        assert_eq!(code, None, "killed by a signal");
+        loop {
+            match handle.events.recv().await.unwrap() {
+                TerminalEvent::Exited { code, signal } => {
+                    assert_eq!(code, None, "killed by a signal");
+                    // An agent that died is told by it.
+                    assert_eq!(signal, cfg!(target_os = "linux").then_some(9));
+                    break;
+                }
+                TerminalEvent::Output(_) => {}
+                other => panic!("unexpected PTY event: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

@@ -36,19 +36,18 @@ impl ProcessGuard {
 }
 
 /// Blocks until the shell exits, reaps it under the guard, and returns its
-/// exit code. `None` means the shell was killed by a signal or its status
-/// could not be read.
+/// exit code. `None` means the shell was killed by a signal, which comes
+/// second where its number is known, or its status could not be read.
 pub(crate) fn wait_for_exit(
     mut child: Box<dyn Child + Send + Sync>,
     guard: &ProcessGuard,
-) -> Option<u32> {
-    let status = reap(&mut child, guard);
-    match status {
-        Ok(status) if status.signal().is_none() => Some(status.exit_code()),
-        Ok(_) => None,
+) -> (Option<u32>, Option<i32>) {
+    match reap(&mut child, guard) {
+        Ok((status, _)) if status.signal().is_none() => (Some(status.exit_code()), None),
+        Ok((_, signal)) => (None, signal),
         Err(e) => {
             warn!(error = %e, "failed to collect shell exit status");
-            None
+            (None, None)
         }
     }
 }
@@ -59,16 +58,21 @@ pub(crate) fn wait_for_exit(
 fn reap(
     child: &mut Box<dyn Child + Send + Sync>,
     guard: &ProcessGuard,
-) -> std::io::Result<ExitStatus> {
-    use nix::sys::wait::{Id, WaitPidFlag, waitid};
+) -> std::io::Result<(ExitStatus, Option<i32>)> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
     use nix::unistd::Pid;
 
+    let mut killed = None;
     if let Some(pid) = child.process_id().and_then(|pid| i32::try_from(pid).ok()) {
         loop {
             match waitid(
                 Id::Pid(Pid::from_raw(pid)),
                 WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT,
             ) {
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    killed = Some(signal as i32);
+                    break;
+                }
                 Ok(_) => break,
                 Err(nix::errno::Errno::EINTR) => {}
                 Err(e) => {
@@ -80,12 +84,13 @@ fn reap(
     }
     let mut exited = guard.lock();
     *exited = true;
-    child.wait()
+    Ok((child.wait()?, killed))
 }
 
 /// macOS and other Unix systems without `waitid` in nix: poll `try_wait`, which
 /// reaps, while holding the guard. 100 ms polling bounds exit detection
-/// latency and costs one syscall per session per 100 ms.
+/// latency and costs one syscall per session per 100 ms. It names a signal
+/// without its number.
 #[cfg(all(
     unix,
     not(any(target_os = "linux", target_os = "android", target_os = "freebsd"))
@@ -93,13 +98,13 @@ fn reap(
 fn reap(
     child: &mut Box<dyn Child + Send + Sync>,
     guard: &ProcessGuard,
-) -> std::io::Result<ExitStatus> {
+) -> std::io::Result<(ExitStatus, Option<i32>)> {
     loop {
         {
             let mut exited = guard.lock();
             if let Some(status) = child.try_wait()? {
                 *exited = true;
-                return Ok(status);
+                return Ok((status, None));
             }
         }
         #[expect(
@@ -116,10 +121,10 @@ fn reap(
 fn reap(
     child: &mut Box<dyn Child + Send + Sync>,
     guard: &ProcessGuard,
-) -> std::io::Result<ExitStatus> {
+) -> std::io::Result<(ExitStatus, Option<i32>)> {
     let status = child.wait();
     *guard.lock() = true;
-    status
+    Ok((status?, None))
 }
 
 /// Signals that end the shell.

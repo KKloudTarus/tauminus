@@ -238,9 +238,9 @@ fn spawn(
         .name("pty-waiter".into())
         .spawn(move || {
             let Ok(child) = waiting.recv() else { return };
-            let code = process::wait_for_exit(child, &waiting_guard);
+            let (code, signal) = process::wait_for_exit(child, &waiting_guard);
             let _ = reader_done_rx.recv_timeout(EXIT_DRAIN);
-            let _ = events_tx.blocking_send(TerminalEvent::Exited { code, signal: None });
+            let _ = events_tx.blocking_send(TerminalEvent::Exited { code, signal });
         })?;
 
     let child = pair.slave.spawn_command(command).map_err(|error| {
