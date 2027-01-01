@@ -326,7 +326,8 @@ struct Pane {
     cli: Option<CliId>,
     /// A report or possible suspension invalidated the screen reader.
     reread: bool,
-    /// Until when a `clear` keeps the screen unread ([`CLEAR_READ_MS`]).
+    /// Until when the screen stays unread: after a `clear`
+    /// ([`CLEAR_READ_MS`]) or a reader that lost output.
     unread: Option<u64>,
     /// The command the bound run is in: the records' when the latest read
     /// that found it was issued. It takes the changes of no other.
@@ -995,8 +996,8 @@ impl RunTracker {
         }
     }
 
-    /// When the next wait after a `clear` is over: a followed run ends, or a
-    /// bound run's screen may be read.
+    /// When the next wait is over: a followed run ends after its `clear`, or
+    /// a bound run's screen may be read again.
     pub fn next_end(&self) -> Option<u64> {
         self.followed
             .values()
@@ -1377,10 +1378,17 @@ impl RunTracker {
             .map(|(process, _)| (pane.generation, process, pane.found))
     }
 
+    /// Keeps the screen of `session` unread until `until`.
+    pub fn rest(&mut self, session: SessionId, until: u64) {
+        if let Some(pane) = self.panes.get_mut(&session) {
+            pane.unread = pane.unread.max(Some(until));
+        }
+    }
+
     /// The bound run whose screen is to be read, and its CLI: not while its
     /// link is down, nor while its program reports itself with OSC 7501 or has
-    /// just withdrawn its report, nor while it is stale behind a prompt of the
-    /// shell, until a read finds it in front again.
+    /// just withdrawn its report, nor just after a reader lost output, nor
+    /// while it is stale behind a prompt of the shell, until a read finds it in front again.
     pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
         let pane = self.panes.get(&session)?;
         let cli = pane.cli.as_ref()?;
@@ -1479,6 +1487,13 @@ impl RunTracker {
         pane.in_flight = None;
         let mut actions = Vec::new();
         let suspended = matches!(read, ForegroundRead::Unavailable(Unavailable::Suspended));
+        // The shell is in front of the job it stopped: a badge names it no more.
+        if suspended
+            && pane.badge.take().is_some()
+            && let Err(rejected) = batch.recognize(session, pane.generation, None)
+        {
+            return self.lost(session, rejected);
+        }
         match read {
             ForegroundRead::NoForeground => {
                 if let Some(status) = &pane.status {

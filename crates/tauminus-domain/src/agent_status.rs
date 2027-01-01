@@ -69,7 +69,8 @@
 //!    reports never end it. Lost screen output is the exception: the prompt
 //!    it may have shown is unknown until the screen is read again, so only a
 //!    screen report or a checked redraw ([`AgentState::screen_redrawn`]) ends
-//!    that mark.
+//!    that mark, or [`AgentState::forget_screen`] once a hand-typed agent
+//!    reports itself and its screen is read no more.
 //!
 //! 8. A permission prompt the screen shows cannot be hidden from the terminal
 //!    stream. OSC 7501 reaches the app through the pane's own output, so any
@@ -845,6 +846,7 @@ impl AgentState {
     /// A gap in the screen source is lost output: the next screen report or
     /// [`Self::screen_redrawn`] ends it, and no other source does, since a
     /// report from one cannot say that a prompt the lost output drew is gone.
+    /// [`Self::forget_screen`] drops it with the rest of the screen.
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
         if !self.is_stale() {
@@ -902,6 +904,7 @@ impl AgentState {
     #[must_use]
     pub const fn forget_screen(mut self) -> Self {
         self.clear_screen_block();
+        self.screen_lost = false;
         self.live &= !Source::Screen.bit();
         self
     }

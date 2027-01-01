@@ -509,8 +509,9 @@ or Mosh.
 
 **Known limit.** Without a readable process, any program that prints a valid
 report can create a row, such as a file printed with `cat`. It can add a wrong
-row and one notice for each cooldown. It opens no gate, sends nothing and
-starts nothing. The wrong row goes at the next prompt when shell integration
+row and one notice for each cooldown, and hold back or let through automatic
+input in that pane (ADR 0038). It sends nothing and starts nothing, and it opens
+no gate of an agent Tauminus started. The wrong row goes at the next prompt when shell integration
 is on, otherwise when the pane closes.
 
 ### Evidence slots

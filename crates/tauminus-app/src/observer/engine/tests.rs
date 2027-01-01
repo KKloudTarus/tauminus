@@ -2437,13 +2437,10 @@ fn a_badge_whose_reads_fail_stops_reading_after_the_retries() {
     sim.run(2900);
     assert_eq!(sim.badge(1).as_deref(), Some("claude-code"));
     sim.run(12_000);
+    assert_eq!(sim.badge(1), None, "stopped behind the shell's prompt");
     let reads = sim.reads.len();
     sim.run(30_000);
-    assert_eq!(
-        sim.reads.len(),
-        reads,
-        "an idle pane with a badge was polled"
-    );
+    assert_eq!(sim.reads.len(), reads, "an idle pane was polled");
 }
 
 /// A badge names the product in front: another one on a recheck takes it

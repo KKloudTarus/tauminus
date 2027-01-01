@@ -76,7 +76,10 @@ use tauminus_domain::agent_status::{
     AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
 };
 use tauminus_domain::notify_gate::{Notice, result_notice};
-use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey, TerminalSize};
+use tauminus_domain::osc_status::StatusState;
+use tauminus_domain::{
+    AgentRef, HostRef, ProjectId, SessionId, SessionKey, SessionKind, TerminalSize,
+};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -982,9 +985,9 @@ impl AgentSessions {
     }
 
     /// Reserves capacity without holding the record lock, then validates and
-    /// enqueues before any other evidence or confirmation can intervene. The
-    /// write is decided once more where its transport takes the first byte,
-    /// under the record lock: it goes out only if the transport takes it at
+    /// enqueues before any other evidence of its record or confirmation can
+    /// intervene. The write is decided once more where its transport takes the
+    /// first byte, under the record lock: it goes out only if the transport takes it at
     /// once, within [`HANDOFF`], the agent still allows it and its `guards`
     /// still hold. Otherwise it is refused, as busy when only the transport
     /// or the time stood in the way, and nothing of it is sent.
@@ -1188,10 +1191,7 @@ impl AgentSessions {
             } else {
                 // An agent the user typed has no record, and no confirmation
                 // to offer: its question is answered in its pane.
-                self.observed
-                    .get()
-                    .map_or(Ok(()), |hub| hub.gate_input(id))
-                    .map_err(hard)
+                self.gate_observed(id, meta.kind).map_err(hard)
             };
         };
         let record = &book.records[&key];
@@ -1258,6 +1258,21 @@ impl AgentSessions {
             },
             Some(offer),
         ))
+    }
+
+    /// A question the pane's own reports show counts before, or without, a
+    /// run: the program may have just started, or run inside a hand-typed
+    /// `ssh` or `wsl` where no process can be read. Other kinds of session
+    /// answer no status query, and nothing ends what a program printed there.
+    fn gate_observed(&self, id: SessionId, kind: SessionKind) -> Result<(), Refusal> {
+        if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
+            let status = self.sessions.status(id).map_err(|_| Refusal::Gone)?;
+            let shown = status.records().effective();
+            if matches!(shown, Some(StatusState::Blocked(_))) {
+                return Err(Refusal::NeedsInput);
+            }
+        }
+        self.observed.get().map_or(Ok(()), |hub| hub.gate_input(id))
     }
 
     /// Checks each target of an unattended send against its current stream.

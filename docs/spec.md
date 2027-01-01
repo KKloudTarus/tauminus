@@ -223,8 +223,9 @@ Sources, which hold the status as the rules after them say:
   SSH, never over Telnet, serial or Mosh. A `clear` makes the status Unknown,
   and the row goes 3 s later unless a report follows, or at the next prompt
   with shell integration. Any program that prints a valid report can make such
-  a row and one notification for each cooldown; a report opens no gate, sends
-  nothing and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
+  a row and one notification for each cooldown, and hold back or let through
+  automatic input in that pane; it sends nothing and starts nothing
+  ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
@@ -1234,7 +1235,8 @@ What a session survives (the expected defaults):
   sign-in prompt, input including interrupts stays local. A destination at
   such a prompt is skipped, and the app reports the skipped input.
 - Snippets and broadcast skip agent sessions in **Needs input** and report the
-  skipped sessions, unless the user confirms that session separately.
+  skipped sessions, unless the user confirms that session separately. An agent
+  typed by hand has no such confirmation: answer it in its pane.
 
 ## 16 History, logs, recording
 

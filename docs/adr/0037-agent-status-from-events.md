@@ -589,7 +589,7 @@ as Claude Code does, shows no OSC 7501 status there.
    input is kept for Explain status and moves nothing. A hook's turn end,
    cancel and session end still act. This holds on every platform.
 2. A prompt the screen shows wins over OSC 7501 and over a live hook, so a
-   printed report cannot open the send gate.
+   printed report cannot open the send gate over a prompt the rules know.
 3. Send text stays refused while the last hook said Needs input, until a later
    hook or an OSC 7501 `working` received after it, also one that only repeats
    what the records show. It also stays refused while OSC 7501 said `blocked`

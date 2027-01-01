@@ -766,6 +766,10 @@ async fn a_question_of_an_agent_typed_by_hand_takes_no_automatic_input() {
         refused.skip.refusal
     };
     assert!(world.agents.gate_input(id, None).is_ok(), "a plain shell");
+    let badge = |cli| producer.hub.batch(|batch| batch.recognize(id, run, cli));
+    badge(Some(crate::ports::CliId::new("claude-code").unwrap())).unwrap();
+    assert_eq!(refusal(), Refusal::Unknown, "in front, and no run yet");
+    badge(None).unwrap();
     producer
         .hub
         .batch(|batch| batch.report(id, run, identity(9), status("claude-code")))
@@ -821,8 +825,41 @@ async fn a_question_of_an_agent_typed_by_hand_takes_no_automatic_input() {
         .batch(|batch| batch.mark_stale(id, run))
         .unwrap();
     assert_eq!(refusal(), Refusal::NeedsInput);
-    says(4, StatusState::Idle);
-    assert!(world.agents.gate_input(id, None).is_ok());
+    says(4, StatusState::Clear);
+    assert!(
+        world.agents.gate_input(id, None).is_ok(),
+        "stopped, unknown"
+    );
+}
+
+/// Claude Code inside a hand-typed `ssh` or `wsl`: no process to read and so
+/// no run, but its report is in the pane.
+#[tokio::test]
+async fn a_question_reported_with_no_run_takes_no_automatic_input() {
+    let world = world();
+    let (id, keep, _input) = gate_stream_with_input(&world, false);
+    for (report, refusal) in [
+        ("blocked:permission", Some(Refusal::NeedsInput)),
+        ("working", None),
+    ] {
+        let output = format!("\x1b]7501;state={report}:app=claude-code\x07");
+        keep.send(TerminalEvent::Output(output.into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while world
+                .agents
+                .gate_input(id, None)
+                .err()
+                .map(|refused| refused.skip.refusal)
+                != refusal
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{report}"));
+    }
 }
 
 #[tokio::test]
