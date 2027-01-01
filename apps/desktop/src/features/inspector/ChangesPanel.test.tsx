@@ -538,7 +538,9 @@ it("follows the focused file across chunks on refresh without stealing focus", a
   await setup(git);
   const file = item("file-022");
   await expect.element(file).toBeVisible();
-  file.element().focus();
+  // Selected as a person does it: a selected row is drawn in any chunk, also one not seen nearby yet.
+  await file.click();
+  expect(file.element().matches(":focus")).toBe(true);
   readStatus.mockResolvedValue({
     ...status,
     entries: [{ ...status.entries[0]!, path: "a" }, ...status.entries],

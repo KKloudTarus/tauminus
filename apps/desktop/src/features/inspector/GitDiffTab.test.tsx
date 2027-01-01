@@ -786,12 +786,13 @@ it.each(
       : [" mode 100644", "new mode 100755"];
     expectedPatch = patch.slice(0, patch.lastIndexOf("last selected line") + 4);
   }
-  await new Promise<void>((resolve) =>
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-  );
-  expect([...panel.querySelectorAll(".cm-line")].some((el) => el.textContent === rows[120])).toBe(
-    false,
-  );
+  // The last hunk draws its only line also out of view, and the patch grows once the editor has
+  // measured its rows. Stay at the end until the rows between are really gone.
+  await vi.waitFor(() => {
+    panel.scrollTop = panel.scrollHeight;
+    const drawn = [...panel.querySelectorAll(".cm-line")].map((el) => el.textContent);
+    expect(drawn).not.toContain(rows[120]);
+  });
   await userEvent.keyboard("{ControlOrMeta>}c{/ControlOrMeta}");
   const paste = view.getByRole("textbox", { name: "Paste target" });
   await paste.click();
