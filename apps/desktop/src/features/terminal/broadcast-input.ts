@@ -357,7 +357,7 @@ export class BroadcastInput {
             epoch: source.inputEpoch,
             seen: route.sourceSeen ?? null,
           });
-        const valid = () =>
+        const allowed = () =>
           source !== undefined &&
           sourceSession !== undefined &&
           this.#authRevision.get(source) === sourceRevision &&
@@ -370,8 +370,12 @@ export class BroadcastInput {
           !this.secretLatched(from) &&
           !source?.atSecretPrompt &&
           !this.secretLatched(pane) &&
-          (interrupt || (this.takesKeys(controller) && !this.#missesLine(pane, current))) &&
+          (interrupt || this.takesKeys(controller)) &&
           (!route.acceptance || this.#acceptTarget(pane, false));
+        const valid = () =>
+          !interrupt && this.#missesLine(pane, current)
+            ? "It missed a part of this line"
+            : allowed();
         if (interrupt)
           void this.automaticInput
             .interrupt(

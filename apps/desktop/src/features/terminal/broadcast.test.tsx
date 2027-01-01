@@ -104,7 +104,7 @@ async function heldSplit() {
 /** Panes broadcasting to each other, whose agents ask when told to. */
 async function gatedSplit(count = 2) {
   let asking: readonly (string | undefined)[] = [];
-  const app = shell(undefined, deaf, (session) =>
+  const app = shell(undefined, deaf, async (session) =>
     asking.includes(session)
       ? { kind: "skipped", reason: "the agent is waiting", confirmation: null, busy: false }
       : { kind: "allowed" },
@@ -161,8 +161,14 @@ describe("Workbench broadcast", () => {
   });
 
   it("sends a peer that refused a key nothing more of that line", async () => {
-    const { sent, key } = await gatedSplit();
-    await key("cd /srv ", [1]);
+    const { app, one, sent, key } = await gatedSplit();
+    // Keys typed before the first refusal comes back are refused for what they are.
+    const first = key("cd", [1]);
+    one.terminal.input(" ");
+    one.terminal.input("/srv ");
+    await first;
+    const reasons = app.terminalInput.automaticInput.getSnapshot().map(({ reason }) => reason);
+    expect(reasons).toEqual(["the agent is waiting", "It missed a part of this line"]);
     // Ctrl+D ends no line that holds text.
     await key("\u0004");
     await key("&& rm -rf old");

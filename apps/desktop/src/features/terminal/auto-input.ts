@@ -70,6 +70,9 @@ type SendMode =
       beforeWrite: (() => string | undefined) | undefined;
     };
 
+/** Whether a write may still go out, or the reason it may not. */
+type Valid = () => boolean | string;
+
 export const AUTHENTICATION_PROMPT = "Authentication prompt";
 
 /**
@@ -176,7 +179,7 @@ export class AutomaticInput {
     controller: Target,
     action: string,
     deliver: () => void,
-    valid = () => true,
+    valid: Valid = () => true,
     guards: readonly AgentInputGuardView[] = [],
     report?: (entry: SendReport) => void,
   ): Promise<boolean> {
@@ -205,7 +208,7 @@ export class AutomaticInput {
     controller: Target,
     action: string,
     deliver: () => void,
-    valid = () => true,
+    valid: Valid = () => true,
     confirmable = false,
     reportSent = false,
     priority = false,
@@ -220,7 +223,10 @@ export class AutomaticInput {
       controller,
       action,
       deliver,
-      () => (valid() ? undefined : "Session unavailable"),
+      () => {
+        const ok = valid();
+        return ok === true ? undefined : ok || "Session unavailable";
+      },
       guards,
       { kind: "automatic", confirmable, reportSent, priority, afterSource, report, beforeWrite },
     ).then((outcome) => outcome.ok);
