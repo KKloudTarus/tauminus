@@ -69,7 +69,7 @@ rustls-platform-verifier = "0.7.1"
 memchr = { version = "=2.8.4", default-features = false, features = ["std"] }
 # Zmodem, sans I/O, in the domain: the protocol of `sz`, for receiving
 # files a host sends. MIT OR Apache-2.0; no_std, heapless.
-zmodem2 = "=0.7.3"
+zmodem2 = "=0.8.0"
 # Highlight and trigger patterns: linear-time matching, so output a host
 # sends cannot make a pattern backtrack.
 regex = "1.13.1"
