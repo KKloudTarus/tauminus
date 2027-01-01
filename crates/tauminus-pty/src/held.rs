@@ -449,6 +449,23 @@ enum Unheld {
     Plain(String),
 }
 
+#[cfg(windows)]
+fn store_powershell(program: &str) -> bool {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let aliases = Path::new(&local).join(r"Microsoft\WindowsApps");
+    let path = program.replace('/', "\\");
+    ["pwsh.exe", r"Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe"]
+        .iter()
+        .any(|name| {
+            aliases
+                .join(name)
+                .as_os_str()
+                .eq_ignore_ascii_case(OsStr::new(&path))
+        })
+}
+
 /// What the app says when the holder could not start `command` in
 /// `folder`, the folder it was given.
 fn started(failure: StartFailure, command: &CommandBuilder, folder: &Path) -> Unheld {
@@ -458,6 +475,11 @@ fn started(failure: StartFailure, command: &CommandBuilder, folder: &Path) -> Un
     );
     let kind = match failure {
         StartFailure::NotFound => io::ErrorKind::NotFound,
+        // Windows can deny the holder a Store PowerShell alias before the shell runs.
+        #[cfg(windows)]
+        StartFailure::PermissionDenied if store_powershell(&program) => {
+            return Unheld::Plain("the holder could not start Store PowerShell".into());
+        }
         StartFailure::PermissionDenied => io::ErrorKind::PermissionDenied,
         StartFailure::Folder => {
             // The same error the folder gives now, if it still does. One on
@@ -1528,6 +1550,36 @@ esac"#
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn only_a_denied_store_powershell_alias_retries_directly() {
+        let cwd = Path::new(r"C:\work");
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        for (program, retry) in [
+            (r"Microsoft\WindowsApps\pwsh.exe", true),
+            (
+                "Microsoft/WindowsApps/Microsoft.PowerShell_8wekyb3d8bbwe/PWSH.EXE",
+                true,
+            ),
+            (r"PowerShell\7\pwsh.exe", false),
+            (r"Microsoft\WindowsApps\other.exe", false),
+            (r"Microsoft\WindowsApps\other\pwsh.exe", false),
+        ] {
+            let command = CommandBuilder::new(Path::new(&local).join(program));
+            assert_eq!(
+                matches!(
+                    started(StartFailure::PermissionDenied, &command, cwd),
+                    Unheld::Plain(_)
+                ),
+                retry,
+                "{program}"
+            );
+            assert!(matches!(
+                started(StartFailure::NotFound, &command, cwd),
+                Unheld::Failed(LaunchError::Spawn { .. })
+            ));
+        }
+    }
 
     /// The holder is given the program as this terminal found it, whole: a
     /// name relative to a drive, and a `PATH` folder named so, are in the
