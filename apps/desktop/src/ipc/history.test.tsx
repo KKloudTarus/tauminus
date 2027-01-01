@@ -8,7 +8,7 @@ import { render } from "vitest-browser-react";
 import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
-import { optimizeWebKitScrollback } from "@/features/terminal/webkit-scrollback.ts";
+import { optimizeScrollback } from "@/features/terminal/scrollback-optimization.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeHosts } from "./fake-hosts.ts";
 import { fakeSettings } from "./fake-settings.ts";
@@ -436,7 +436,7 @@ describe("History on session exit", () => {
         prompt,
         1000,
       );
-      if (finish === "filtered") optimizeWebKitScrollback(pane.terminal);
+      if (finish === "filtered") optimizeScrollback(pane.terminal);
       await send("check\r");
       await show("check\r\n\x1b]133;C\x07");
       const lines = Array.from({ length: 1000 + pane.terminal.rows - 2 }, (_, i) => String(i));
