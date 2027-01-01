@@ -715,7 +715,12 @@ mod unix {
                 TerminalEvent::Exited { code, signal } => {
                     assert_eq!(code, None, "killed by a signal");
                     // An agent that died is told by it.
-                    assert_eq!(signal, cfg!(target_os = "linux").then_some(9));
+                    let told = cfg!(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd"
+                    ));
+                    assert_eq!(signal, told.then_some(9));
                     break;
                 }
                 TerminalEvent::Output(_) => {}
