@@ -3275,7 +3275,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         made_now().clear();
-        Launches { _held: held }
+        Launches {
+            held: std::rc::Rc::new(held),
+        }
     }
 
     /// The (letter, share) mappings the test whose turn it is made: with
@@ -3293,7 +3295,8 @@ mod tests {
     /// not make, or that changed hands, stays.
     #[cfg(windows)]
     struct Launches {
-        _held: std::sync::MutexGuard<'static, ()>,
+        // A test can unwind another Launches while keeping the same turn.
+        held: std::rc::Rc<std::sync::MutexGuard<'static, ()>>,
     }
 
     #[cfg(windows)]
@@ -3340,40 +3343,41 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failing_test_removes_only_the_mapping_it_made() {
-        // A name for the share that only this test uses, its IPv6 loopback
-        // literal: between the failure and the checks, the tests that launch
-        // take their turns, and a launch through `127.0.0.1` would find the
-        // other letter mapped and borrow it.
-        let share = share_of(&unc(&std::env::temp_dir())).replacen(
-            r"\\localhost\",
-            r"\\0--1.ipv6-literal.net\",
-            1,
-        );
-        let letters = std::sync::Mutex::new(Vec::new());
-        let before = std::sync::Mutex::new(Vec::new());
+        const FAILURE: &str = "the test fails with both letters mapped";
+        // Keep the launcher's turn through the unwind and the checks. No later
+        // launch can borrow the foreign letter before this test checks it.
+        let turn = one_launcher();
+        let share = share_of(&unc(&std::env::temp_dir()));
+        let before = mapped();
+        let free = free_letters();
+        let (own, other) = (free[0].clone(), free[1].clone());
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _launches = one_launcher();
-            *before.lock().unwrap() = mapped();
-            let free = free_letters();
-            let (own, other) = (free[0].clone(), free[1].clone());
+            let _launches = Launches {
+                held: std::rc::Rc::clone(&turn.held),
+            };
             map(&own, &share, false);
             ps(&format!(
                 "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
             ));
-            *letters.lock().unwrap() = vec![own, other];
-            panic!("the test fails with both letters mapped");
+            std::panic::panic_any(FAILURE);
         }));
-        let _launches = one_launcher();
-        let [own, other] = <[String; 2]>::try_from(letters.lock().unwrap().clone()).unwrap();
         let after = mapped();
+        // The assertions inspect `after`, but even a broken cleanup must not
+        // leave either of this test's mappings on the computer.
+        if after.contains(&(own.clone(), share.clone())) {
+            unmap(&own, false);
+        }
         if after.contains(&(other.clone(), share.clone())) {
             unmap(&other, false);
         }
-        assert!(failed.is_err());
+        match failed {
+            Err(error) if error.downcast_ref::<&str>() == Some(&FAILURE) => {}
+            Err(error) => std::panic::resume_unwind(error),
+            Ok(()) => panic!("the fixture did not unwind"),
+        }
         assert!(!after.contains(&(own, share.clone())), "{after:?}");
         assert!(after.contains(&(other, share)), "{after:?}");
         // Nothing of the test's is left: the drives are as it found them.
-        let before = before.lock().unwrap().clone();
         assert_eq!(settled(&before), before);
     }
 
