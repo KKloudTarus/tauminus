@@ -23,7 +23,7 @@ hkdf = "0.13.0"
 # S3: SigV4 signs with HMAC-SHA256; responses list keys in XML. Both
 # already in the tree, as is the HTTP client.
 hmac = "0.13"
-quick-xml = "0.42"
+quick-xml = "0.43"
 reqwest.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
