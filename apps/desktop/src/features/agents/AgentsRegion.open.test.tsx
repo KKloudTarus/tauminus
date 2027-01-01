@@ -2052,6 +2052,8 @@ describe("opening an Agents row", () => {
         const shell = app.workspace.activeTab!.id;
         lifecycle.openAgentNotice(key);
         await waitFor(() => expect(app.workspace.activeTab?.id).not.toBe(shell));
+        // Search hosts still has the keyboard until then, and going to it would be no move.
+        await focusIn(app.workspace.activeTab!.focused);
         await settle();
         expect(lifecycle.doneClicks).toEqual([]);
         if (newer === "another tab")
@@ -4905,6 +4907,8 @@ function holdFirstAnswer(workspace: ReturnType<typeof fakeWorkspace>) {
 async function searchHostsShown() {
   await page.getByRole("button", { name: "More host actions" }).click();
   await page.getByRole("menuitem", { name: "Search hosts" }).click();
+  // The field takes the keyboard a frame later. After a click on a notice that would be a newer choice.
+  await waitFor(() => expect(document.activeElement).toBe(searchHosts().element()));
 }
 
 /** "dev" typed in Search hosts, and every host that was asked to connect. */
