@@ -24,6 +24,7 @@
 mod bundled_helper;
 #[cfg(windows)]
 mod console_host;
+pub mod endpoint;
 mod file_stamp;
 mod foreground;
 pub mod held;
@@ -32,7 +33,7 @@ pub use portable_pty::unix::child_file_limit;
 mod integration;
 mod local_fs;
 #[cfg(unix)]
-pub use bundled_helper::{installed_helper, verified_bundled_helper};
+pub use bundled_helper::{installed_command, installed_helper, verified_bundled_helper};
 #[cfg(windows)]
 pub use console_host::use_shipped_console_host;
 mod local_host;
@@ -61,6 +62,7 @@ use tauminus_app::ports::{
     Foreground, ForegroundProbe, InputDelivery, LaunchError, ProbeRoot, PtyLauncher, TerminalEvent,
     TerminalInput, TerminalStream, Terminator,
 };
+use tauminus_domain::agent_call_wire::{ENDPOINT_VARIABLE, HELPER_VARIABLE, SESSION_VARIABLE};
 use tauminus_domain::{LocalShell, TerminalSize};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -807,6 +809,11 @@ fn system_cmd() -> io::Result<std::path::PathBuf> {
 }
 
 fn remove_launcher_environment(command: &mut CommandBuilder) {
+    // An app that was started in a terminal of Tauminus has that terminal's
+    // names, which are not the new one's (#1187).
+    for name in [SESSION_VARIABLE, ENDPOINT_VARIABLE, HELPER_VARIABLE] {
+        command.env_remove(name);
+    }
     if command.get_env("APPIMAGE").is_some() {
         for name in APPIMAGE_VARIABLES {
             command.env_remove(name);

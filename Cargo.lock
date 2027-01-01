@@ -5521,6 +5521,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yaml_serde",
  "zeroize",
  "zmodem2",
 ]
@@ -5676,7 +5677,7 @@ dependencies = [
 
 [[package]]
 name = "tauminus-guard"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "avt",
  "embed-resource",
@@ -5759,6 +5760,7 @@ version = "0.1.0"
 dependencies = [
  "filedescriptor",
  "getrandom 0.4.4",
+ "log",
  "memmap2",
  "nix 0.28.0",
  "portable-pty",

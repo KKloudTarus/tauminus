@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- The `tauminus` command for agents. Install it on your `PATH` in **Settings →
+  Agents & sessions → Command line**; every terminal on this computer is told how
+  to reach Tauminus with it. Tauminus does not answer agent calls yet, so only
+  `tauminus guide` works. A `tauminus` file, or a link to anything else,
+  where Install would put its own is refused and never replaced, and Remove
+  leaves a link you made yourself
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Windows New tab offers installed user WSL distributions without starting
   them during discovery. Explicit WSL shells keep report-only agent tracking
   when reattached after an app restart.
@@ -103,9 +110,11 @@ and this project adheres to
   - Tauminus no longer finds, attaches to, creates or installs tmux or Herdr
     sessions. An SSH terminal or remote agent on a host without the guard helper
     now ends with its connection.
-  - Agents can no longer create worktrees or start workers. Task worktrees you
-    create stay. The guard helper no longer has the modes for this, nor for
-    supervised Codex and the status hook
+  - Agents can no longer create worktrees or start workers through these
+    integrations. On this computer the `tauminus` command will do that, once
+    Tauminus answers its calls. Task
+    worktrees you create stay. The guard helper no longer has the modes the
+    integrations used, nor those for supervised Codex and the status hook
     ([#1169](https://github.com/KKloudTarus/tauminus/issues/1169)).
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
@@ -117,6 +126,11 @@ and this project adheres to
 
 ### Fixed
 
+- On Windows, a program that fails to start no longer puts its command line,
+  which can hold a password or a token, in the log and the error, and the most
+  detailed log names the environment a terminal starts with but no longer
+  holds its values
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Homebrew inventory scans keep links to package helpers unconfirmed, even
   beside a real agent command. Cursor CLI detection accepts only its launcher's
   supported Node switches before the script, so inline evaluation, report

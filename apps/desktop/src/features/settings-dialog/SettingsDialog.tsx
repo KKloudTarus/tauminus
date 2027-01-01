@@ -17,6 +17,8 @@ import { HistoryStorage } from "./HistoryStorage.tsx";
 import { SyncSettings } from "@/features/sync/SyncSettings.tsx";
 import type { Workbench } from "@/app/workbench.ts";
 import { HookEntries } from "./HookEntries.tsx";
+import { CommandLine } from "./CommandLine.tsx";
+import type { CommandLineClient } from "@/ipc/command-line.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -148,6 +150,8 @@ interface SettingsDialogProps {
   historyShell?: Workbench | undefined;
   preflight?: PreflightClient | undefined;
   agents?: (() => Promise<AgentsClient>) | undefined;
+  /** The `tauminus` command of this computer. */
+  commandLine?: (() => Promise<CommandLineClient>) | undefined;
   /** Inventory and explicit checks for the selected host. */
   dependencies?: HostDependenciesClient | undefined;
   /** Open in Host tools, for the host in Host scope; without it the button says why it waits. */
@@ -237,6 +241,7 @@ export function SettingsDialog({
   historyShell,
   preflight,
   agents,
+  commandLine,
   dependencies,
   onOpenHostTools,
   notify,
@@ -1150,6 +1155,7 @@ export function SettingsDialog({
         )}
         {group === "agents" && !gone && (
           <>
+            {hostId === undefined && commandLine && <CommandLine client={commandLine} />}
             {host?.ssh !== false && (
               <HookEntries
                 key={hostId ?? ""}

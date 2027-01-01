@@ -5,6 +5,7 @@ import type { Workbench } from "@/app/workbench.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { useSyncExternalStore } from "react";
 
+import { commandLineClient } from "@/ipc/index.ts";
 import type { HostDependenciesClient, IdentityView } from "@/ipc/index.ts";
 import type { QuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
@@ -118,6 +119,7 @@ export function SettingsMount({
       historyShell={historyShell}
       preflight={preflight}
       agents={agents}
+      commandLine={commandLineClient}
       dependencies={dependencies}
       onOpenHostTools={onOpenHostTools}
       notify={notify}

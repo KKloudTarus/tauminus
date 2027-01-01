@@ -3,7 +3,7 @@
 
 //! The port for `state.db`: workspaces, tabs, pane trees, the device layout,
 //! device settings, session records, seen marks, the
-//! inventory cache and recents (ADR 0042).
+//! inventory cache, recents (ADR 0042) and which agent opened which.
 //!
 //! The file holds device state only and never syncs. One writer owns it: the
 //! adapter applies calls in the order they were made, so two writes to one
@@ -31,6 +31,7 @@ pub use tauminus_domain::diff_notes::{
     DiffNote as DiffNoteRecord, DiffNoteSide as DiffNoteSideRecord,
     MAX_NOTE_BYTES as MAX_DIFF_NOTE_BYTES, MAX_NOTES_PER_PROJECT as MAX_DIFF_NOTES_PER_PROJECT,
 };
+use tauminus_domain::{AgentRef, SessionId};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod contract;
@@ -72,6 +73,8 @@ pub const MAX_INVENTORY_BYTES: usize = 32 * 1024;
 pub const MAX_RECENTS_PER_KIND: usize = 50;
 /// Distinct recents kinds.
 pub const MAX_RECENT_KINDS: usize = 32;
+/// Agent links in all.
+pub const MAX_AGENT_LINKS: usize = 2_000;
 
 /// Why a state call failed.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -231,6 +234,16 @@ pub struct InventoryCacheRecord {
     pub fetched_ms: i64,
 }
 
+/// Which agent opened which (#1187): ids and the CLI's conversation
+/// reference, never anything a task, message, answer or screen held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLinkRecord {
+    /// A session id, all 32 digits.
+    pub session: String,
+    pub parent: Option<String>,
+    pub conversation: Option<String>,
+}
+
 /// One recent item of a kind (hosts, folders, commands).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentRecord {
@@ -345,6 +358,16 @@ pub trait StateStore: Send + Sync + 'static {
     fn note_seen(&self, session_id: String, seq: u64) -> BoxFuture<'_, Result<u64, StateError>>;
     fn seen(&self, session_id: String) -> BoxFuture<'_, Result<Option<u64>, StateError>>;
     fn forget_seen(&self, session_id: String) -> BoxFuture<'_, Result<bool, StateError>>;
+
+    // Agent links, one per session. At most `MAX_AGENT_LINKS`.
+    /// Writes a session's link, in place of one it had.
+    fn put_agent_link(&self, link: AgentLinkRecord) -> BoxFuture<'_, Result<(), StateError>>;
+    /// In session order.
+    fn agent_links(&self) -> BoxFuture<'_, Result<Vec<AgentLinkRecord>, StateError>>;
+    /// Gives an agent its new session id in one step: in its own row and in
+    /// the parent of the rows it opened.
+    fn move_agent_link(&self, from: String, to: String) -> BoxFuture<'_, Result<(), StateError>>;
+    fn delete_agent_link(&self, session: String) -> BoxFuture<'_, Result<bool, StateError>>;
 
     // Inventory cache, one entry per host. At most `MAX_INVENTORY_HOSTS`.
     fn put_inventory(
@@ -501,6 +524,35 @@ impl TabRecord {
             text("folder", folder, MAX_PATH_BYTES)?;
         }
         text("tab title", &self.title, MAX_NAME_BYTES)
+    }
+}
+
+/// # Errors
+/// Text that is not a session id as [`SessionId::hex`] writes it.
+pub fn check_agent_session(session: &str) -> Result<(), StateError> {
+    SessionId::parse(session)
+        .map(|_| ())
+        .ok_or(StateError::Invalid {
+            what: "agent session id",
+            why: "it is not 32 hex digits",
+        })
+}
+
+impl AgentLinkRecord {
+    /// # Errors
+    /// An id or a reference of another shape.
+    pub fn check(&self) -> Result<(), StateError> {
+        check_agent_session(&self.session)?;
+        if let Some(parent) = &self.parent {
+            check_agent_session(parent)?;
+        }
+        if let Some(conversation) = &self.conversation {
+            AgentRef::parse(conversation).map_err(|_| StateError::Invalid {
+                what: "conversation reference",
+                why: "it is empty, too long or holds a control character",
+            })?;
+        }
+        Ok(())
     }
 }
 

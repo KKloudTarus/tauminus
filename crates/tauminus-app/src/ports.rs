@@ -5310,6 +5310,207 @@ pub async fn submit<F: std::future::Future>(
     Ok(request.await)
 }
 
+// Agent calls (#1187): one adapter per launch, and what opens a worker.
+
+/// What an [`AgentAdapter`] needs to build one launch of its CLI.
+#[derive(Clone)]
+pub struct LaunchCtx {
+    pub session: tauminus_domain::SessionId,
+    pub host: HostRef,
+    /// The working directory the CLI runs in.
+    pub folder: String,
+    pub program: String,
+    pub helper: String,
+    pub user_args: Vec<String>,
+    pub intro: String,
+    /// Under its sender line.
+    pub task: Option<String>,
+    pub headless: bool,
+    /// The conversation of an earlier turn.
+    pub resume: Option<String>,
+}
+
+impl fmt::Debug for LaunchCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchCtx")
+            .field("session", &self.session)
+            .field("headless", &self.headless)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an adapter adds to a New agent launch.
+#[derive(Clone, Default)]
+pub struct LaunchParts {
+    pub args: Vec<String>,
+    pub env: Vec<(&'static str, String)>,
+    /// Private files of this launch, by name: code and configuration only.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// `false`: the task is delivered once the CLI is ready.
+    pub task_in_args: bool,
+}
+
+impl fmt::Debug for LaunchParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchParts")
+            .field("task_in_args", &self.task_in_args)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One `tauminus hook` call of a CLI.
+#[derive(Clone)]
+pub struct Hook {
+    pub event: String,
+    pub payload: serde_json::Value,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Hook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hook")
+            .field("event", &self.event)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a hook means, and what its helper prints.
+#[derive(Clone, Default)]
+pub struct HookReply {
+    pub event: Option<tauminus_domain::agent_call::AgentEvent>,
+    pub stdout: String,
+    /// A name of the turn the hook belongs to: the same for all its hooks, also
+    /// when the CLI repeats one, and another for every other turn of the run,
+    /// also one that went on with the held messages. A turn that a hook has
+    /// stopped is over, and later hooks with its name are ignored. `None` when
+    /// it cannot be told: each such stop then ends the turn that is running.
+    pub turn: Option<String>,
+}
+
+impl fmt::Debug for HookReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookReply")
+            .field("event", &self.event)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The CLI's channel took the text.
+    Delivered,
+    /// The text goes with the hook at the end of the turn.
+    Hold,
+}
+
+/// The CLI-specific side of one launch, and the connection to it.
+pub trait AgentAdapter: Send + Sync {
+    fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;
+    /// `held` are the messages waiting for the end of the turn: a hook that
+    /// stops the turn and writes `stdout` has delivered them all. What it
+    /// answers to a turn it already stopped is not used.
+    ///
+    /// It runs under the call tree's lock: it must not block, and must not
+    /// report through its [`AgentEvents`].
+    ///
+    /// # Errors
+    /// The hook could not be read.
+    fn hook(&self, hook: &Hook, intro: &str, held: &[String]) -> Result<HookReply, String>;
+    fn deliver<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Delivery, String>>;
+    /// Installed once, when the user enables the integration.
+    fn install_files(&self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
+/// Takes an event an adapter read from its own channel.
+pub type AgentEvents = Arc<dyn Fn(tauminus_domain::agent_call::AgentEvent) + Send + Sync>;
+
+/// A CLI that can be opened as a worker, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerCli {
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    pub tui: bool,
+    pub headless: bool,
+}
+
+/// The program New agent would run, and the helper beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerProgram {
+    pub program: String,
+    pub helper: String,
+}
+
+/// Opens the terminals of workers.
+pub trait WorkerLauncher: Send + Sync + 'static {
+    /// The CLIs installed on `host`, enabled, and able to run as workers.
+    fn worker_clis<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>>;
+    /// The adapter of one launch of `cli`.
+    ///
+    /// # Errors
+    /// The CLI has no adapter.
+    fn adapter(
+        &self,
+        cli: tauminus_domain::agent_launch::AgentCli,
+        events: AgentEvents,
+    ) -> Result<Arc<dyn AgentAdapter>, String>;
+    /// A session id nothing has used. `token` is the worker's own for a later
+    /// turn; `None` draws one.
+    ///
+    /// # Errors
+    /// No session can open now.
+    fn reserve(
+        &self,
+        token: Option<&tauminus_domain::agent_launch::LaunchToken>,
+    ) -> Result<Box<dyn WorkerSlot>, String>;
+}
+
+/// A session about to open. Dropping it gives the place back.
+pub trait WorkerSlot: Send + Sync {
+    fn session(&self) -> tauminus_domain::SessionId;
+    fn token(&self) -> tauminus_domain::agent_launch::LaunchToken;
+    fn program<'a>(
+        &'a self,
+        cli: tauminus_domain::agent_launch::AgentCli,
+        host: &'a HostRef,
+        folder: &'a str,
+    ) -> BoxFuture<'a, Result<WorkerProgram, String>>;
+    /// Starts the terminal, with `parts` in the New agent launch.
+    fn open(
+        self: Box<Self>,
+        ctx: LaunchCtx,
+        parts: LaunchParts,
+    ) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// A running local terminal, as the caller of a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerTerminal {
+    pub host: HostRef,
+    /// Its launch directory.
+    pub folder: Option<String>,
+}
+
+/// The terminals agent calls run in. No method calls back into the caller.
+pub trait CallTerminals: Send + Sync + 'static {
+    /// `None` when no such session runs.
+    fn terminal(&self, session: tauminus_domain::SessionId) -> Option<CallerTerminal>;
+    /// The text on its screen (`SessionManager::screen_text`).
+    ///
+    /// # Errors
+    /// The screen cannot be read.
+    fn screen_text(
+        &self,
+        session: tauminus_domain::SessionId,
+        asking: bool,
+    ) -> Result<String, String>;
+    /// Ends it as closing a terminal does. `false`: nothing runs there.
+    fn close(&self, session: tauminus_domain::SessionId) -> bool;
+}
+
 #[cfg(test)]
 mod exec_request_tests {
     use super::ExecRequest;

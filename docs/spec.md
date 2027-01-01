@@ -1406,7 +1406,7 @@ The device-local Agent CLIs selection is excluded from sync and import.
 | Workspace & navigation | Restore last workspace or open a new local terminal at launch, layout and reset, tree state, rail, Agents, Close and Minimize behaviour. |
 | Terminal | Monospace font, size, regular and bold weights, line height, character spacing, ligatures, colour scheme, cursor, scroll speed, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
-| Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27). |
+| Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27), and installing the `tauminus` command on this computer's `PATH`. |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
 | Notifications | Needs input, done, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
 | Keyboard shortcuts | Search commands, view and edit, conflict detection naming the clashing command, reset; keys for the app told apart from keys passed to the terminal. |

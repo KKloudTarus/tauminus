@@ -3,9 +3,9 @@
 
 [package]
 name = "tauminus-guard"
-description = "The helper the desktop starts here and installs on a host: it keeps terminals running without the app (ADR 0045, ADR 0053)"
+description = "The helper the desktop starts here and installs on a host: it keeps terminals running without the app and is the `tauminus` command (ADR 0045, ADR 0053)"
 # A different helper release installs alongside earlier helper binaries.
-version = "0.0.7"
+version = "0.0.8"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

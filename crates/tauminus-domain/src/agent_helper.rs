@@ -10,7 +10,7 @@
 /// the version"). Bump this with the tauminus-guard package whenever a new
 /// binary needs its own install directory. The real helper's version test
 /// compares its package version with this desktop requirement.
-pub const HELPER_VERSION: &str = "0.0.7";
+pub const HELPER_VERSION: &str = "0.0.8";
 /// The protocol number of the helper, which `version` prints.
 pub const HELPER_PROTOCOL: u64 = 2;
 /// Where the helper is installed, after the home folder of the host's user

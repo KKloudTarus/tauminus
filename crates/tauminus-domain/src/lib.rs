@@ -7,6 +7,8 @@
 //! session. It depends on no runtime, driver, or framework, so every rule here is
 //! testable without I/O.
 
+pub mod agent_call;
+pub mod agent_call_wire;
 pub mod agent_gate;
 pub mod agent_helper;
 pub mod agent_inventory;

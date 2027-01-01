@@ -238,6 +238,33 @@ pub(crate) fn verify_directory(file: &File, user: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the pipe behind `file` belongs to this user.
+pub(crate) fn owns_pipe(file: &File) -> io::Result<bool> {
+    let user = user_token()?;
+    let mut owner = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    // SAFETY: the handle is open for the call, and `owner` points into the
+    // descriptor, which lives until the end of this function.
+    unsafe {
+        let rc = auth::GetSecurityInfo(
+            file.as_raw_handle(),
+            auth::SE_KERNEL_OBJECT,
+            security::OWNER_SECURITY_INFORMATION,
+            &raw mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc.cast_signed()));
+        }
+        let _sd = LocalAllocation(sd);
+        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
+        Ok(!owner.is_null() && security::EqualSid(owner, sid) != 0)
+    }
+}
+
 /// The security identifier of a token's user, as bytes that compare equal for
 /// the same account.
 fn sid_bytes(user: &[usize]) -> io::Result<Vec<u8>> {

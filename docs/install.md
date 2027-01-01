@@ -83,6 +83,22 @@ When you open an agent on a saved host, it runs in Normal mode. The CLI
 uses its own approval settings. Full access (YOLO) is available only on
 This computer after you confirm the selected tools in a system dialog.
 
+### The tauminus command
+
+Terminals on this computer can run `tauminus`, which agents will use to start
+other agents and to talk to them. This build does not answer those calls yet:
+only `tauminus guide`, which lists the commands, works. Install
+it once in **Settings → Agents & sessions → Command line**. On Windows this adds
+a folder of Tauminus to your user `Path`, so open a new terminal afterwards. On
+macOS and Linux it links `~/.local/bin/tauminus`, which your shell must have on
+its `PATH`. **Remove** takes away only what Install added. It leaves a `Path`
+entry or a link that it has no record of adding, such as one you made yourself,
+and says so. The command is a copy in a `bin` folder of Tauminus's data, with a
+`.sha256` file beside it that records what Tauminus wrote. If a `tauminus` or a
+`.sha256` file that Tauminus did not write is there, or another program's file or
+link is at `~/.local/bin/tauminus`, Install refuses and never replaces it. Move
+it and try again.
+
 A host needs no extra software for terminals. Without the guard helper on the
 host, an SSH terminal or remote agent ends with its connection. With it, most of
 them go on when the connection is lost or the app quits
@@ -241,7 +257,8 @@ On Linux, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` replace
 The first folder holds `hosts.json`, `vault.json`, `state.db`, `history.db`,
 `settings.json`, `known_hosts`, recordings and transfer state. The local data
 folder holds shell integration scripts, web preview data and downloaded
-updates. The cache holds repository avatars.
+updates, and on Windows `agent-pipe`, the name of the pipe that the `tauminus`
+command uses. The cache holds repository avatars.
 
 If you turned on unlocking the vault with the system keychain, Tauminus also
 keeps an entry under the service name `io.github.kkloudtarus.tauminus` in the

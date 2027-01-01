@@ -54,6 +54,65 @@ const MAX_SIDE: usize = TerminalSize::MAX_DIMENSION as usize;
 const PACKED_BYTES: usize =
     MODEL_BUDGET - 8 * MAX_SIDE * size_of::<avt::Line>() - 8 * MAX_SIDE * size_of::<avt::Cell>();
 
+/// The most characters `screen_text` gives, line feeds included.
+const TEXT_CHARS: usize = 2_000;
+
+/// The text of `line` as `avt::Line::text` gives it, read a cell at a time:
+/// that keeps no full-width copy of a packed row.
+fn row_text(line: &avt::Line) -> String {
+    let mut text = String::new();
+    for col in 0..line.len() {
+        let cell = line.cell_at(col);
+        // The second half of a wide glyph.
+        if cell.width() > 0 {
+            text.extend(cell.chars());
+        }
+    }
+    text
+}
+
+/// A screen row as words: box drawing, blocks and braille spinners are spaces,
+/// at most two spaces stay together, and a row with no letter or digit is
+/// nothing.
+fn words(row: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut spaces = 0;
+    let mut decorated = false;
+    for ch in row.chars() {
+        let decoration = matches!(ch, '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}');
+        if decoration || ch.is_whitespace() {
+            // A run of decorations is one space.
+            spaces += usize::from(!(decoration && decorated));
+            decorated = decoration;
+            continue;
+        }
+        decorated = false;
+        if !text.is_empty() {
+            text.push_str(&"  "[..spaces.min(2)]);
+        }
+        spaces = 0;
+        text.push(ch);
+    }
+    text.chars().any(char::is_alphanumeric).then_some(text)
+}
+
+/// The last of `rows` that fit [`TEXT_CHARS`], in their order.
+fn last_whole_rows(rows: impl DoubleEndedIterator<Item = String>) -> String {
+    let mut kept = Vec::new();
+    let mut room = TEXT_CHARS;
+    for row in rows.rev() {
+        // The line feed that joins it to the row below.
+        let cost = row.chars().count() + usize::from(!kept.is_empty());
+        let Some(left) = room.checked_sub(cost) else {
+            break;
+        };
+        room = left;
+        kept.push(row);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
 /// Ordered host screen state at one boundary in the live stream.
 #[derive(Clone, Debug)]
 pub struct ScreenSnapshot {
@@ -330,6 +389,61 @@ impl ScreenHistory {
         self.live
             .as_ref()
             .is_some_and(|sender| sender.receiver_count() != 0)
+    }
+
+    /// The screen as plain text, for an agent's `read` (#1187): the rows
+    /// above the cursor, which leaves out the input box and its draft, or all
+    /// of them while the agent asks and when the cursor is on the first row.
+    /// At most [`TEXT_CHARS`] characters of whole rows, from the bottom.
+    pub(super) fn screen_text(&mut self, asking: bool) -> Result<String, SessionError> {
+        self.materialize();
+        let mut emulator = self
+            .emulator
+            .as_ref()
+            .filter(|emulator| emulator.checkpoint_available())
+            .ok_or(SessionError::ScreenCheckpointUnavailable)?;
+        // The glyph held back for the next write is on the screen already. A
+        // copy takes it, under the model's rules for wrapping, scrolling and
+        // widths.
+        let copy;
+        if !self.last_glyph.is_empty() {
+            copy = self.with_last_glyph(emulator)?;
+            emulator = &copy;
+        }
+        let cursor_row = emulator.cursor().row;
+        let shown = if !asking && cursor_row > 0 {
+            cursor_row
+        } else {
+            usize::MAX
+        };
+        let rows: Vec<String> = emulator
+            .screen()
+            .visible_lines()
+            .take(shown)
+            .map(row_text)
+            .collect();
+        Ok(last_whole_rows(rows.iter().filter_map(|row| words(row))))
+    }
+
+    /// The screen of `emulator` with the glyph held back written to it, as a
+    /// view writes it after a checkpoint.
+    fn with_last_glyph(&self, emulator: &avt::Terminal) -> Result<avt::Terminal, SessionError> {
+        let (cols, rows) = (usize::from(self.size.cols()), usize::from(self.size.rows()));
+        let mut copy = if fits_dense(self.size.cols(), self.size.rows()) {
+            avt::Terminal::new(cols, rows)
+        } else {
+            avt::Terminal::packed_screen_model(cols, rows, PACKED_BYTES)
+        }
+        .expect("TerminalSize guarantees nonzero dimensions");
+        copy.keep_erased_screen(false);
+        // With an unfinished sequence, which the text held back may be part of.
+        copy.feed(emulator.dump());
+        copy.feed(self.last_glyph.as_str());
+        if copy.checkpoint_available() {
+            Ok(copy)
+        } else {
+            Err(SessionError::ScreenCheckpointUnavailable)
+        }
     }
 
     /// Where a reader of the screen starts (ADR 0051): what draws it, with
@@ -698,6 +812,246 @@ mod tests {
         assert_eq!(line.cell_at(0).chars().collect::<String>(), cluster);
         assert_eq!(line.cell_at(1).char(), '!');
         assert_eq!(restored.cursor().position(), Some((2, 0)));
+    }
+
+    /// The rows of `screen_text` for `output` on a grid of its own.
+    fn rows(cols: u16, rows: u16, output: &str, asking: bool) -> String {
+        let mut history = ScreenHistory::new(TerminalSize::new(cols, rows).unwrap());
+        history.output(output.as_bytes());
+        history.screen_text(asking).unwrap()
+    }
+
+    /// The screen a recorded CLI showed `until` seconds into its run.
+    fn replay(recording: &str, until: f64) -> ScreenHistory {
+        let mut history = ScreenHistory::new(TerminalSize::new(120, 40).unwrap());
+        for line in recording.lines().skip(1) {
+            let (at, output): (f64, String) = serde_json::from_str(line).unwrap();
+            if at > until {
+                break;
+            }
+            history.output(output.as_bytes());
+        }
+        history
+    }
+
+    /// The text of rows `head`, then one number per row, then `tail`.
+    fn counted(head: &[&str], numbers: std::ops::RangeInclusive<u32>, tail: &[&str]) -> String {
+        let numbers = numbers.map(|n| n.to_string());
+        let head = head.iter().map(ToString::to_string);
+        let tail = tail.iter().map(ToString::to_string);
+        head.chain(numbers)
+            .chain(tail)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn claude_code_reads_as_its_rows_during_a_command_and_a_question() {
+        let recording = include_str!("../../../../ci/fixtures/terminal/agent-claude-answer.jsonl");
+        let running = replay(recording, 45.0).screen_text(false).unwrap();
+        assert_eq!(
+            running,
+            counted(
+                &[],
+                40..=60,
+                &[
+                    "✻ Brewed for 4s · done 8:20 PM",
+                    "❯ Run exactly this one shell command and nothing else: ping -n 13 127.0.0.1",
+                    "Running ping with 13 echo requests to localhost · 8s",
+                    "⎿  $ ping -n 13 127.0.0.1 (3s · 5 lines)",
+                    "(ctrl+b to run in background)",
+                    "✶ Manifesting… (13s · ↓ 184 tokens)",
+                    "⎿  Tip: Run /doctor prompt-audit to tune CLAUDE.md and skills for Haiku 5.5",
+                    "● full  $0.01  last $0.01  5s  Review  Audit  Board  Details [-]",
+                ]
+            )
+        );
+        let question = replay(recording, 34.0).screen_text(true).unwrap();
+        assert_eq!(
+            question,
+            counted(
+                &[],
+                44..=60,
+                &[
+                    "✻ Brewed for 4s · done 8:20 PM",
+                    "❯ Run exactly this one shell command and nothing else: ping -n 13 127.0.0.1",
+                    "Running ping with 13 echo requests to localhost",
+                    "⎿  $ ping -n 13 127.0.0.1",
+                    "Bash command",
+                    "Run ping with 13 echo requests to localhost",
+                    "ping -n 13 127.0.0.1",
+                    "Do you want to proceed?",
+                    "❯ 1. Yes",
+                    "2. Yes, and don’t ask again for: ping *",
+                    "3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+                    "4. No",
+                    "tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn codex_reads_as_its_rows_during_a_command_and_a_question() {
+        let recording = include_str!("../../../../ci/fixtures/terminal/agent-codex-answer.jsonl");
+        let running = replay(recording, 35.0).screen_text(false).unwrap();
+        assert_eq!(
+            running,
+            counted(
+                &["› Without tools, count from 1 to 60, one number per line.",],
+                41..=60,
+                &[
+                    "Worked for 8s • 8:33 PM",
+                    "› Run exactly this one shell command and nothing else: ping -n 13 127.0.0.1",
+                    "• I’ll run only the requested ping command.",
+                    "▸ Running ping -n 13 127.0.0.1",
+                    "• Working (10s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close",
+                ]
+            )
+        );
+        let question = replay(recording, 100.0).screen_text(true).unwrap();
+        assert_eq!(
+            question,
+            counted(
+                &["› Without tools, count from 1 to 60, one number per line.",],
+                58..=60,
+                &[
+                    "Worked for 8s • 8:33 PM",
+                    "› Run exactly this one shell command and nothing else: ping -n 13 127.0.0.1",
+                    "▸ Worked for 23s • 8:33 PM",
+                    "• 13 sent, 13 received, 0% packet loss. No other commands run.",
+                    "› Create a file named hello.txt with the word hi.",
+                    "• I’ll create hello.txt in the current directory and verify its contents.",
+                    "▸ Running Set-Content -LiteralPath hello.txt -Value hi -Encoding Ascii -NoNewline -ErrorAction Stop; Get-Content -Li",
+                    "Would you like to run the following command?",
+                    "Environment: local",
+                    "Reason: Allow creating hello.txt with the word hi in the read-only workspace?",
+                    "$ Set-Content -LiteralPath hello.txt -Value hi -Encoding Ascii -NoNewline -ErrorAction Stop; Get-Content",
+                    "-LiteralPath hello.txt -Raw",
+                    "› 1. Yes, proceed (y)",
+                    "2. Yes, and don't ask again for commands that start with `Set-Content -LiteralPath hello.txt -Value hi -Encoding Ascii",
+                    "-NoNewline -ErrorAction Stop` (p)",
+                    "3. No, and tell Codex what to do differently (esc)",
+                    "Press enter to confirm or esc to cancel",
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_turn_in_progress_leaves_out_the_cursor_row_and_below() {
+        // The input box of a TUI, with the cursor in its draft, hidden.
+        let output =
+            "Checking cart.js\r\n$ npm test\r\n----\r\n> a draft\r\n? for help\x1b[4;10H\x1b[?25l";
+        assert_eq!(rows(40, 10, output, false), "Checking cart.js\n$ npm test");
+        assert_eq!(
+            rows(40, 10, output, true),
+            "Checking cart.js\n$ npm test\n> a draft\n? for help"
+        );
+        // On the first row there is nothing above: take the screen.
+        assert_eq!(
+            rows(40, 10, "first\r\nsecond\x1b[H", false),
+            "first\nsecond"
+        );
+        // Only the screen, whichever buffer it shows.
+        assert_eq!(
+            rows(40, 3, "one\r\ntwo\r\nthree\r\nfour\r\n", false),
+            "three\nfour"
+        );
+        assert_eq!(
+            rows(40, 4, "shell\r\n\x1b[?1049h\x1b[Hin the TUI\r\n", false),
+            "in the TUI"
+        );
+    }
+
+    #[test]
+    fn the_glyph_held_for_the_next_write_is_on_the_screen() {
+        assert_eq!(rows(20, 4, "Run it?\r\n3. No", true), "Run it?\n3. No");
+        assert_eq!(rows(20, 4, "Run it?\r\n3. No", false), "Run it?");
+        // It fills the row, so it is on the next one.
+        assert_eq!(rows(5, 4, "abcdef", true), "abcde\nf");
+        assert_eq!(rows(5, 4, "abcdef", false), "abcde");
+        // A wide one, and marks that come alone.
+        assert_eq!(rows(20, 4, "价格", true), "价格");
+        let mut history = ScreenHistory::new(TerminalSize::new(20, 4).unwrap());
+        history.output(b"cafe\x1b[m");
+        history.output("\u{301}".as_bytes());
+        let before = history.snapshot().unwrap().contents;
+        assert_eq!(history.screen_text(true).unwrap(), "cafe\u{301}");
+        assert_eq!(history.snapshot().unwrap().contents, before);
+    }
+
+    #[test]
+    fn a_mark_inside_an_unfinished_sequence_is_not_on_the_screen() {
+        for (start, shown) in [("A", "A\u{301}"), ("A\x1b]2;", "A")] {
+            let mut history = ScreenHistory::new(TerminalSize::new(20, 4).unwrap());
+            history.output(start.as_bytes());
+            history.output("\u{301}".as_bytes());
+            assert_eq!(history.screen_text(true).unwrap(), shown, "{start:?}");
+        }
+    }
+
+    #[test]
+    fn rows_are_plain_words_without_boxes_and_spinners() {
+        let output = "\u{250c}\u{2500}\u{2500} Tổng \u{2500}\u{2500}\u{2510}\r\n\
+                      \u{2502} 价格 100 \u{280b}\u{2819} done \u{2502}\r\n\
+                      \u{2502}      \u{2502}\r\n\
+                      \u{2500}\u{2500}\u{2500} ?? ::\r\n\
+                      \u{2590}\u{259b}\u{2588}\u{259f} Claude Code\r\n\
+                      Cafe\u{301}     au\t\tlait\r\n\
+                      \x20\x20\x2042\r\n";
+        assert_eq!(
+            rows(40, 10, output, false),
+            "Tổng\n价格 100  done\nClaude Code\nCafe\u{301}  au  lait\n42"
+        );
+        // Wrapped rows stay apart.
+        assert_eq!(
+            rows(10, 4, "abcdefghijKLMNO\r\n", false),
+            "abcdefghij\nKLMNO"
+        );
+        assert_eq!(rows(40, 4, "", false), "");
+        assert_eq!(rows(40, 4, "", true), "");
+        assert_eq!(rows(40, 4, "\u{2500}\u{2500}\r\n   \r\n", false), "");
+    }
+
+    #[test]
+    fn the_last_whole_rows_of_2000_characters_are_kept() {
+        let row = |n: usize, width: usize| format!("{n:02}{}", "é".repeat(width - 2));
+        let screen = |last: usize| {
+            let mut all: Vec<String> = (0..29).map(|n| row(n, 99)).collect();
+            all.push(row(29, last));
+            all
+        };
+        let read = |all: &[String]| rows(120, 40, &(all.join("\r\n") + "\r\n"), false);
+        // 19 rows of 99, one of 100 and 19 line feeds are 2000 characters.
+        let all = screen(100);
+        let text = read(&all);
+        assert_eq!(text, all[10..].join("\n"));
+        assert_eq!(text.chars().count(), 2_000);
+        let all = screen(101);
+        assert_eq!(read(&all), all[11..].join("\n"));
+    }
+
+    #[test]
+    fn a_repaint_is_read_as_the_screen_it_drew() {
+        let mut history = ScreenHistory::new(TerminalSize::new(40, 4).unwrap());
+        history.output(b"before the link dropped\r\n");
+        history.start_repaint(true);
+        history.paint_row(b"\x1bc");
+        history.paint_row(b"scrolled off\r\n");
+        history.paint_screen(b"\x1b[H\x1b[2Jdrawn again\r\n");
+        history.end_repaint(false, false).unwrap();
+        assert_eq!(history.screen_text(false).unwrap(), "drawn again");
+    }
+
+    #[test]
+    fn a_screen_the_model_cannot_draw_cannot_be_read() {
+        let mut history = ScreenHistory::default();
+        history.output(format!("z{}", "\u{301}".repeat(avt::MAX_COMBINING_MARKS + 1)).as_bytes());
+        assert!(matches!(
+            history.screen_text(false),
+            Err(SessionError::ScreenCheckpointUnavailable)
+        ));
     }
 
     #[test]
@@ -1290,5 +1644,31 @@ mod tests {
         replay.feed(pending.as_str());
         assert_eq!(prefix, Vec::<u8>::new());
         assert_eq!(replay.cursor().position(), Some((80, 2)));
+    }
+
+    #[test]
+    fn a_glyph_held_back_reads_as_one_the_terminal_has_taken() {
+        for (output, asking, text) in [
+            ("TOP\r\nabcdeX", true, "abcde\nX"),
+            ("TOP\r\nabcdeX", false, "abcde"),
+            ("ABCDE\x1b[1;2H\u{4ef7}", false, "A\u{4ef7}DE"),
+            // A mark that arrives alone joins what is there.
+            ("cafe\x1b[m\u{301}", true, "cafe\u{301}"),
+        ] {
+            assert_eq!(rows(5, 2, &format!("{output}\x1b[0m"), asking), text);
+            assert_eq!(rows(5, 2, output, asking), text, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_decorations_is_one_space() {
+        for (output, text) in [
+            ("abc\u{2501}\u{2501}\u{2501}xyz", "abc xyz"),
+            ("abc\u{2801}\u{2802}\u{2804}xyz", "abc xyz"),
+            ("abc  xyz", "abc  xyz"),
+            ("abc \u{2500}\u{2500} xyz", "abc  xyz"),
+        ] {
+            assert_eq!(rows(40, 3, output, true), text, "{output:?}");
+        }
     }
 }

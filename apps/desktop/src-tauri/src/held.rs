@@ -412,8 +412,9 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     #[cfg(test)]
     let launcher = tauri::Manager::try_state::<Arc<dyn PtyLauncher>>(app)
         .map_or(launcher, |injected| Arc::clone(&injected));
-    let shells =
-        LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
+    let shells = LocalShells::new(launcher, Arc::clone(sessions))
+        .with_finder(Arc::new(NativeShellFinder))
+        .with_calls(crate::call_setup::set_up(app, local_data_dir, home));
     let resources = tauri::Manager::path(app).resource_dir().ok();
     let helpers = resources.map(|dir| dir.join(crate::guard::BUNDLE_DIR));
     let kept = Arc::new(Kept::new(kept, key, helpers));
@@ -732,7 +733,7 @@ fn console_host_beside(
 /// copies, and what is cleaned up beside them, would be somewhere else. A
 /// folder on another machine has none.
 #[cfg(windows)]
-fn real_folder(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn real_folder(folder: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     std::fs::create_dir_all(folder).ok()?;
