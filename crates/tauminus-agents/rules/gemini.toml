@@ -4,9 +4,9 @@
 # From herdr at fc0f99a5, src/detect/manifests/gemini.toml. Changed: see UPSTREAM.md.
 
 id = "gemini"
-version = "2026.06.10.1"
-min_engine_version = 1
-updated_at = "2026-06-10T00:00:00Z"
+version = "2027.01.01.1"
+min_engine_version = 4
+updated_at = "2027-01-01T00:00:00Z"
 
 [[rules]]
 id = "apply_or_allow_change"
@@ -33,3 +33,27 @@ priority = 100
 region = "whole_recent"
 visible_working = true
 contains = ["esc to cancel"]
+
+[[rules]]
+id = "folder_trust"
+state = "blocked"
+kind = "permission"
+priority = 310
+region = "whole_recent"
+visible_blocker = true
+contains = ["1. trust folder", "2. trust parent folder", "3. don't trust"]
+line_regex = ['^ *│ *● [123]\. ']
+# The live dialog follows the startup tips or takes up the screen.
+# Short panes show a hint below the choices.
+any = [
+  { contains = ["do you trust the files in this folder?"], regex = ['(?:\A|Be specific for the best results|Skipping project agents[^\r\n]*|project\s+root\s+is\s+trusted\.)\s*╭─+╮', '╰─+╯\s*\z'] },
+  { regex = ['\A\s*(?:│|╭─+╮)', '╰─+╯\s*Press Ctrl\+O to show more lines\s*\z'] },
+]
+
+[[rules]]
+id = "trust_restart"
+state = "starting"
+priority = 310
+region = "bottom_non_empty_lines(12)"
+contains = ["3. don't trust"]
+regex = ['(?m)^ *Gemini CLI is restarting to apply the trust changes\.\.\.\s*\z']

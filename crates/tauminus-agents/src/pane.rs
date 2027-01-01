@@ -225,14 +225,16 @@ impl PaneScreen {
                 self.draw(&bytes[drawn..end]);
                 drawn = end;
                 if let Some(screen) = self.evaluate(now, at, rules) {
-                    // A prompt, or the rules taking back what they said.
+                    // A send blocker, or the rules taking back what they said.
                     let prompt = matches!(
                         screen,
                         PaneSignal::AnotherQuestion { .. }
                             | PaneSignal::Evidence {
                                 evidence: Evidence::Screen(
                                     _,
-                                    ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
+                                    ScreenReport::NeedsInput(_)
+                                        | ScreenReport::Starting
+                                        | ScreenReport::Withdrawn
                                 ),
                                 ..
                             }

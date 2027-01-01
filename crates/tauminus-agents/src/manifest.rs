@@ -16,7 +16,7 @@
 //!
 //! [[rules]]
 //! id = "permission"
-//! state = "blocked"            # or "working", "idle", "unknown"
+//! state = "blocked"            # or "starting", "working", "idle", "unknown"
 //! kind = "permission"          # or "question", "sign-in"; only with blocked
 //! priority = 30
 //! region = "bottom_non_empty_lines(8)"
@@ -72,7 +72,7 @@ pub const REGEX_SIZE: usize = 256 * 1024;
 /// `meta::Regex::memory_usage` counts them.
 pub const SET_SIZE: usize = 4 * 1024 * 1024;
 /// The engine a file may ask for with `min_engine_version`.
-pub const ENGINE_VERSION: u32 = 3;
+pub const ENGINE_VERSION: u32 = 4;
 /// Parts of a version and digits in one, so that no file can take the last
 /// version and block every later update.
 const MAX_VERSION_PARTS: usize = 4;
@@ -365,6 +365,12 @@ impl Manifest {
             {
                 return Err(at(engine.span(), Problem::TopLinesEngine));
             }
+            if spec.state == Some(State::Starting)
+                && let Some(engine) = &file.min_engine_version
+                && *engine.get_ref() < 4
+            {
+                return Err(at(engine.span(), Problem::StartingEngine));
+            }
             let report = report(&spec)
                 .map_err(|(span, problem)| at(span.unwrap_or_else(|| spec.id.span()), problem))?;
             let gate = GateSpec {
@@ -448,6 +454,8 @@ pub enum Problem {
     Region(String),
     #[error("top_non_empty_lines needs min_engine_version of at least 3 when declared")]
     TopLinesEngine,
+    #[error("starting needs min_engine_version of at least 4 when declared")]
+    StartingEngine,
     #[error("kind must be `permission`, `question` or `sign-in`, not `{0}`")]
     Kind(String),
     #[error("kind only applies to `blocked`")]
@@ -529,6 +537,7 @@ struct RuleSpec {
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
+    Starting,
     Idle,
     Working,
     Blocked,
@@ -647,6 +656,7 @@ fn report(spec: &RuleSpec) -> Result<Option<ScreenReport>, ReportRefused> {
         }),
     };
     Ok(match state {
+        State::Starting => Some(ScreenReport::Starting),
         State::Idle => Some(ScreenReport::Idle),
         State::Working => Some(ScreenReport::Working),
         State::Blocked => Some(ScreenReport::NeedsInput(kind)),

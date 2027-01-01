@@ -1344,6 +1344,7 @@ impl AgentSessions {
                 || *observed != revision
                 || record.state.prompt_revision() != revision
                 || record.state.is_stale()
+                || agent_gate::check(&record.state) != Err(Refusal::NeedsInput)
                 || record.state.input_kind()
                     != Some(tauminus_domain::agent_status::InputKind::Question)
                 || record.state.source() != Some(Source::Osc7501)

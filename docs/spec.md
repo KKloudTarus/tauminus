@@ -147,7 +147,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 
 | Status | Meaning | Never inferred from |
 |---|---|---|
-| Starting | Launch requested, readiness not confirmed. | |
+| Starting | The agent is launching or restarting and has not confirmed readiness. | |
 | Working | The agent confirmed it is processing. | A process that is merely alive. |
 | Needs input | The agent waits for the user, with its kind (*permission*, *question* or *sign-in*) when the source gives one. | A screen that does not clearly match an interaction request. |
 | Idle | The session is alive and waits for a new task. | Silent output, but for a CLI typed by hand (2.3). |
@@ -201,7 +201,10 @@ Sources, which hold the status as the rules after them say:
   precedence ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - A report older than one already applied from the same source is ignored.
 - Screen rules may set the activity, never a Completed or Failed result: a turn
-  they see end is Unconfirmed. They report Idle only once the same rule has
+  they see end is Unconfirmed. A visible restart can set Starting without
+  starting or ending a turn. While the screen reports a restart, Tauminus
+  refuses both automatic and manual sends even if the CLI reports Working.
+  Screen rules report Idle only once the same rule has
   matched for 0.3 s. OSC 9, OSC 777 and BEL count only as weak evidence of
   Needs input.
 - A CLI typed into a local terminal is read while it runs interactively and

@@ -2165,6 +2165,34 @@ mod streams {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_visible_restart_invalidates_answers_and_offers_even_with_a_live_question() {
+        let world = world();
+        let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+        let key = started(&world, &HostRef::Local, id.get());
+        let first = offer_smart_question(&world, &key, id, 1, "First");
+        let old = offered(&world, id);
+        shows(&world, id.get(), 1, ScreenReport::Starting);
+        assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
+        assert_eq!(refusal_with(&world, id, &old), Refusal::Changed);
+        let mut assert_blocked = async |revision| {
+            let (answer, bytes) = tokio::join!(
+                world.agents.answer_question(key.clone(), id, revision, 'y'),
+                async { input.recv().await.unwrap().at_writer() },
+            );
+            assert!(answer.is_err() && bytes.is_none());
+        };
+        assert_blocked(first).await;
+        let current = offer_smart_question(&world, &key, id, 2, "Second");
+        assert_blocked(current).await;
+        let refused = world.agents.gate_input(id, None).unwrap_err();
+        assert_eq!(refused.skip.refusal, Refusal::Starting);
+        assert!(refused.confirmation.is_none());
+        shows(&world, id.get(), 2, ScreenReport::Idle);
+        assert_ne!(row(&world.agents, &key).state.prompt_revision(), current);
+        assert_ne!(offered(&world, id), old);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_cancel_can_queue_behind_an_answer() {
         use crate::ports::TerminalInput;
         use crate::session::SessionError;

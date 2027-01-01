@@ -724,6 +724,10 @@ The screen rules of ADR 0037 read the screen of a bound run, so that a CLI
 with no status reports shows a status. Only a confirmed interactive run is
 read: a badge, and so every one-shot command, is not.
 
+When Gemini CLI asks about folder trust, its selected choice identifies a
+permission request. Its restart message then sets Starting. Neither step
+starts a turn, so reaching the first prompt produces no Done notice.
+
 The producer asks the session for a reader when a run is bound. The session's
 pump makes it between two batches of output, from a checkpoint of its screen
 model (size, what draws the screen, and the title and progress the running

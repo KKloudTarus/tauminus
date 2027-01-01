@@ -625,8 +625,8 @@ The screen rules are [herdr](https://github.com/herdrdev/herdr)'s (Apache-2.0),
 in its format, for the 13 products of the catalog it has rules for;
 `crates/tauminus-agents/rules/UPSTREAM.md` names the commit and each change. A
 rule reads a region of the visible screen, the title or the progress report
-(`OSC 9;4`), and gives Working, Needs input or Idle. It never gives Completed
-or Failed. A rule of state `unknown` leaves the last report standing. The
+(`OSC 9;4`), and gives Starting, Working, Needs input or Idle. It never gives
+Completed or Failed. A rule of state `unknown` leaves the last report standing. The
 matching rule of the highest priority wins. A host's override replaces a set;
 an empty one turns the rules off, and the screen then says nothing: Unknown,
 never Idle. Turning them off ends no turn and makes no result. A file past a
@@ -639,7 +639,12 @@ They run on a timer, not on new output.
 
 - **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
   redraw can show an idle screen for a moment. A new version or override
-  starts the wait over. Working and Needs input count at once.
+  starts the wait over. Starting, Working and Needs input count at once.
+- **A visible restart** can set Starting with rule engine 4. Gemini CLI
+  restarts after a folder trust change. The restart neither starts nor
+  finishes a turn. While the last screen report says Starting, both send
+  gates refuse input even when a hook or OSC 7501 reports Working. The
+  same waits for Idle apply once the message clears.
 - **Another question** under the rule that already asked needs its text to stay
   for 0.3 s, since a box can be drawn in parts. The text is what a bordered
   dialog shows above its numbered answers, or all of it without numbers, so

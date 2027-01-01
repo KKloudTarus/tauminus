@@ -37,9 +37,8 @@ fn the_built_in_sets_parse_one_for_each_product_with_screen_rules() {
     let agents: Vec<&str> = sets.iter().map(RuleSet::agent).collect();
     assert_eq!(agents, with_rules);
     assert_eq!(sets.len(), 13);
-    // The 83 upstream rules, the composer rule of OpenCode and five of ours for
-    // Claude Code.
-    assert_eq!(sets.iter().map(|set| set.rules().len()).sum::<usize>(), 89);
+    // The 83 upstream rules, five for Claude Code, two for Gemini and one for OpenCode.
+    assert_eq!(sets.iter().map(|set| set.rules().len()).sum::<usize>(), 91);
     assert!(
         RuleBook::built_in()
             .rules_for(&HostRef::Local, "aider")

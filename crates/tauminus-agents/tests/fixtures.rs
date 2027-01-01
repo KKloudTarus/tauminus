@@ -31,7 +31,7 @@ use tauminus_app::ports::{
     TerminalStream, Terminator, Unavailable,
 };
 use tauminus_app::{SessionConfig, SessionManager};
-use tauminus_domain::agent_gate::{Refusal, check};
+use tauminus_domain::agent_gate::{Refusal, check, check_user_send};
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, TurnResult,
 };
@@ -1294,6 +1294,175 @@ async fn a_question_after_a_silence_is_one_request() {
     assert_eq!(asked(&typed).2, 2);
 }
 
+/// Gemini CLI 0.74.1 at 60 columns, with a truncated folder name.
+const GEMINI_TRUST: &str = "ℹ Skipping project agents due to untrusted folder. To
+  enable, ensure that the project root is trusted.
+
+ ╭────────────────────────────────────────────────────────╮
+ │                                                        │
+ │ Do you trust the files in this folder?                 │
+ │                                                        │
+ │ Trusting a folder allows Gemini CLI to load its local  │
+ │ configurations, including custom commands, hooks, MCP  │
+ │ servers, agent skills, and settings. These             │
+ │ configurations could execute code on your behalf or    │
+ │ change the behavior of the CLI.                        │
+ │                                                        │
+ │                                                        │
+ │   1. Trust folder (long-folder-0123456789-abcdefghijk… │
+ │ ● 2. Trust parent folder (home)                        │
+ │   3. Don't trust                                       │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯";
+
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_needs_a_live_choice_and_survives_silence() {
+    let dialog = GEMINI_TRUST.replace('\n', "\r\n");
+    let typed = Typed::open(TerminalSize::new(60, 37).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{dialog}")).await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+
+    let first = asked(&typed);
+    let unselected = dialog.replace('●', " ");
+    for option in [1, 3] {
+        let moved = unselected.replace(&format!("  {option}."), &format!("● {option}."));
+        typed.shows(&moved).await;
+        wait(500).await;
+        assert_eq!(asked(&typed), first);
+    }
+
+    let (_, boxed) = dialog.split_once("\r\n\r\n").unwrap();
+    typed
+        .shows(&format!(
+            "4. Be specific for the best results\r\n\r\n{boxed}"
+        ))
+        .await;
+    wait(5000).await;
+    assert_eq!(asked(&typed), first);
+
+    typed.enter().await;
+    typed
+        .output(b"\r\nGemini CLI is restarting to apply the trust changes...\r\n")
+        .await;
+    wait(13_000).await;
+    assert_eq!(typed.activity(), Some(Activity::Starting));
+    typed.shows("Type your message").await;
+    wait(2000).await;
+    assert_eq!(typed.activity(), Some(Activity::Starting));
+    wait(2000).await;
+    let ready = typed.row().unwrap();
+    assert_eq!((ready.activity, ready.result), (Activity::Idle, None));
+    for quote in [
+        unselected,
+        format!("✦ The dialog reads:\r\n{boxed}"),
+        format!("{dialog}\r\n> Type your message"),
+    ] {
+        typed.shows(&quote).await;
+        wait(500).await;
+        assert_eq!(typed.activity(), Some(Activity::Idle));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_in_a_short_pane_keeps_the_choices_but_hides_the_title() {
+    let cropped = " │ Trusting a folder allows Gemini CLI to load its local  │
+ │ configurations, including custom commands, hooks, MCP  │
+ │ servers, agent skills, and settings. These             │
+ │ ... last 3 lines hidden (Ctrl+O to show) ...           │
+ │                                                        │
+ │   1. Trust folder (long-folder-0123456789-abcdefghijk… │
+ │   2. Trust parent folder (home)                        │
+ │ ● 3. Don't trust                                       │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯
+   Press Ctrl+O to show more lines";
+    let typed = Typed::open(TerminalSize::new(60, 14).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed
+        .shows(&format!("\x1b[?1049h{}", cropped.replace('\n', "\r\n")))
+        .await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+    typed.shows("Type your message").await;
+    wait(5000).await;
+    typed
+        .shows(&format!("✦ Example:\r\n{}", cropped.replace('\n', "\r\n")))
+        .await;
+    wait(500).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+}
+
+#[test]
+fn gemini_folder_trust_blocks_both_sends_during_a_working_report() {
+    let agent = "gemini-cli";
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, agent)
+        .unwrap();
+    let mut pane = PaneScreen::new(
+        TerminalSize::new(60, 37).unwrap(),
+        agent,
+        Arc::new(Sequence::new(1)),
+    );
+    let mut out = Vec::new();
+    let reports = reports_of(agent);
+    read(
+        &mut pane,
+        &reports,
+        GEMINI_TRUST.replace('\n', "\r\n").as_bytes(),
+        HostTime(1),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(1), Some(&rules)));
+    let state = applied(AgentState::launched(HostTime(0)), &out);
+    assert_eq!(state.activity(), Activity::NeedsInput);
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\x1b]7501;state=working:app=gemini-cli\x1b\\",
+        HostTime(2),
+        &mut out,
+    );
+    let state = applied(state, &out);
+    assert_eq!(state.osc_report(), Some(StatusState::Working));
+    assert_eq!(check(&state), Err(Refusal::NeedsInput));
+    assert_eq!(check_user_send(&state), Err(Refusal::NeedsInput));
+
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\r\nGemini CLI is restarting to apply the trust changes...\r\n",
+        HostTime(3),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(3), Some(&rules)));
+    let restarting = applied(state, &out);
+    assert_eq!(check_user_send(&restarting), Err(Refusal::Starting));
+    assert_eq!(check(&restarting), Err(Refusal::Starting));
+
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\x1b[2J\x1b[HThinking (esc to cancel, 3s)",
+        HostTime(4),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(4), Some(&rules)));
+    let running = applied(restarting, &out);
+    assert_eq!(check_user_send(&running), Ok(()));
+    assert_eq!(check(&running), Err(Refusal::Advisory));
+}
+
 #[tokio::test(start_paused = true)]
 async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
     for cols in [80, 60] {
@@ -1377,7 +1546,7 @@ async fn a_cli_typed_by_hand_is_read_from_the_screen_it_already_shows() {
     assert_eq!(row.source, Some(Source::Screen));
     let rule = row.rule.unwrap();
     assert_eq!(rule.rule, "esc_cancel_working");
-    assert_eq!(rule.version, "2026.06.10.1");
+    assert_eq!(rule.version, "2027.01.01.1");
     assert_eq!(typed.started(), 1);
     typed.shows(GEMINI_ASKS).await;
     wait(200).await;
