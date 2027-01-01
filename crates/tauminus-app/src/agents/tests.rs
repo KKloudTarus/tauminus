@@ -746,6 +746,122 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_writer() {
     assert!(input.try_recv().is_err());
 }
 
+/// A rule that matched `1. Yes` approved a command in a Claude Code the user
+/// had typed: that agent has no record, and the gate let everything through.
+#[tokio::test]
+async fn a_question_of_an_agent_typed_by_hand_takes_no_automatic_input() {
+    use crate::observer::fake::{FakeProducer, identity, local, status};
+    use tauminus_domain::osc_status::StatusReport;
+
+    let world = world();
+    let producer = FakeProducer::new();
+    world.agents.guard_observed(Arc::clone(&producer.hub));
+    let (id, _keep, mut input) = gate_stream_with_input(&world, false);
+    let mut pane = local(1);
+    pane.binding.session = id;
+    let run = producer.attach_as(pane);
+    let refusal = || {
+        let refused = world.agents.gate_input(id, None).unwrap_err();
+        assert_eq!(refused.confirmation, None);
+        refused.skip.refusal
+    };
+    assert!(world.agents.gate_input(id, None).is_ok(), "a plain shell");
+    let badge = |cli| producer.hub.batch(|batch| batch.recognize(id, run, cli));
+    badge(Some(crate::ports::CliId::new("claude-code").unwrap())).unwrap();
+    assert_eq!(refusal(), Refusal::Unknown, "in front, and no run yet");
+    badge(None).unwrap();
+    producer
+        .hub
+        .batch(|batch| batch.report(id, run, identity(9), status("claude-code")))
+        .unwrap();
+    assert_eq!(refusal(), Refusal::Unknown);
+    let says = |seq, state| {
+        let report = StatusReport {
+            state,
+            question: None,
+            app: Some("claude-code".into()),
+            id: None,
+        };
+        producer
+            .hub
+            .batch(|batch| batch.status_report(id, run, identity(9), &report, stamp(seq)))
+            .unwrap();
+    };
+    let asks = StatusState::Blocked(Some(InputKind::Permission));
+    says(1, asks);
+    assert_eq!(refusal(), Refusal::NeedsInput);
+    let refused = world.agents.write_input(id, "1\r".into(), None, vec![]);
+    assert_eq!(
+        refused.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::NeedsInput
+    );
+    assert!(input.try_recv().is_err());
+
+    // Admitted while it works, it asks before the first byte goes out.
+    says(2, StatusState::Working);
+    let writing = world.agents.write_input(id, "1\r".into(), None, vec![]);
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = input.recv() => message.unwrap(),
+    };
+    says(3, asks);
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("the answer reached the writer"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    assert_eq!(
+        writing.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::NeedsInput
+    );
+
+    // Behind the shell's prompt a stopped one blocks nothing but its question.
+    producer
+        .hub
+        .batch(|batch| batch.mark_stale(id, run))
+        .unwrap();
+    assert_eq!(refusal(), Refusal::NeedsInput);
+    says(4, StatusState::Clear);
+    assert!(
+        world.agents.gate_input(id, None).is_ok(),
+        "stopped, unknown"
+    );
+}
+
+/// Claude Code inside a hand-typed `ssh` or `wsl`: no process to read and so
+/// no run, but its report is in the pane.
+#[tokio::test]
+async fn a_question_reported_with_no_run_takes_no_automatic_input() {
+    let world = world();
+    let (id, keep, _input) = gate_stream_with_input(&world, false);
+    for (report, refusal) in [
+        ("blocked:permission", Some(Refusal::NeedsInput)),
+        ("working", None),
+    ] {
+        let output = format!("\x1b]7501;state={report}:app=claude-code\x07");
+        keep.send(TerminalEvent::Output(output.into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while world
+                .agents
+                .gate_input(id, None)
+                .err()
+                .map(|refused| refused.skip.refusal)
+                != refusal
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{report}"));
+    }
+}
+
 #[tokio::test]
 async fn a_write_its_transport_cannot_take_at_once_is_busy_and_never_sent_later() {
     let world = world();
@@ -2165,6 +2281,34 @@ mod streams {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_visible_restart_invalidates_answers_and_offers_even_with_a_live_question() {
+        let world = world();
+        let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+        let key = started(&world, &HostRef::Local, id.get());
+        let first = offer_smart_question(&world, &key, id, 1, "First");
+        let old = offered(&world, id);
+        shows(&world, id.get(), 1, ScreenReport::Starting);
+        assert_ne!(row(&world.agents, &key).state.prompt_revision(), first);
+        assert_eq!(refusal_with(&world, id, &old), Refusal::Changed);
+        let mut assert_blocked = async |revision| {
+            let (answer, bytes) = tokio::join!(
+                world.agents.answer_question(key.clone(), id, revision, 'y'),
+                async { input.recv().await.unwrap().at_writer() },
+            );
+            assert!(answer.is_err() && bytes.is_none());
+        };
+        assert_blocked(first).await;
+        let current = offer_smart_question(&world, &key, id, 2, "Second");
+        assert_blocked(current).await;
+        let refused = world.agents.gate_input(id, None).unwrap_err();
+        assert_eq!(refused.skip.refusal, Refusal::Starting);
+        assert!(refused.confirmation.is_none());
+        shows(&world, id.get(), 2, ScreenReport::Idle);
+        assert_ne!(row(&world.agents, &key).state.prompt_revision(), current);
+        assert_ne!(offered(&world, id), old);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_cancel_can_queue_behind_an_answer() {
         use crate::ports::TerminalInput;
         use crate::session::SessionError;
@@ -2490,7 +2634,7 @@ mod streams {
     /// A child's question of the same kind hides the root's: the keys the root
     /// offered are refused at dispatch.
     #[tokio::test]
-    async fn a_childs_question_withdraws_the_roots_keys() {
+    async fn a_child_question_withdraws_the_roots_keys() {
         use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusRecords, parse_osc};
 
         let world = world();

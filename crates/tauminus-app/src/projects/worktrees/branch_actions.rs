@@ -81,7 +81,8 @@ impl TaskCheckout {
                 request.env_remove = vec!["GIT_*".to_owned(), "SSH_ASKPASS".to_owned()];
                 request.env = vec![
                     ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                    ("GIT_CONFIG_GLOBAL".into(), null.into()),
+                    // Git for Windows accepts /dev/null as an empty config but can reject NUL.
+                    ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
                     ("GIT_TERMINAL_PROMPT".into(), "0".into()),
                     ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
                     (

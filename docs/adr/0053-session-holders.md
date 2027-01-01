@@ -264,9 +264,15 @@ The holder is the same program with the same files, in
   every process in it when cargo exits, so the sessions of a development build
   end with it and are lost the next time. Started directly, as from the Start
   menu, a build keeps them.
-- The program starts suspended, already in a job of its own session that ends
-  every process in it when the holder ends. The holder writes its number down,
-  then lets it run. Whatever ends the holder ends the session: nothing runs
+- The program starts suspended. Normally Windows puts it in the session job
+  at creation. Some Store apps reject an explicit job list and do not inherit
+  the job of the parent. For a Windows app execution alias or an executable
+  under a registered package root, the holder creates the program once
+  with Windows debugger kill-on-exit protection. It assigns the suspended
+  program to the job, then detaches before recording the PID and resuming it.
+  The holder never reads program memory or handles debug events. If assignment
+  or detach fails, the holder terminates the suspended program and reports the
+  error. Whatever ends the holder ends the session: nothing runs
   that nobody can show, and a session on Windows is never orphaned. So once
   the holder is gone, a record that cannot be read, or names no program, is no sign
   there of one that still runs.

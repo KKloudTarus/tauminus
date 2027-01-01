@@ -4511,7 +4511,7 @@ export type TaskWorktreeView_Serialize = {
 	identity?: string | null,
 };
 
-/**  The colours the page draws terminals with, each as `#rrggbb`. */
+/**  The colours the page draws terminals with, each as `#rrggbb` or `#rgb`. */
 export type TerminalLooks = {
 	foreground: string | null,
 	background: string | null,

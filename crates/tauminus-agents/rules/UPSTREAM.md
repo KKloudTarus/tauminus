@@ -29,6 +29,16 @@ rules also look for the controls the user would use to answer it.
 | Hermes | `dangerous_command_approval`, `clarification_prompt`, `credential_prompt` | A selector, key hint or input prompt |
 | Kiro | `question_panel` | Navigation arrows or a footer key |
 
+### gemini.toml
+
+Gemini CLI 0.74.1 asks whether to trust the folder before its first prompt.
+The local `folder_trust` rule requires the selected choice and the bottom
+border. The dialog follows the startup text or fills the screen. Short
+panes show a Ctrl+O hint instead of the title. An answer quoting the dialog
+above the composer or after prose does not match. The `trust_restart` rule
+uses engine 4’s `starting` state until the restart message clears. This keeps
+startup from generating a turn result. Local version `2027.01.01.1`.
+
 ### opencode.toml
 
 | Change | Why | Recordings that need it |

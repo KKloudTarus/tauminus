@@ -509,8 +509,9 @@ or Mosh.
 
 **Known limit.** Without a readable process, any program that prints a valid
 report can create a row, such as a file printed with `cat`. It can add a wrong
-row and one notice for each cooldown. It opens no gate, sends nothing and
-starts nothing. The wrong row goes at the next prompt when shell integration
+row and one notice for each cooldown, and hold back or let through automatic
+input in that pane (ADR 0038). It sends nothing and starts nothing, and it opens
+no gate of an agent Tauminus started. The wrong row goes at the next prompt when shell integration
 is on, otherwise when the pane closes.
 
 ### Evidence slots
@@ -724,6 +725,10 @@ The screen rules of ADR 0037 read the screen of a bound run, so that a CLI
 with no status reports shows a status. Only a confirmed interactive run is
 read: a badge, and so every one-shot command, is not.
 
+When Gemini CLI asks about folder trust, its selected choice identifies a
+permission request. Its restart message then sets Starting. Neither step
+starts a turn, so reaching the first prompt produces no Done notice.
+
 The producer asks the session for a reader when a run is bound. The session's
 pump makes it between two batches of output, from a checkpoint of its screen
 model (size, what draws the screen, and the title and progress the running
@@ -748,7 +753,10 @@ marks, submitting a line starts that record, even if the reader starts before
 the command prints anything. The terminal view keeps its last title.
 
 There is no reader while the run's records hold an OSC 7501 report, and what
-the screen said before goes with the first report. A `clear` with no report to
+the screen said before goes with the first report. For 1 s after a `clear`
+(`CLEAR_READ_MS`) there is none either: Claude Code sends one on its way out and
+takes its own screen away, so a question answered before it would show as open
+until its exit is heard. A `clear` with no report to
 release changes nothing, the reader included. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,
 IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.

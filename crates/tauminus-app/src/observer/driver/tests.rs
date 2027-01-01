@@ -11,6 +11,7 @@ use std::time::Duration;
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta, TerminalSize};
 use tokio::sync::mpsc;
 
+use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::agent_status::{
     Activity, Evidence, HostTime, ScreenReport, Source, Stamp, TurnResult,
 };
@@ -1461,9 +1462,29 @@ async fn a_run_that_reports_itself_is_not_read() {
         (Activity::Working, Some(Source::Osc7501), None)
     );
     pane.output(b"\x1b]7501;state=clear\x07");
-    wait(10).await;
+    wait(1100).await;
     pump(&pane);
     assert_eq!(readers.made(), 2);
+}
+
+/// Claude Code's `/exit`: its own lines go, and the trust question answered
+/// before them is the last thing on the screen until the exit is heard.
+#[tokio::test(start_paused = true)]
+async fn a_screen_is_not_read_while_the_program_that_said_clear_exits() {
+    let (world, readers, pane) = read_world().await;
+    pane.output(b"\x1b]7501;state=idle:app=claude-code\x07");
+    wait(10).await;
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(900).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 1);
+    assert_eq!(row(&world).activity, Activity::Unknown);
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    world.probe.exit(identity(CLAUDE));
+    wait(3000).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 1);
+    assert_eq!(world.shown(1), None);
 }
 
 /// The two reports reach the task in one turn or in two: the prompt still on
@@ -1483,6 +1504,7 @@ async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
             pane.output(chunk.as_bytes());
             wait(10).await;
         }
+        wait(1100).await;
         pump(&pane);
         assert_eq!((readers.made(), readers.ended(0)), (2, 1), "{chunks:?}");
         readers.says(1, 2, prompt).await;
@@ -1518,10 +1540,35 @@ async fn a_reader_that_lost_output_is_replaced_after_a_wait() {
     readers.loses_output(0).await;
     wait(900).await;
     pump(&pane);
-    assert_eq!((readers.made(), readers.ended(0)), (1, 0));
+    assert_eq!((readers.made(), readers.ended(0)), (1, 1));
     wait(200).await;
     pump(&pane);
     assert_eq!((readers.made(), readers.ended(0)), (2, 1));
+}
+
+/// The lost output may hold a question, so the status from before it lets no
+/// automatic input through until the screen is read again.
+#[tokio::test(start_paused = true)]
+async fn a_screen_that_lost_output_takes_no_automatic_input_until_read_again() {
+    let (world, readers, pane) = read_world().await;
+    let gate = || world.hub.gate_input(SessionId::new(1));
+    assert_eq!(gate(), Err(Refusal::Unknown));
+    readers.says(0, 1, ScreenReport::Working).await;
+    assert_eq!(gate(), Ok(()));
+    readers.loses_output(0).await;
+    wait(10).await;
+    assert_eq!(gate(), Err(Refusal::Stale));
+    wait(1100).await;
+    pump(&pane);
+    assert_eq!(gate(), Err(Refusal::Stale));
+    readers.says(1, 2, ScreenReport::Working).await;
+    assert_eq!(gate(), Ok(()));
+    // A program that reports itself needs its screen no more.
+    readers.loses_output(1).await;
+    wait(10).await;
+    pane.output(b"\x1b]7501;state=idle:app=claude-code\x07");
+    wait(10).await;
+    assert_eq!(gate(), Ok(()));
 }
 
 #[tokio::test(start_paused = true)]

@@ -112,7 +112,7 @@ fn copied_diagnostics_match_the_packaged_report() {
             assert_eq!(
                 wait_for_value(
                     &mut app,
-                    r#"document.querySelector("section[aria-label='About Tauminus'] output")?.textContent === "Diagnostics copied." || null"#,
+                    r#"[...document.querySelectorAll(".tm-toast-text")].some(toast => toast.textContent === "Diagnostics copied.") || null"#,
                 ),
                 true
             );

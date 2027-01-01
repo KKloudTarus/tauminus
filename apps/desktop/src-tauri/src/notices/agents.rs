@@ -1316,7 +1316,7 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        /// As [fter](Self::after), with the project each notice names.
+        /// As [`after`](Self::after), with the project each notice names.
         async fn told(&mut self, ms: u64) -> Vec<Told> {
             self.pump().await;
             tokio::time::sleep(Duration::from_millis(ms)).await;

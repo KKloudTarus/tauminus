@@ -39,8 +39,11 @@
 //! itself with OSC 7501: the task asks the session for a reader
 //! ([`ScreenSlot`]) and applies what it says. The reader goes with the run,
 //! its generation and the pane, and with each report the run takes, which
-//! forgets what the screen said. One that lost output, or got no checkpoint,
-//! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
+//! forgets what the screen said. After a `clear` the next one waits for
+//! [`CLEAR_READ_MS`](super::engine::CLEAR_READ_MS), on the timer that ends
+//! followed runs. One that lost output, or got no checkpoint,
+//! is replaced after [`RESTART_AFTER_MS`], and until the new one speaks the run
+//! takes no automatic input. A run shown as a badge, such as a
 //! one-shot command, has no reader, nor has a stale run while the shell's prompt
 //! stands between it and the terminal. From a return to the prompt until a read
 //! finds the run again the reader decides nothing and nothing it says counts.
@@ -74,7 +77,7 @@ use crate::ports::{
 
 /// How long after a reader broke off a new one starts, so that a flood of
 /// output cannot have a checkpoint taken over and over.
-pub const RESTART_AFTER: Duration = Duration::from_secs(1);
+pub const RESTART_AFTER_MS: u64 = 1000;
 /// Signals queued from the readers, and by each of them.
 const SIGNALS: usize = 64;
 
@@ -536,7 +539,12 @@ impl Driver {
             }
             // Its screen is not whole: another starts from a checkpoint.
             PaneSignal::Gap => {
+                let generation = reader.generation;
                 self.readers.remove(&session);
+                self.tracker.rest(session, self.now() + RESTART_AFTER_MS);
+                let _ = self
+                    .hub
+                    .batch(|batch| batch.screen_gap(session, generation));
             }
             _ => {}
         }
@@ -559,12 +567,13 @@ impl Driver {
             } else {
                 (0, false)
             };
+            let now = self.now();
             let tracker = &mut self.tracker;
             self.hub.batch(|batch| {
                 if tracker.follows(session) {
                     tracker.follow_report(batch, session, command, change, painted, at);
                 } else {
-                    tracker.apply_report(batch, session, change);
+                    tracker.apply_report(batch, session, change, now);
                 }
             });
         }
@@ -741,7 +750,7 @@ impl Driver {
 }
 
 /// Passes one reader's signals on. Once its output was lost, or its tap is
-/// gone with no checkpoint, it says so after [`RESTART_AFTER`].
+/// gone with no checkpoint, it says so and ends.
 async fn forward(
     mut from: mpsc::Receiver<PaneSignal>,
     to: mpsc::Sender<FromReader>,
@@ -756,8 +765,6 @@ async fn forward(
             return;
         }
     }
-    drop(from);
-    tokio::time::sleep(RESTART_AFTER).await;
     let _ = to.send((session, number, PaneSignal::Gap)).await;
 }
 

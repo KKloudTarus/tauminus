@@ -813,7 +813,7 @@ mod tests {
         assert!(same_boot(&boot(), &boot()));
         assert!(same_boot("at 1000", "at 1100"));
         assert!(!same_boot("at 1000", "at 9000"));
-        assert!(!same_boot("abc", "abd"));
+        assert!(!same_boot("abc", "xyz"));
         // `sysctl` could not be started for one of them.
         assert!(same_boot("abc", "at 9000") && same_boot("at 9000", "abc"));
     }

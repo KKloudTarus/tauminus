@@ -137,6 +137,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_product::AgentProduct;
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
@@ -622,6 +623,37 @@ impl ObservationHub {
     /// run and any managed mark. The producer drops its exit wait first.
     pub fn release(&self, session: SessionId) {
         self.batch(|batch| batch.end(session));
+    }
+
+    /// Whether automatic input may go into what `session` shows now. A pane
+    /// with no run and no badge is a plain terminal. O(1), and never blocks
+    /// on more than the hub's own lock.
+    ///
+    /// # Errors
+    /// What [`agent_gate::check_observed`] refuses. An Unknown run that is last
+    /// known only may be a job stopped behind the shell's prompt: it holds
+    /// nothing back.
+    pub fn gate_input(&self, session: SessionId) -> Result<(), Refusal> {
+        let state = self.lock();
+        let Some(pane) = state.panes.get(&session) else {
+            return Ok(());
+        };
+        let Some(run) = &pane.run else {
+            // A product in front with no row: its first question may show
+            // before anything makes it a run.
+            return match pane.badge {
+                Some(_) => Err(Refusal::Unknown),
+                None => Ok(()),
+            };
+        };
+        let verdict = run
+            .state
+            .as_ref()
+            .map_or(Err(Refusal::Unknown), agent_gate::check_observed);
+        match verdict {
+            Err(Refusal::Unknown) if run.status.stale => Ok(()),
+            verdict => verdict,
+        }
     }
 
     /// Applies the producer's changes atomically and publishes them as one
@@ -1186,6 +1218,24 @@ impl Batch<'_> {
             return Err(Rejected::IdentityChanged);
         }
         run.state = run.state.map(|state| state.mark_gap(Source::Osc7501));
+        Ok(())
+    }
+
+    /// Output of the run's screen was lost before its rules read it: a
+    /// question may be in it until the screen is read again. The row stays.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`].
+    pub fn screen_gap(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        if let Some(run) = &mut pane.run {
+            run.state = run.state.map(|state| state.mark_gap(Source::Screen));
+        }
         Ok(())
     }
 
