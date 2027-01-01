@@ -126,6 +126,8 @@ and this project adheres to
 
 ### Fixed
 
+- A queued SSH question starts with empty fields instead of showing what was
+  typed into the previous question, also for the same endpoint.
 - What you typed into a password question stays in the field when you split its
   pane. It is kept in memory only, until you answer or cancel the question
   ([#1314](https://github.com/KKloudTarus/tauminus/issues/1314)).

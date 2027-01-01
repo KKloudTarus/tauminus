@@ -20,6 +20,7 @@ import { serverText } from "./server-text.ts";
 const ACTIONS = "flex flex-col-reverse gap-2 @xs:flex-row @xs:flex-wrap @xs:justify-end";
 
 interface PromptDialogProps {
+  /** Keep this object while the question is pending; a new object starts a new question. */
   prompt: PromptKind;
   onAnswer: (answer: AnswerSpec) => void;
 }
@@ -32,6 +33,12 @@ const CANCEL: AnswerSpec = { kind: "cancel" };
  * back to where it was once the question closes.
  */
 export function PromptDialog({ prompt, onAnswer: answer }: PromptDialogProps) {
+  // A queued question may replace another without closing the dialog. Its body starts fresh;
+  // drawing the same pending question again after a split restores its own cached draft.
+  const [question, setQuestion] = useState({ prompt, generation: 0 });
+  if (question.prompt !== prompt) {
+    setQuestion({ prompt, generation: question.generation + 1 });
+  }
   const onAnswer = (given: AnswerSpec) => {
     drafts.delete(prompt);
     answer(given);
@@ -54,7 +61,12 @@ export function PromptDialog({ prompt, onAnswer: answer }: PromptDialogProps) {
         className="rounded-xl border border-line-strong bg-surface-3 text-sm text-foreground shadow-elev-3 static m-0 max-h-full w-[min(520px,100%)] overflow-y-auto p-3 @xs:p-4"
       >
         <ReturnFocus panel={dialog} />
-        <PromptBody prompt={prompt} titleId={titleId} onAnswer={onAnswer} />
+        <PromptBody
+          key={question.generation}
+          prompt={prompt}
+          titleId={titleId}
+          onAnswer={onAnswer}
+        />
       </dialog>
     </div>
   );
@@ -86,7 +98,6 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
       return (
         <SecretsForm
           prompt={prompt}
-          key={`password-${prompt.endpoint}`}
           title={`Password for ${prompt.endpoint}`}
           titleId={titleId}
           fields={[{ text: "Password", echo: false }]}
@@ -98,7 +109,6 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
       return (
         <SecretsForm
           prompt={prompt}
-          key={`passphrase-${prompt.keyPath}`}
           title="Passphrase for key"
           titleId={titleId}
           detail={<code className="break-all">{prompt.keyPath}</code>}
@@ -111,7 +121,6 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
       return (
         <SecretsForm
           prompt={prompt}
-          key={`security-key-pin-${prompt.keyPath}`}
           title="PIN for the security key"
           titleId={titleId}
           detail={<code className="break-all">{prompt.keyPath}</code>}
