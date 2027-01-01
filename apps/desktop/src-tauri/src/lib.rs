@@ -1008,6 +1008,7 @@ fn manage_agents<R: tauri::Runtime>(
         observed_agents::OBSERVER_MODE,
         agents::now,
     ));
+    agent_sessions.guard_observed(Arc::clone(&hub));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
         let probe = tauminus_pty::local_probe();
         #[cfg(test)]

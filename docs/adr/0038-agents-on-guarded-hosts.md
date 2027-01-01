@@ -93,6 +93,11 @@ Check the target session and its current status again immediately before
 sending. Skip a session when its status is Unknown or cached, and report why.
 Screen inference helps explain status but carries no authority to send input.
 
+An agent the user typed in a terminal is held to the same rule about questions
+and an Unknown status. It offers no confirmation: its question is answered in
+its pane. While it is known to be Idle or Working, a snippet or a broadcast goes
+in as it does in the shell around it, also when only its screen says so.
+
 When a user confirms Send notes for a selected agent, the write accepts
 caller-supplied text for a Working or Idle agent that reported through its hook
 or OSC 7501. The selection authorizes one bracketed paste without Enter. A

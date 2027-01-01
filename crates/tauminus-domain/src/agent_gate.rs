@@ -128,6 +128,23 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
     }
 }
 
+/// Checks automatic input into an agent the user typed by hand, which
+/// Tauminus only watches. The order is [`check`]'s and a held question
+/// refuses as in [`check_user_send`], but a known Working or Idle lets the
+/// input through: the pane is the user's own shell, and a snippet or a
+/// broadcast goes where they sent it.
+///
+/// # Errors
+/// The first applicable refusal: a question, or a status that may hide one.
+pub const fn check_observed(state: &AgentState) -> Result<(), Refusal> {
+    match check(state) {
+        Err(Refusal::Starting) => Err(Refusal::Starting),
+        _ if state.hook_waits() || state.osc_waits() => Err(Refusal::NeedsInput),
+        Err(Refusal::Advisory | Refusal::Inferred) => Ok(()),
+        verdict => verdict,
+    }
+}
+
 /// Checks an explicit user send into an identified agent.
 ///
 /// # Errors

@@ -746,6 +746,85 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_writer() {
     assert!(input.try_recv().is_err());
 }
 
+/// A rule that matched `1. Yes` approved a command in a Claude Code the user
+/// had typed: that agent has no record, and the gate let everything through.
+#[tokio::test]
+async fn a_question_of_an_agent_typed_by_hand_takes_no_automatic_input() {
+    use crate::observer::fake::{FakeProducer, identity, local, status};
+    use tauminus_domain::osc_status::StatusReport;
+
+    let world = world();
+    let producer = FakeProducer::new();
+    world.agents.guard_observed(Arc::clone(&producer.hub));
+    let (id, _keep, mut input) = gate_stream_with_input(&world, false);
+    let mut pane = local(1);
+    pane.binding.session = id;
+    let run = producer.attach_as(pane);
+    let refusal = || {
+        let refused = world.agents.gate_input(id, None).unwrap_err();
+        assert_eq!(refused.confirmation, None);
+        refused.skip.refusal
+    };
+    assert!(world.agents.gate_input(id, None).is_ok(), "a plain shell");
+    producer
+        .hub
+        .batch(|batch| batch.report(id, run, identity(9), status("claude-code")))
+        .unwrap();
+    assert_eq!(refusal(), Refusal::Unknown);
+    let says = |seq, state| {
+        let report = StatusReport {
+            state,
+            question: None,
+            app: Some("claude-code".into()),
+            id: None,
+        };
+        producer
+            .hub
+            .batch(|batch| batch.status_report(id, run, identity(9), &report, stamp(seq)))
+            .unwrap();
+    };
+    let asks = StatusState::Blocked(Some(InputKind::Permission));
+    says(1, asks);
+    assert_eq!(refusal(), Refusal::NeedsInput);
+    let refused = world.agents.write_input(id, "1\r".into(), None, vec![]);
+    assert_eq!(
+        refused.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::NeedsInput
+    );
+    assert!(input.try_recv().is_err());
+
+    // Admitted while it works, it asks before the first byte goes out.
+    says(2, StatusState::Working);
+    let writing = world.agents.write_input(id, "1\r".into(), None, vec![]);
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        result = &mut writing => panic!("returned before handoff: {result:?}"),
+        message = input.recv() => message.unwrap(),
+    };
+    says(3, asks);
+    let (_, delivery) = message.split_delivery();
+    assert_eq!(
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| panic!("the answer reached the writer"), |()| true),
+        std::task::Poll::Ready(None)
+    );
+    assert_eq!(
+        writing.await.unwrap().unwrap_err().skip.refusal,
+        Refusal::NeedsInput
+    );
+
+    // Behind the shell's prompt a stopped one blocks nothing but its question.
+    producer
+        .hub
+        .batch(|batch| batch.mark_stale(id, run))
+        .unwrap();
+    assert_eq!(refusal(), Refusal::NeedsInput);
+    says(4, StatusState::Idle);
+    assert!(world.agents.gate_input(id, None).is_ok());
+}
+
 #[tokio::test]
 async fn a_write_its_transport_cannot_take_at_once_is_busy_and_never_sent_later() {
     let world = world();

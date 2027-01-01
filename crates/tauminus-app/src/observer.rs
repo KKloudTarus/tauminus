@@ -137,6 +137,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_product::AgentProduct;
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
@@ -622,6 +623,28 @@ impl ObservationHub {
     /// run and any managed mark. The producer drops its exit wait first.
     pub fn release(&self, session: SessionId) {
         self.batch(|batch| batch.end(session));
+    }
+
+    /// Whether automatic input may go into the run `session` shows now. A
+    /// pane with no run is a plain terminal. O(1), and never blocks on more
+    /// than the hub's own lock.
+    ///
+    /// # Errors
+    /// What [`agent_gate::check_observed`] refuses. Of a run last known only,
+    /// just its question: it may be a job stopped behind the shell's prompt.
+    pub fn gate_input(&self, session: SessionId) -> Result<(), Refusal> {
+        let state = self.lock();
+        let Some(run) = state.panes.get(&session).and_then(|pane| pane.run.as_ref()) else {
+            return Ok(());
+        };
+        let verdict = run
+            .state
+            .as_ref()
+            .map_or(Err(Refusal::Unknown), agent_gate::check_observed);
+        match verdict {
+            Err(reason) if run.status.stale && reason != Refusal::NeedsInput => Ok(()),
+            verdict => verdict,
+        }
     }
 
     /// Applies the producer's changes atomically and publishes them as one

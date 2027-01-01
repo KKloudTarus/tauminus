@@ -37,6 +37,8 @@
 //! [`agent_gate::check`] refuses, with the reason, in the skipped list. The
 //! caller can supply the skipped stream's key to [`AgentSessions::gate_input`]
 //! on the operation it confirms. No permission is stored for a later send.
+//! An agent the user typed has no record here: [`ObservationHub::gate_input`]
+//! gives its verdict, and offers no confirmation.
 //!
 //! # Streams
 //!
@@ -79,6 +81,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use crate::observer::ObservationHub;
 use crate::ports::{AgentRuntimeError, CancelKey, OutputSink, PaneSignal, ScreenModel, SinkClosed};
 use crate::question::Shown;
 use crate::session::{SessionManager, TapKind};
@@ -627,6 +630,8 @@ pub struct AgentSessions {
     changes: broadcast::Sender<AgentChange>,
     sessions: Arc<SessionManager>,
     clock: Arc<dyn Fn() -> HostTime + Send + Sync>,
+    /// The agents typed by hand, whose questions the gate guards as well.
+    observed: OnceLock<Arc<ObservationHub>>,
 }
 
 impl std::fmt::Debug for AgentSessions {
@@ -647,7 +652,15 @@ impl AgentSessions {
             changes: broadcast::channel(CHANGES).0,
             sessions,
             clock: Arc::new(clock),
+            observed: OnceLock::new(),
         }
+    }
+
+    /// From now on the gate also asks `hub` about agents typed by hand. The
+    /// first hub stays. Its lock is taken under the record lock, so nothing
+    /// may call back here from a hub batch.
+    pub fn guard_observed(&self, hub: Arc<ObservationHub>) {
+        let _ = self.observed.set(hub);
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, Book> {
@@ -1173,7 +1186,12 @@ impl AgentSessions {
             } else if matches!(mode, GateMode::UserSend | GateMode::ContextSend) || meta.agent {
                 Err(hard(Refusal::Unknown))
             } else {
-                Ok(())
+                // An agent the user typed has no record, and no confirmation
+                // to offer: its question is answered in its pane.
+                self.observed
+                    .get()
+                    .map_or(Ok(()), |hub| hub.gate_input(id))
+                    .map_err(hard)
             };
         };
         let record = &book.records[&key];
