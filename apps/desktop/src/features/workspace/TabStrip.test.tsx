@@ -1139,6 +1139,53 @@ describe("TabStrip", () => {
     }
   });
 
+  it.each(["cancel", "withdraw"])(
+    "starts a queued question empty after %s and keeps its own draft across a split",
+    async (end) => {
+      const events: SessionEvents[] = [];
+      const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+      const [a] = open(app, home, 1);
+      await show(app, WIDE);
+      await running(app, a!);
+      const source = focusedOf(app, a!);
+      const withdrawn = new AbortController();
+      const first = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" }, withdrawn.signal);
+      const password = page.getByRole("dialog").getByLabelText("Password");
+      await expect.element(password).toHaveFocus();
+      await userEvent.keyboard("d");
+      const second = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      if (end === "cancel") await userEvent.keyboard("{Escape}");
+      else withdrawn.abort();
+      expect(await first).toEqual({ kind: "cancel" });
+      await expect.element(password).toHaveFocus();
+      await expect.element(password).toHaveValue("");
+      await userEvent.keyboard("q");
+      const divided = app.tabs.splitPane("row");
+      if (!divided.ok) throw new Error(divided.reason);
+      const target = app.activeController()!;
+      await expect.poll(() => target.getStatus().kind).toBe("running");
+      await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+      const typed: string[] = [];
+      const leaked: string[] = [];
+      const stops = [
+        target.terminal.onData((data) => typed.push(data)),
+        source.terminal.onData((data) => leaked.push(data)),
+      ];
+      try {
+        await userEvent.keyboard("j");
+        app.tabs.focusNeighbor("left");
+        await expect.element(password).toHaveFocus();
+        await expect.element(password).toHaveValue("q");
+        await userEvent.keyboard("r{Enter}");
+        expect(await second).toEqual({ kind: "secret", value: "qr" });
+        expect(typed).toEqual(["j"]);
+        expect(leaked).toEqual([]);
+      } finally {
+        for (const stop of stops) stop.dispose();
+      }
+    },
+  );
+
   it("gives a prompt the keyboard again when its selected pane is drawn anew", async () => {
     const events: SessionEvents[] = [];
     const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
