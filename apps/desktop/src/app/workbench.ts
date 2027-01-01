@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing, handKeyboard, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
+import {
+  composing,
+  handKeyboard,
+  noFieldSince,
+  noNewOverlaySince,
+  overlayHasFocus,
+} from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -528,17 +534,19 @@ export class Workbench {
 
   /**
    * Hands the keyboard to the active pane in the next frame, unless the person goes to a text field
-   * before it. `mayFocus` is asked again in that frame, and by a pane drawn meanwhile.
+   * or another overlay before it. `mayFocus` is asked again in that frame, and by a pane drawn
+   * meanwhile.
    */
   focusActivePane(mayFocus?: () => boolean): void {
     if (!this.#finishing) this.workspace.noteChoice();
     const noField = noFieldSince();
+    const noNewOverlay = noNewOverlaySince();
     // A call while a late handoff may still move the keyboard is a part of it, as its dismissal.
     const late = mayFocus ?? (this.#late?.() ? this.#late : undefined);
     this.#late = late;
     // Wait a frame: a split or new tab mounts its view first.
     requestAnimationFrame(() => {
-      const may = this.mayTakeKeyboard() && (late?.() ?? true) && noField();
+      const may = this.mayTakeKeyboard() && (late?.() ?? true) && noField() && noNewOverlay();
       if (late && this.#late === late) this.#late = undefined;
       if (may) this.finishPick(() => this.focusShownPane());
     });

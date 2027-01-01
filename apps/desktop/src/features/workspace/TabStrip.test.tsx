@@ -24,6 +24,7 @@ import {
   type LocalShellView,
   type ProjectView,
   type SessionClient,
+  type SessionEvents,
   type SessionSpec,
   type SettingsClient,
 } from "@/ipc/index.ts";
@@ -51,12 +52,14 @@ async function setup({
   projectPath = "/srv/api",
   settings,
   holdOpen,
+  onSessionEvents,
 }: {
   localShells?: () => Promise<LocalShellView[]>;
   projectPath?: string;
   settings?: SettingsClient;
   /** Opens wait for it before they reach the fake. */
   holdOpen?: Promise<void>;
+  onSessionEvents?: (events: SessionEvents) => void;
 } = {}): Promise<Setup> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -87,10 +90,11 @@ async function setup({
     sessions: {
       ...sessions,
       ...(localShells ? { localShells } : {}),
-      ...(holdOpen
+      ...(holdOpen || onSessionEvents
         ? {
             open: async (...args: Parameters<SessionClient["open"]>) => {
               await holdOpen;
+              onSessionEvents?.(args[2]);
               return sessions.open(...args);
             },
           }
@@ -1007,6 +1011,98 @@ describe("TabStrip", () => {
     await expect
       .poll(() => document.activeElement?.closest("[data-pane-id]")?.getAttribute("data-pane-id"))
       .toBe(app.workspace.activeTab?.focused);
+  });
+
+  it.each(["another tab", "another pane"])(
+    "hands the keyboard from an existing prompt to %s when explicitly chosen",
+    async (destination) => {
+      const events: SessionEvents[] = [];
+      const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+      const [a] = open(app, home, 1);
+      await show(app, WIDE);
+      await running(app, a!);
+      const source = focusedOf(app, a!);
+      if (destination === "another tab") {
+        const [b] = open(app, home, 1);
+        await running(app, b!);
+        app.tabs.showTab(a!);
+      } else {
+        const divided = app.tabs.splitPane("row");
+        if (!divided.ok) throw new Error(divided.reason);
+        await running(app, a!);
+        app.tabs.focusNeighbor("left");
+      }
+      await expect.poll(() => document.activeElement).toBe(source.terminal.textarea);
+      void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      const password = page.getByRole("dialog").getByLabelText("Password");
+      await expect.element(password).toHaveFocus();
+      if (destination === "another tab") app.tabs.cycleTab(1);
+      else app.tabs.focusNeighbor("right");
+      const target = app.activeController()!;
+      expect(target).not.toBe(source);
+      await expect.poll(() => target.getStatus().kind).toBe("running");
+      await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+      const typed: string[] = [];
+      const stop = target.terminal.onData((data) => typed.push(data));
+      try {
+        await userEvent.keyboard("j");
+        expect(typed).toEqual(["j"]);
+      } finally {
+        stop.dispose();
+      }
+    },
+  );
+
+  it("keeps a reopened tab menu ahead of a pending Session info focus return", async () => {
+    const { app, home } = await setup();
+    const [a] = open(app, home, 1);
+    await show(app);
+    await running(app, a!);
+    await expect.poll(() => document.activeElement).toBe(focusedOf(app, a!).terminal.textarea);
+    app.tabs.showSessionInfo(a);
+    const dialog = page.getByRole("dialog", { name: "Terminal", exact: true });
+    const close = dialog.getByRole("button", { name: "Close", exact: true }).last();
+    await expect.element(close).toHaveFocus();
+
+    // Hold just the pane-focus frame scheduled by closing the dialog.
+    // Layout and the new menu's own work keep using real animation frames.
+    const nativeFrame = window.requestAnimationFrame.bind(window);
+    const returnFocus = app.focusActivePane.bind(app);
+    let returning: FrameRequestCallback | undefined;
+    const delayed = vi.spyOn(app, "focusActivePane").mockImplementationOnce((mayFocus) => {
+      const frame = vi.spyOn(window, "requestAnimationFrame").mockImplementationOnce((callback) => {
+        returning = callback;
+        return nativeFrame(() => undefined);
+      });
+      try {
+        returnFocus(mayFocus);
+      } finally {
+        frame.mockRestore();
+      }
+    });
+    try {
+      await close.click();
+      await expect.element(dialog).not.toBeInTheDocument();
+      expect(returning).toBeDefined();
+      tabEl(a!)!.focus();
+      await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+      const menu = page.getByRole("menu", { name: "Actions for Terminal" });
+      await expect
+        .element(menu.getByRole("menuitem", { name: "Close", exact: true }))
+        .toHaveFocus();
+      returning!(performance.now());
+      expect(menu.element().contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{End}{ArrowRight}");
+      await expect
+        .element(
+          page
+            .getByRole("menu", { name: "Session", exact: true })
+            .getByRole("menuitem", { name: /Session Info/u }),
+        )
+        .toHaveFocus();
+    } finally {
+      delayed.mockRestore();
+    }
   });
 
   it("renames by double click and by F2, and Escape keeps the name", async () => {
