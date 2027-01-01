@@ -1099,6 +1099,46 @@ describe("TabStrip", () => {
     }
   });
 
+  it("keeps what was typed into a prompt through a split until it is answered", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    const answered = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    await userEvent.keyboard("d");
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    const target = app.activeController()!;
+    await expect.poll(() => target.getStatus().kind).toBe("running");
+    await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+    const typed: string[] = [];
+    const leaked: string[] = [];
+    const stops = [
+      target.terminal.onData((data) => typed.push(data)),
+      source.terminal.onData((data) => leaked.push(data)),
+    ];
+    try {
+      await userEvent.keyboard("j");
+      await expect.element(password).toHaveValue("d");
+      app.tabs.focusNeighbor("left");
+      await expect.element(password).toHaveFocus();
+      await userEvent.keyboard("q{Enter}");
+      expect(await answered).toEqual({ kind: "secret", value: "dq" });
+      // The next question, also for the same login, starts empty.
+      void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      await expect.element(password).toHaveFocus();
+      await expect.element(password).toHaveValue("");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const stop of stops) stop.dispose();
+    }
+  });
+
   it("gives a prompt the keyboard again when its selected pane is drawn anew", async () => {
     const events: SessionEvents[] = [];
     const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });

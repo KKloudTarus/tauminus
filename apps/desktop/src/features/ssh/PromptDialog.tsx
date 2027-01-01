@@ -31,7 +31,11 @@ const CANCEL: AnswerSpec = { kind: "cancel" };
  * other panes stay usable while one connect waits. Escape cancels. Focus goes
  * back to where it was once the question closes.
  */
-export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
+export function PromptDialog({ prompt, onAnswer: answer }: PromptDialogProps) {
+  const onAnswer = (given: AnswerSpec) => {
+    drafts.delete(prompt);
+    answer(given);
+  };
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   return (
@@ -254,6 +258,12 @@ interface Field {
   echo: boolean;
 }
 
+/**
+ * What is typed into a question that waits, for a pane that is drawn anew. Only in memory: it goes
+ * when the question is answered or cancelled, and with the question itself.
+ */
+const drafts = new WeakMap<PromptKind, string[]>();
+
 function SecretsForm({
   prompt,
   title,
@@ -271,7 +281,7 @@ function SecretsForm({
   onAnswer: (values: string[]) => void;
   onCancel: () => void;
 }) {
-  const [values, setValues] = useState(() => fields.map(() => ""));
+  const [values, setValues] = useState(() => drafts.get(prompt) ?? fields.map(() => ""));
   const baseId = useId();
   const firstRef = useRef<HTMLInputElement>(null);
   useInitialFocus(firstRef, prompt);
@@ -314,6 +324,7 @@ function SecretsForm({
             onChange={(event) => {
               const next = [...values];
               next[index] = event.target.value;
+              drafts.set(prompt, next);
               setValues(next);
             }}
             className="tm-input"
