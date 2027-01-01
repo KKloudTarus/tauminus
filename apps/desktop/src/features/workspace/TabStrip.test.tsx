@@ -1570,6 +1570,7 @@ describe("TabStrip", () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
+    await running(app, a!);
     await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
@@ -1587,6 +1588,7 @@ describe("TabStrip", () => {
     app.workspace.renameTab(a!, "build");
     await show(app);
     await expect.poll(tabNames).toEqual(["build"]);
+    await running(app, a!);
     await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
