@@ -1277,6 +1277,8 @@ Triggers cannot request YOLO or inherit local launch grants.
   Unconfirmed is a Done; an Interrupted one is a Failed, with its setting.
   There is one notification for each request and each result. A click focuses
   its pane, and does nothing when the run ended or another one holds the pane.
+  On Windows a click counts only while the notification is on the screen, not
+  from the notification centre. Only macOS starts the app from an old one.
 - **Against noise:**
   - Wait a short time (about 1.5 s) before reporting that an agent is Done,
     so an agent that flips between done and working raises nothing.
