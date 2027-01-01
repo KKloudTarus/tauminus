@@ -3688,6 +3688,41 @@ it("preserves all eligible offline cache while filters change during delayed con
   await view.unmount();
 });
 
+it("keeps a tree row chosen before the filter-open frame has arrived", async () => {
+  const f = await fixture();
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible />
+    </div>,
+  );
+  await vi.waitFor(() => expect(row("src")).not.toBeNull());
+  const nativeFrame = window.requestAnimationFrame.bind(window);
+  let pending: FrameRequestCallback | undefined;
+  const frame = vi.spyOn(window, "requestAnimationFrame").mockImplementationOnce((callback) => {
+    pending = callback;
+    return nativeFrame(() => undefined);
+  });
+  try {
+    act(() => {
+      view
+        .getByRole("button", { name: "Filter files", exact: true })
+        .element()
+        .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  } finally {
+    frame.mockRestore();
+  }
+  const filter = view.getByRole("textbox", { name: /^Filter files in / });
+  await filter.fill("src");
+  await userEvent.click(row("src"));
+  expect(document.activeElement).toBe(row("src"));
+  pending?.(performance.now());
+  expect(document.activeElement).toBe(row("src"));
+  await userEvent.keyboard("{ArrowUp}");
+  await expect.element(view.getByRole("treeitem", { name: /^Work/u })).toHaveFocus();
+  await view.unmount();
+});
+
 it("navigates filter-expanded ancestors without saving or relisting them", async () => {
   const f = await fixture();
   await f.files.create("p", "src/inner", "dir");

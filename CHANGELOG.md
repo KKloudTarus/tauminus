@@ -126,6 +126,8 @@ and this project adheres to
 
 ### Fixed
 
+- Opening the file filter of the Inspector no longer takes the keyboard back
+  from a file or folder chosen right after it.
 - A queued SSH question starts with empty fields instead of showing what was
   typed into the previous question, also for the same endpoint.
 - What you typed into a password question stays in the field when you split its
