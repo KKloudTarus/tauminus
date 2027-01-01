@@ -135,7 +135,7 @@ export class BroadcastInput {
   /**
    * A peer that refuses one key gets no more of that line, or the rest would
    * run as another command. One that holds a part of it waits for Ctrl+C, or
-   * for an Enter typed in it.
+   * for an Enter typed in it, and what is typed in it until then stays there.
    */
   readonly #peerLines = new Map<PaneId, PeerLine>();
   /**
@@ -273,6 +273,7 @@ export class BroadcastInput {
     const endsLine = ENDS_LINE.test(data);
     const current = this.#lineOf(from);
     const own = this.#peerLine(from);
+    const alone = own.torn && !interrupt;
     own.open = endsLine ? undefined : current;
     if (endsLine) own.torn = false;
     this.#setLine(from, endsLine ? ++this.#serial : current);
@@ -283,7 +284,13 @@ export class BroadcastInput {
     if (secret && targets.length > 0) {
       this.#heldBack("source", "Broadcast held a secret back: input stayed in its own pane");
     }
-    for (const pane of secret ? [] : targets) {
+    if (!secret && alone && targets.length > 0) {
+      this.#heldBack(
+        "alone",
+        "Broadcast held back: this pane holds part of a line the others do not. Enter or Ctrl+C ends it.",
+      );
+    }
+    for (const pane of secret || alone ? [] : targets) {
       const controller = this.#app.workspace.terminal(pane);
       if (!controller) {
         this.broadcast.remove(pane);

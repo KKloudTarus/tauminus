@@ -1239,6 +1239,7 @@ What a session survives (the expected defaults):
   typed by hand has no such confirmation: answer it in its pane.
 - A broadcast target that refuses one key gets nothing more of that line. One
   that already holds a part of it stays out until Ctrl+C, or Enter in its pane.
+  What is typed in that pane until then stays there, but for Ctrl+C.
   Enter ends a line: the later lines of a here-document are lines of their own.
 
 ## 16 History, logs, recording

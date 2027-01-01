@@ -189,12 +189,42 @@ describe("Workbench broadcast", () => {
     await key("pwd");
     expect(sent()).toEqual(["ls", "pwd"]);
 
-    // Or the user ends it in the pane itself, which ends the line here too.
+    // Or the user ends it in the pane itself.
     await key("x", [1]);
-    two.terminal.input("\r");
-    await after(LINE_HOLD);
+    await key("\r", [], 1);
+    await key("\r");
     await key("id");
     expect(sent()).toEqual(["ls", "pwd", "id"]);
+  });
+
+  it("keeps what is typed in a pane that holds a part of a line there", async () => {
+    const { app, two, sent, key } = await gatedSplit(3);
+    const notify = vi.spyOn(app.hosts, "notify");
+    await key("cd /srv");
+    await key("/old", [1]);
+    // The line goes on elsewhere, so neither its rest nor its Enter goes there.
+    await key("/new", [], 1);
+    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Broadcast held back"));
+    await key("\r", [], 1);
+    expect(sent(0)).toEqual([]);
+    expect(sent(2)).toEqual(["cd /srv", "/old"]);
+
+    // Nor does it run as a line of its own where the line has ended.
+    await key("\r");
+    await key("rm -rf ");
+    await key("old", [1]);
+    await key("\r");
+    await key("tmp", [], 1);
+    expect(sent(0)).toEqual([]);
+    expect(sent(2)).toEqual(["cd /srv", "/old", "\r", "rm -rf ", "old", "\r"]);
+
+    // Ctrl+C still goes everywhere, and all start anew.
+    const interrupted = vi.spyOn(app.terminalInput.automaticInput, "interrupt");
+    await key("\u0003", [], 1);
+    expect(interrupted).toHaveBeenCalledTimes(2);
+    await key("ls", [], 1);
+    expect([sent(0), sent(2).at(-1)]).toEqual([["ls"], "ls"]);
+    expect(two.getStatus().kind).toBe("running");
   });
 
   it("sends a peer's new session nothing of a line the old one missed or held", async () => {
