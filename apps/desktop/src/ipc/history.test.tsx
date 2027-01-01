@@ -932,6 +932,7 @@ describe("History on session exit", () => {
 
     // #925: keep 200 redraws below 4 KiB so they share one parser batch.
     const redraw = erase ? "\rgo 210s\rnow 1\x1b[X2%" : "\rupdated 1\x1b[0m%";
+    const viewportRows = pane.terminal.rows;
     const getLine = vi.spyOn(pane.terminal.buffer.active, "getLine");
     let reads: number;
     try {
@@ -957,7 +958,8 @@ describe("History on session exit", () => {
       },
     ]);
     // Allow one pass over scrollback plus the editable viewport and local match window.
-    expect(reads).toBeLessThan(rows + (pane.terminal.rows + 16) * redraws);
+    // Use the measured grid: a later fit while the session exits can change it.
+    expect(reads).toBeLessThan(rows + (viewportRows + 16) * redraws);
   });
 
   it.each([

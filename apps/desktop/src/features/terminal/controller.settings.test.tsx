@@ -229,6 +229,8 @@ describe("the terminal follows its settings", () => {
       await expect.poll(() => controller.rendererKind).toBe("webgl");
       controller.focus();
       await write(controller, "\x1b[?1004hX\r");
+      // DECSET reports the initial focus; its queued write can still wait for a size.
+      await expect.poll(() => sessions.session.write.mock.calls.flat().join("")).toBe("\x1b[I");
       // The WebGL cursor starts its 600 ms interval after the first blink.
       const cursorTimer = () => {
         const i = intervals.mock.calls.findLastIndex(([, delay]) => delay === 600);
