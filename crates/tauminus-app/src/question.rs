@@ -11,7 +11,7 @@ use tauminus_domain::agent_launch::AgentCli;
 pub fn fingerprint(screen: &str) -> u64 {
     let hasher = BuildHasherDefault::<DefaultHasher>::default();
     if let Some(question) = boxed(screen) {
-        return hasher.hash_one(question);
+        return hasher.hash_one(question.0.replace('\n', " "));
     }
     let lines: Vec<&str> = screen.trim_end().lines().map(str::trim_end).collect();
     hasher.hash_one(lines)
@@ -177,12 +177,53 @@ fn answer_slots(
     (selected == 1).then_some((first..=last, prefix.chars().count()))
 }
 
+/// The text of a question in a box, a line for each row. Two are equal however
+/// they wrap between words.
+#[derive(Debug, Clone)]
+pub struct Question(String);
+
+impl PartialEq for Question {
+    fn eq(&self, other: &Self) -> bool {
+        let spaced = |c| if c == '\n' { ' ' } else { c };
+        self.0.chars().map(spaced).eq(other.0.chars().map(spaced))
+    }
+}
+
+impl Question {
+    /// Whether `now` can be this question drawn further, or cut for another
+    /// width: one starts with the other, up to where either was shortened. A
+    /// row can end at a space or inside a word, so only there do spaces not
+    /// count.
+    pub fn same_drawn(&self, now: &Self) -> bool {
+        let kept = |text: &str| text.split('…').next().unwrap_or_default().trim_end().len();
+        let mut before = &self.0[..kept(&self.0)];
+        let mut now = &now.0[..kept(&now.0)];
+        loop {
+            // Up to the next character other than a space.
+            let (a, b) = (before.trim_start(), now.trim_start());
+            let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) else {
+                return true;
+            };
+            let gaps = (
+                &before[..before.len() - a.len()],
+                &now[..now.len() - b.len()],
+            );
+            let wraps = gaps.0.contains('\n') || gaps.1.contains('\n');
+            if x != y || (gaps.0 != gaps.1 && !wraps) {
+                return false;
+            }
+            before = &a[x.len_utf8()..];
+            now = &b[y.len_utf8()..];
+        }
+    }
+}
+
 /// The question in the box with the last marked or numbered answer, so neither
 /// the selection, nor what is outside the box, nor a wrap between words changes
 /// it: the text above numbered answers, or all of the box, as without numbers a
 /// command can look like an answer. `None` without such a box, or with an answer
 /// below it that has none.
-pub fn boxed(screen: &str) -> Option<String> {
+pub fn boxed(screen: &str) -> Option<Question> {
     let lines: Vec<&str> = screen.lines().collect();
     let last = lines
         .iter()
@@ -206,8 +247,8 @@ pub fn boxed(screen: &str) -> Option<String> {
             }
         })
         .collect();
-    let text = text.join(" ").trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    let text = text.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(Question(text))
 }
 
 const MARKS: [char; 4] = ['❯', '›', '>', '●'];
