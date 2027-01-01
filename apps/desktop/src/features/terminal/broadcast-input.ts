@@ -17,6 +17,23 @@ const HOLD_MS = 500;
 // oxlint-disable-next-line no-control-regex -- these keys are controls
 const ENDS_SECRET = /[\r\n\u0003\u0004]/u;
 
+/** Ends with Enter or Ctrl+C: nothing of a line is left to type on. */
+// oxlint-disable-next-line no-control-regex -- these keys are controls
+const ENDS_LINE = /[\r\n\u0003]$/u;
+
+/** What a pane got of the lines typed or broadcast to it, each known by its number. */
+interface PeerLine {
+  session: string | undefined;
+  /** The line it holds a part of. */
+  open?: number | undefined;
+  /** The unfinished lines it did not get a key of: it gets no more of them. */
+  missed: ReadonlySet<number>;
+  /** It holds a part of a line whose rest it missed, which must not join another. */
+  torn: boolean;
+  /** The last interrupt it took: results of keys sent before say nothing now. */
+  cleared: number;
+}
+
 /**
  * Where a typed key may be mirrored, fixed when the key arrives: a key held
  * past a restore or a broadcast change still goes only where it could go
@@ -114,6 +131,19 @@ export class BroadcastInput {
 
   /** False from each start of a host pane's session until its startup snippets are typed. */
   readonly #startupTyped = new WeakMap<TerminalController, boolean>();
+
+  /**
+   * A peer that refuses one key gets no more of that line, or the rest would
+   * run as another command. One that holds a part of it waits for Ctrl+C, or
+   * for an Enter typed in it.
+   */
+  readonly #peerLines = new Map<PaneId, PeerLine>();
+  /**
+   * The line each pane is on, numbered from {@link #serial}. Panes that took a
+   * key of one line share its number, so the user can type on in any of them.
+   */
+  readonly #lines = new Map<PaneId, { session: string | undefined; line: number }>();
+  #serial = 0;
 
   /** Broadcast panes the maximised tab hid while their source was typed into. */
   readonly #missed = new Set<PaneId>();
@@ -240,14 +270,18 @@ export class BroadcastInput {
     const interrupt = data === "\u0003";
     const ends = ENDS_SECRET.test(data);
     const source = this.#app.workspace.terminal(from);
+    const endsLine = ENDS_LINE.test(data);
+    const current = this.#lineOf(from);
+    const own = this.#peerLine(from);
+    own.open = endsLine ? undefined : current;
+    if (endsLine) own.torn = false;
+    this.#setLine(from, endsLine ? ++this.#serial : current);
+    const sentAt = ++this.#serial;
     const secret = this.secretLatched(from) || source?.atSecretPrompt === true;
     if (secret && !ends) this.#latch(from);
     if (ends) this.#secret.delete(from);
     if (secret && targets.length > 0) {
-      this.#authenticationHeldBack(
-        "source",
-        "Broadcast held a secret back: input stayed in its own pane",
-      );
+      this.#heldBack("source", "Broadcast held a secret back: input stayed in its own pane");
     }
     for (const pane of secret ? [] : targets) {
       const controller = this.#app.workspace.terminal(pane);
@@ -260,12 +294,47 @@ export class BroadcastInput {
           route.acceptance ? "Completion" : "Broadcast",
           "Authentication prompt",
         );
+        this.#miss(pane, current);
         if (route.acceptance) this.#acceptTarget(pane, false);
-        this.#authenticationHeldBack(
+        this.#heldBack(
           `target:${pane}`,
           `Broadcast skipped ${controller.title || "a pane"}: waiting for authentication`,
         );
+      } else if (!interrupt && this.#missesLine(pane, current)) {
+        this.#miss(pane, current);
+        const title = controller.title || "a pane";
+        this.#heldBack(
+          `line:${pane}`,
+          this.#peerLine(pane).torn
+            ? `Broadcast stopped for ${title}: it holds part of a line. Press Ctrl+C here, or Enter or Ctrl+C in that pane.`
+            : `Broadcast skipped ${title}: it missed a part of this line`,
+        );
       } else {
+        const peer = this.#peerLine(pane);
+        const refused = () => {
+          // The user may have chosen the panes anew, and types on from there.
+          if (
+            sentAt > peer.cleared &&
+            route.sourceMembership === this.broadcast.membership(from) &&
+            route.peers.get(pane)?.membership === this.broadcast.membership(pane)
+          )
+            this.#miss(pane, current);
+        };
+        const taken = (ok: boolean) => {
+          if (!ok || sentAt < peer.cleared) return;
+          if (interrupt) {
+            peer.cleared = sentAt;
+            peer.torn = false;
+          }
+          // It types on in the sender's line, so who missed its own misses that.
+          const held = peer.open;
+          if (!endsLine && held !== undefined)
+            for (const other of this.#peerLines.values())
+              if (other.missed.has(held)) other.missed = new Set(other.missed).add(current);
+          peer.open = endsLine ? undefined : current;
+          this.#setLine(pane, endsLine ? ++this.#serial : current);
+          if (!endsLine && peer.missed.has(current)) peer.torn = true;
+        };
         const sourceSession = route.sourceSession;
         const sourceRevision = source && this.#authRevision.get(source);
         const targetRevision = this.#authRevision.get(controller);
@@ -294,28 +363,34 @@ export class BroadcastInput {
           !this.secretLatched(from) &&
           !source?.atSecretPrompt &&
           !this.secretLatched(pane) &&
-          (interrupt || this.takesKeys(controller)) &&
+          (interrupt || (this.takesKeys(controller) && !this.#missesLine(pane, current))) &&
           (!route.acceptance || this.#acceptTarget(pane, false));
         if (interrupt)
-          void this.automaticInput.interrupt(
-            controller,
-            "Broadcast interrupt",
-            () => controller.interrupt(),
-            valid,
-            guards,
-          );
+          void this.automaticInput
+            .interrupt(
+              controller,
+              "Broadcast interrupt",
+              () => controller.interrupt(),
+              valid,
+              guards,
+              refused,
+            )
+            .then(taken);
         else
-          void this.automaticInput.send(
-            controller,
-            "Broadcast",
-            () => controller.typeShared(data),
-            valid,
-            false,
-            false,
-            false,
-            route.sourceAdmission,
-            guards,
-          );
+          void this.automaticInput
+            .send(
+              controller,
+              "Broadcast",
+              () => controller.typeShared(data),
+              valid,
+              false,
+              false,
+              false,
+              route.sourceAdmission,
+              guards,
+              refused,
+            )
+            .then(taken);
       }
     }
     // Any line, whatever its route: what comes next may be a password, a
@@ -366,7 +441,7 @@ export class BroadcastInput {
             else this.#latch(from);
           }
           if (held.keys.some(({ route }) => this.#targetsOf(from, route).length > 0)) {
-            this.#authenticationHeldBack(
+            this.#heldBack(
               "source",
               "Broadcast held a secret back: a password prompt showed while keys were held",
             );
@@ -430,7 +505,45 @@ export class BroadcastInput {
     }
   }
 
-  #authenticationHeldBack(kind: string, message: string): void {
+  /** A new session is on a new line: what others hold of the old one never ends. */
+  #lineOf(pane: PaneId): number {
+    const known = this.#lines.get(pane);
+    if (known && known.session === this.#app.workspace.terminal(pane)?.sessionId) return known.line;
+    for (const peer of this.#peerLines.values())
+      if (known && peer.open === known.line) peer.torn = true;
+    return ++this.#serial;
+  }
+
+  #setLine(pane: PaneId, line: number): void {
+    this.#lines.set(pane, { session: this.#app.workspace.terminal(pane)?.sessionId, line });
+  }
+
+  /** A new session holds nothing, but must not get the rest of a line either. */
+  #peerLine(pane: PaneId): PeerLine {
+    const session = this.#app.workspace.terminal(pane)?.sessionId;
+    let peer = this.#peerLines.get(pane);
+    if (!peer || peer.session !== session) {
+      const missed = new Set(peer?.missed);
+      if (peer?.open !== undefined) missed.add(peer.open);
+      peer = { session, missed, torn: false, cleared: 0 };
+      this.#peerLines.set(pane, peer);
+    }
+    return peer;
+  }
+
+  #missesLine(pane: PaneId, line: number): boolean {
+    const peer = this.#peerLine(pane);
+    return peer.torn || peer.missed.has(line);
+  }
+
+  #miss(pane: PaneId, line: number): void {
+    const peer = this.#peerLine(pane);
+    const unfinished = new Set([...this.#lines.values()].map((known) => known.line));
+    peer.missed = new Set([...peer.missed].filter((known) => unfinished.has(known)).concat(line));
+    if (peer.open !== undefined) peer.torn = true;
+  }
+
+  #heldBack(kind: string, message: string): void {
     const now = Date.now();
     if (now - (this.#heldBackAt.get(kind) ?? 0) < 2000) return;
     this.#heldBackAt.set(kind, now);
@@ -552,6 +665,8 @@ export class BroadcastInput {
   retain(open: ReadonlySet<PaneId>): void {
     this.broadcast.retain(open);
     for (const pane of this.#secret.keys()) if (!open.has(pane)) this.#secret.delete(pane);
+    for (const lines of [this.#peerLines, this.#lines])
+      for (const pane of lines.keys()) if (!open.has(pane)) lines.delete(pane);
   }
 
   isStarting(pane: TerminalController): boolean {

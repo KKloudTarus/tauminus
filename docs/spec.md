@@ -1237,6 +1237,9 @@ What a session survives (the expected defaults):
 - Snippets and broadcast skip agent sessions in **Needs input** and report the
   skipped sessions, unless the user confirms that session separately. An agent
   typed by hand has no such confirmation: answer it in its pane.
+- A broadcast target that refuses one key gets nothing more of that line. One
+  that already holds a part of it stays out until Ctrl+C, or Enter in its pane.
+  Enter ends a line: the later lines of a here-document are lines of their own.
 
 ## 16 History, logs, recording
 

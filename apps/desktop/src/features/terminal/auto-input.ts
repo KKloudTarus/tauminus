@@ -178,6 +178,7 @@ export class AutomaticInput {
     deliver: () => void,
     valid = () => true,
     guards: readonly AgentInputGuardView[] = [],
+    report?: (entry: SendReport) => void,
   ): Promise<boolean> {
     // Earlier keys not yet sent must not follow it.
     this.#epochs.set(controller, (this.#epochs.get(controller) ?? 0) + 1);
@@ -186,7 +187,18 @@ export class AutomaticInput {
     // whether the pane's writer can take it, refusing it as busy otherwise.
     const session = controller.sessionId;
     if (session !== undefined) this.#queues.delete(session);
-    return this.send(controller, action, deliver, valid, false, false, true, undefined, guards);
+    return this.send(
+      controller,
+      action,
+      deliver,
+      valid,
+      false,
+      false,
+      true,
+      undefined,
+      guards,
+      report,
+    );
   }
 
   send(

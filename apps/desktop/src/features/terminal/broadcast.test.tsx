@@ -11,7 +11,7 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { SessionClient } from "@/ipc/index.ts";
+import type { AgentsClient, SessionClient } from "@/ipc/index.ts";
 
 import { Workbench } from "@/app/workbench.ts";
 
@@ -20,9 +20,13 @@ afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
 
-function shell(hosts = fakeHosts(), sessions: SessionClient = fakeSessions): Workbench {
+function shell(
+  hosts = fakeHosts(),
+  sessions: SessionClient = fakeSessions,
+  gateInput: AgentsClient["gateInput"] = () => ({ kind: "allowed" }),
+): Workbench {
   const made = new Workbench({
-    gateInput: () => ({ kind: "allowed" }),
+    gateInput,
     sessions,
     hosts,
     vault: fakeVault(),
@@ -49,6 +53,10 @@ const deaf: SessionClient = {
     return session;
   },
 };
+
+const after = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** A line's Enter holds the keys after it for half a second. */
+const LINE_HOLD = 600;
 
 /** Shows the active tab, so its panes open their sessions. */
 async function show(app: Workbench) {
@@ -93,6 +101,33 @@ async function heldSplit() {
   return { app, one, write, on, sent };
 }
 
+/** Panes broadcasting to each other, whose agents ask when told to. */
+async function gatedSplit(count = 2) {
+  let asking: readonly (string | undefined)[] = [];
+  const app = shell(undefined, deaf, (session) =>
+    asking.includes(session)
+      ? { kind: "skipped", reason: "the agent is waiting", confirmation: null, busy: false }
+      : { kind: "allowed" },
+  );
+  app.workspace.newTab(HOME_TERMINAL);
+  for (let made = 1; made < count; made++) app.commands.run("pane.splitRight");
+  await show(app);
+  const panes = paneIds(app.workspace.activeTab!.root).map((id) => app.workspace.terminal(id)!);
+  await vi.waitFor(() => {
+    for (const pane of panes) expect(pane.getStatus().kind).toBe("running");
+  });
+  const calls = panes.map((pane) => vi.spyOn(pane, "typeShared"));
+  const sent = (pane = 1) => calls[pane]!.mock.calls.map(([data]) => data);
+  const key = async (data: string, asks: readonly number[] = [], from = 0) => {
+    asking = asks.map((pane) => panes[pane]!.sessionId);
+    panes[from]!.terminal.input(data);
+    await after(data === "\r" ? LINE_HOLD : 20);
+    asking = [];
+  };
+  app.commands.run("broadcast.tab");
+  return { app, one: panes[0]!, two: panes[1]!, sent, key };
+}
+
 describe("Workbench broadcast", () => {
   it("types into running peers in the same tab", async () => {
     const app = shell();
@@ -123,6 +158,105 @@ describe("Workbench broadcast", () => {
     // A closed pane leaves at once.
     app.workspace.closePane(right);
     expect(app.terminalInput.broadcast.has(right!)).toBe(false);
+  });
+
+  it("sends a peer that refused a key nothing more of that line", async () => {
+    const { sent, key } = await gatedSplit();
+    await key("cd /srv ", [1]);
+    // Ctrl+D ends no line that holds text.
+    await key("\u0004");
+    await key("&& rm -rf old");
+    await key("\r");
+    expect(sent()).toEqual([]);
+    await key("ls");
+    expect(sent()).toEqual(["ls"]);
+  });
+
+  it("keeps a peer that holds a part of a line out until that part is gone", async () => {
+    const { app, two, sent, key } = await gatedSplit();
+    const interrupted = vi.spyOn(two, "interrupt");
+    await key("ls");
+    await key(" -l", [1]);
+    await key("\r");
+    await key("pwd");
+    // A refused Ctrl+C leaves the part where it is.
+    vi.spyOn(app.terminalInput.automaticInput, "interrupt").mockResolvedValueOnce(false);
+    await key("\u0003");
+    await key("pwd");
+    expect(sent()).toEqual(["ls"]);
+    await key("\u0003");
+    expect(interrupted).toHaveBeenCalled();
+    await key("pwd");
+    expect(sent()).toEqual(["ls", "pwd"]);
+
+    // Or the user ends it in the pane itself, which ends the line here too.
+    await key("x", [1]);
+    two.terminal.input("\r");
+    await after(LINE_HOLD);
+    await key("id");
+    expect(sent()).toEqual(["ls", "pwd", "id"]);
+  });
+
+  it("sends a peer's new session nothing of a line the old one missed or held", async () => {
+    const { two, sent, key } = await gatedSplit();
+    let session = two.sessionId;
+    vi.spyOn(two, "sessionId", "get").mockImplementation(() => session);
+    const opened = session;
+    session = undefined;
+    await key("cd /srv && ");
+    session = opened;
+    await key("rm -rf old");
+    await key("\r");
+    expect(sent()).toEqual([]);
+    await key("ls");
+    expect(sent()).toEqual(["ls"]);
+
+    // Torn on one line, then replaced in the middle of the next.
+    await key(" -l", [1]);
+    await key("\r");
+    await key("cd /srv && ");
+    session = `${opened}0`;
+    await key("rm -rf old");
+    expect(sent()).toEqual(["ls"]);
+  });
+
+  it("follows a line the user types on in another pane", async () => {
+    const { sent, key } = await gatedSplit(3);
+    await key("cd /srv && ", [2]);
+    await key("rm -rf old", [], 1);
+    await key("\r", [], 1);
+    expect(sent(2)).toEqual([]);
+    expect(sent(0)).toEqual(["rm -rf old", "\r"]);
+    await key("ls");
+    expect(sent(2)).toEqual(["ls"]);
+
+    // What was typed in the first pane itself counts as held there.
+    await key(" -l", [0], 1);
+    await key("\r", [], 1);
+    await key("pwd", [], 1);
+    expect(sent(0)).toEqual(["rm -rf old", "\r"]);
+  });
+
+  it("keeps a peer out of a line another pane typed a key into", async () => {
+    const { sent, key } = await gatedSplit();
+    await key("cd /srv && ", [1]);
+    // The user answers the agent there, and the first pane gets that key too.
+    await key("1", [], 1);
+    expect(sent(0)).toEqual(["1"]);
+    await key("\u007f");
+    await key("rm -rf old");
+    await key("\r");
+    expect(sent()).toEqual([]);
+  });
+
+  it("joins no line to what peers hold once the source has a new session", async () => {
+    const { one, sent, key } = await gatedSplit();
+    const session = vi.spyOn(one, "sessionId", "get");
+    await key("cd /srv && ");
+    session.mockReturnValue("another");
+    await key("rm -rf old");
+    await key("\r");
+    expect(sent()).toEqual(["cd /srv && "]);
   });
 
   it("sends broadcast input only after a saved peer finishes opening", async () => {
@@ -158,6 +292,9 @@ describe("Workbench broadcast", () => {
     source.terminal.input("early", true);
     finishOpen();
     await vi.waitFor(() => expect(peer.status.kind).toBe("running"));
+    // The rest of the line it missed stays here too.
+    source.terminal.input(" bird\r", true);
+    await after(LINE_HOLD);
     source.terminal.input("ready", true);
     await expect.poll(() => writes.join("")).toBe("ready");
   });
@@ -574,6 +711,8 @@ describe("Workbench broadcast", () => {
     two.retry();
     await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
     asks.mockReturnValue(false);
+    one.terminal.input("\r");
+    await after(LINE_HOLD);
     one.terminal.input("w");
     expect(typed).toHaveBeenCalledExactlyOnceWith("w");
   });
