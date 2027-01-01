@@ -5,7 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { expect, test } from "vitest";
 import { syncViewport } from "./viewport-sync.ts";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
@@ -16,7 +16,7 @@ const settled = async () => {
 };
 
 /** The first row shown after one notch up, in a terminal of 21 rows, 4 shown. */
-async function wheel(options: { webkit: boolean; filledFirst: boolean; fontSize?: number }) {
+async function wheel(options: { optimized: boolean; filledFirst: boolean; fontSize?: number }) {
   const host = document.createElement("div");
   document.body.append(host);
   const terminal = new Terminal({ cols: 12, rows: 4, scrollback: 60, allowProposedApi: true });
@@ -28,7 +28,7 @@ async function wheel(options: { webkit: boolean; filledFirst: boolean; fontSize?
     if (options.filledFirst) await fill();
     terminal.open(host);
     syncViewport(terminal);
-    if (options.webkit) optimizeWebKitScrollback(terminal);
+    if (options.optimized) optimizeScrollback(terminal);
     if (!options.filledFirst) await fill();
     await settled();
     if (options.fontSize) {
@@ -55,16 +55,16 @@ async function wheel(options: { webkit: boolean; filledFirst: boolean; fontSize?
 }
 
 test.each([false, true])(
-  "the wheel scrolls a terminal filled before it was opened (WebKit scrollback: %s)",
-  async (webkit) => {
-    const usual = await wheel({ webkit, filledFirst: false });
+  "the wheel scrolls a terminal filled before it was opened (optimized scrollback: %s)",
+  async (optimized) => {
+    const usual = await wheel({ optimized, filledFirst: false });
     expect(usual).toBeLessThan(17);
-    expect(await wheel({ webkit, filledFirst: true })).toBe(usual);
+    expect(await wheel({ optimized, filledFirst: true })).toBe(usual);
   },
 );
 
 test("the wheel starts from the rows shown after the font size changed", async () => {
-  const row = await wheel({ webkit: false, filledFirst: false, fontSize: 24 });
+  const row = await wheel({ optimized: false, filledFirst: false, fontSize: 24 });
   // One notch is 50 pixels, less than three rows of this size.
   expect(row).toBeGreaterThanOrEqual(14);
   expect(row).toBeLessThan(17);

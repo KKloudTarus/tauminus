@@ -133,6 +133,8 @@ and this project adheres to
   ([#1312](https://github.com/KKloudTarus/tauminus/issues/1312)).
 - Closing a dialog no longer takes the keyboard from a menu or another dialog
   opened right after it.
+- On Windows, the app uses less memory while several terminals receive much
+  output ([#1028](https://github.com/KKloudTarus/tauminus/issues/1028)).
 - On Windows, a program that fails to start no longer puts its command line,
   which can hold a password or a token, in the log and the error, and the most
   detailed log names the environment a terminal starts with but no longer

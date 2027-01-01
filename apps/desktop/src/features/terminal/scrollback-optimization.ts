@@ -124,7 +124,7 @@ function cellKey(cells: Uint32Array): number {
 }
 
 /** Private xterm.js 6.0.0 integration, applied per terminal. */
-export function optimizeWebKitScrollback(terminal: object): void {
+export function optimizeScrollback(terminal: object): void {
   const core: unknown = Reflect.get(terminal, "_core");
   if (!isBrowserCore(core)) return;
   const service = core._bufferService;

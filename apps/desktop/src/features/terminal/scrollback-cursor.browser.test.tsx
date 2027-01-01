@@ -3,7 +3,7 @@
 
 import { Terminal } from "@xterm/xterm";
 import { expect, test } from "vitest";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 
 async function refresh(terminal: Terminal) {
   const rendered = new Promise<void>((resolve) => {
@@ -22,7 +22,7 @@ test("an inactive cursor retains its DOM until its displayed cells or cursor sta
   document.body.append(host);
   try {
     terminal.open(host);
-    optimizeWebKitScrollback(terminal);
+    optimizeScrollback(terminal);
     terminal.focus();
     terminal.blur();
     const write = async (data: string) => {

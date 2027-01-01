@@ -4,7 +4,7 @@
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Terminal as HeadlessTerminal } from "@xterm/headless";
 import { expect, test } from "vitest";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 
 function write(output: string) {
   return (terminal: HeadlessTerminal) =>
@@ -24,7 +24,7 @@ test("a shared scrollback preserves wrapped cells, styles and scrollback across 
     return { terminal, serialize };
   });
   const [control, candidate] = pair;
-  optimizeWebKitScrollback(candidate!.terminal);
+  optimizeScrollback(candidate!.terminal);
 
   function snapshot({ terminal, serialize }: (typeof pair)[number]) {
     const buffer = terminal.buffer.active;
@@ -46,7 +46,7 @@ test("a shared scrollback preserves wrapped cells, styles and scrollback across 
     const core: unknown = Reflect.get(candidate!.terminal, "_core");
     if (typeof core !== "object" || core === null) throw new Error("Missing xterm core");
     const filter: unknown = Reflect.get(core, "_scrollEventFilter");
-    if (typeof filter !== "function") throw new Error("Missing WebKit scroll event filter");
+    if (typeof filter !== "function") throw new Error("Missing scroll event filter");
     const offerScroll = (): unknown =>
       Reflect.apply(filter, core, [candidate!.terminal.buffer.active.viewportY]);
     expect(offerScroll()).toBe(true);
@@ -71,7 +71,7 @@ test("erasing one row preserves the wrap flags of matching history rows", async 
   const options = { cols: 8, rows: 3, scrollback: 30, allowProposedApi: true };
   const control = new HeadlessTerminal(options);
   const candidate = new HeadlessTerminal(options);
-  optimizeWebKitScrollback(candidate);
+  optimizeScrollback(candidate);
   try {
     const terminals = [control, candidate];
     await Promise.all(terminals.map(write("a".repeat(80) + "\u001b[1;8H\u001b[1J")));
@@ -99,7 +99,7 @@ test("full repeated history retains independent wrap flags and reuses the live r
   const options = { cols: 13, rows: 4, scrollback: 10_000, allowProposedApi: true };
   const control = new HeadlessTerminal(options);
   const candidate = new HeadlessTerminal(options);
-  optimizeWebKitScrollback(candidate);
+  optimizeScrollback(candidate);
   const terminals = [control, candidate];
   type PhysicalRow = {
     _data: Uint32Array;
@@ -164,7 +164,7 @@ test("a reset installs recycling on the replacement ring and trims the correct m
   const options = { cols: 8, rows: 3, scrollback: 12, allowProposedApi: true };
   const control = new HeadlessTerminal(options);
   const candidate = new HeadlessTerminal(options);
-  optimizeWebKitScrollback(candidate);
+  optimizeScrollback(candidate);
   const terminals = [control, candidate];
   const writeBoth = (text: string) => Promise.all(terminals.map(write(text)));
   try {
@@ -188,7 +188,7 @@ test("wrapping a wide character in a one-row pane preserves the cleared history 
   const options = { cols: 4, rows: 1, scrollback: 8, allowProposedApi: true };
   const control = new HeadlessTerminal(options);
   const candidate = new HeadlessTerminal(options);
-  optimizeWebKitScrollback(candidate);
+  optimizeScrollback(candidate);
   try {
     await Promise.all([control, candidate].map(write("abcd\r\nabcd\x1b[4G\u754c")));
     expect(historySnapshot(control).slice(0, 2)).toEqual([

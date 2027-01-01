@@ -121,7 +121,7 @@ import { hardenParser } from "./repeat-guard.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
 import { syncViewport } from "./viewport-sync.ts";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
 
 /** What xterm.js sends back for a program's query (DA, DSR, OSC colours, DECRQM). */
@@ -375,7 +375,7 @@ function integratedShell(data: string): string | undefined {
 
 /** Observe each rendered run before the next parser operation can edit it.
  * xterm 6 exposes only a batch-level onWriteParsed. Its buffer service
- * also reports wraps that WebKit viewport sync coalesces. */
+ * also reports wraps that viewport sync coalesces. */
 function observeHistory(
   terminal: Terminal,
   recorder: CommandRecorder,
@@ -4245,8 +4245,9 @@ export class TerminalController {
     } else {
       this.terminal.open(host);
       syncViewport(this.terminal);
-      if (isWebKitGtk(globalThis.navigator?.userAgent ?? "")) {
-        optimizeWebKitScrollback(this.terminal);
+      const userAgent = globalThis.navigator?.userAgent ?? "";
+      if (isWebKitGtk(userAgent) || /\bWindows NT\b/u.test(userAgent)) {
+        optimizeScrollback(this.terminal);
       }
       this.#markLigatures();
       this.#watchPointer();
