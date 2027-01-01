@@ -3341,47 +3341,21 @@ mod tests {
         }
     }
 
-    fn failed_mapping_setup_keeps_outside_mapping(second: bool) {
+    #[test]
+    fn a_mapping_is_cleaned_up_only_if_the_fixture_created_it() {
         let share = r"\\localhost\fixture";
-        let own = ("Z:".to_owned(), share.to_owned());
-        let other = ("Y:".to_owned(), share.to_owned());
-        let mut attempts = [
-            TestMapping::new(&own.0, share),
-            TestMapping::new(&other.0, share),
-        ];
-        let mut current = Vec::new();
-        if second {
-            attempts[0].create(|| current.push(own.clone()));
+        let current = [("Z:".to_owned(), share.to_owned())];
+        for created in [true, false] {
+            let mut mapping = TestMapping::new("Z:", share);
+            let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // When it fails, another process has taken the letter for the same share.
+                mapping.create(|| assert!(created, "the fixture could not create its mapping"));
+            }));
+            assert_eq!(setup.is_ok(), created);
+            let mut removed = Vec::new();
+            mapping.cleanup(&current, |letter| removed.push(letter.to_owned()));
+            assert_eq!(removed, if created { vec!["Z:"] } else { Vec::new() });
         }
-        let outside = if second { other } else { own.clone() };
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            attempts[usize::from(second)].create(|| {
-                // Another process took this letter before the fixture could create it.
-                current.push(outside.clone());
-                panic!("the fixture could not create its mapping");
-            });
-        }));
-        assert!(failed.is_err());
-        let after = current.clone();
-        let mut removed = Vec::new();
-        for attempt in &attempts {
-            attempt.cleanup(&after, |letter| {
-                removed.push(letter.to_owned());
-                current.retain(|(mapped, _)| mapped != letter);
-            });
-        }
-        assert_eq!(current, vec![outside]);
-        assert_eq!(removed, if second { vec![own.0] } else { Vec::new() });
-    }
-
-    #[test]
-    fn failed_mapping_setup_of_the_first_letter_keeps_an_outside_mapping() {
-        failed_mapping_setup_keeps_outside_mapping(false);
-    }
-
-    #[test]
-    fn failed_mapping_setup_of_the_second_letter_keeps_an_outside_mapping() {
-        failed_mapping_setup_keeps_outside_mapping(true);
     }
 
     /// Removes by force each of `made` that still maps its share, as a
@@ -3426,13 +3400,12 @@ mod tests {
         let before = mapped();
         let free = free_letters();
         let (own, other) = (free[0].clone(), free[1].clone());
-        let mut own_mapping = TestMapping::new(&own, &share);
         let mut other_mapping = TestMapping::new(&other, &share);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _launches = Launches {
                 held: std::rc::Rc::clone(&turn.held),
             };
-            own_mapping.create(|| map(&own, &share, false));
+            map(&own, &share, false);
             other_mapping.create(|| {
                 ps(&format!(
                     "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
@@ -3441,9 +3414,8 @@ mod tests {
             std::panic::panic_any(FAILURE);
         }));
         let after = mapped();
-        // The assertions inspect `after`, but even a broken cleanup must not
-        // leave either of this test's mappings on the computer.
-        own_mapping.cleanup(&after, |letter| unmap(letter, false));
+        // Only the other letter: the cleanup under test removed its own, and a
+        // mapping found there now could be another process's.
         other_mapping.cleanup(&after, |letter| unmap(letter, false));
         match failed {
             Err(error) if error.downcast_ref::<&str>() == Some(&FAILURE) => {}
