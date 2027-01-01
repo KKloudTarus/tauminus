@@ -1400,6 +1400,41 @@ async fn gemini_folder_trust_in_a_short_pane_keeps_the_choices_but_hides_the_tit
     assert_eq!(typed.activity(), Some(Activity::Idle));
 }
 
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_in_a_narrow_pane_wraps_the_title() {
+    let dialog = " \
+4. Be specific for the best results
+
+ℹ Skipping project agents due to
+  untrusted folder. To enable, ensure
+  that the project root is trusted.
+
+ ╭────────────────────────────────────╮
+ │                                    │
+ │ Do you trust the files in this     │
+ │ folder?                            │
+ │                                    │
+ │ Trusting a folder allows Gemini    │
+ │ CLI to load its local              │
+ │ configurations.                    │
+ │                                    │
+ │ ● 1. Trust folder (g45)            │
+ │   2. Trust parent folder (opw)     │
+ │   3. Don't trust                   │
+ │                                    │
+ ╰────────────────────────────────────╯";
+    let typed = Typed::open(TerminalSize::new(40, 37).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed
+        .shows(&format!("\x1b[?1049h{}", dialog.replace('\n', "\r\n")))
+        .await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+}
+
 #[test]
 fn gemini_folder_trust_blocks_both_sends_during_a_working_report() {
     let agent = "gemini-cli";
