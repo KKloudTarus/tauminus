@@ -281,6 +281,9 @@ const currentHostsRow = () =>
     .find((el) => el.getAttribute("aria-current") === "page");
 const paneWithKeyboard = () => document.activeElement?.closest("[data-pane-id]") ?? undefined;
 const paneView = (pane: PaneId) => document.querySelector<HTMLElement>(`[data-pane-id="${pane}"]`);
+/** Waits until `pane` has the keyboard, which it takes in a later frame than the one that shows it. */
+const keyboardInPane = (pane: PaneId) =>
+  waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
 
 /** What the terminal of `pane` shows. */
 function screen(app: Workbench, pane: PaneId): string {
@@ -927,6 +930,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
         dirty: true,
       });
       expect(made.view.state.doc.toString()).toBe(text);
+      await keyboardInPane(made.work.pane);
       window.tauminusSentToHost = [];
       await userEvent.keyboard("j");
       await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -973,6 +977,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     await expect
       .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
       .not.toBeInTheDocument();
+    await keyboardInPane(made.work.pane);
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
   });
@@ -1007,6 +1012,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
         dirty: true,
       });
       expect(made.view.state.doc.toString()).toBe(made.text);
+      await keyboardInPane(made.work.pane);
       window.tauminusSentToHost = [];
       await userEvent.keyboard("j");
       await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -1041,6 +1047,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     await chooseReleaseReviewTab(made.app);
     expect(made.editor!.getSnapshot().asking).toBeUndefined();
     expect(made.view.state.doc.toString()).toBe(made.text);
+    await keyboardInPane(made.work.pane);
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -1088,6 +1095,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
       path: "notes.txt",
       dirty: false,
     });
+    await keyboardInPane(made.work.pane);
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -1108,6 +1116,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     made.app.setPaletteOpen(true);
     await chooseReleaseReviewTab(made.app);
     expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
+    await keyboardInPane(made.work.pane);
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await settle();
@@ -1123,6 +1132,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     await chooseReleaseReviewTab(made.app);
     await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId));
     expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
+    await keyboardInPane(made.work.pane);
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await settle();
