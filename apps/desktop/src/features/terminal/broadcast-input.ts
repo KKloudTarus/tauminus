@@ -332,7 +332,8 @@ export class BroadcastInput {
             route.sourceMembership === this.broadcast.membership(from) &&
             route.peers.get(pane)?.membership === this.broadcast.membership(pane)
           )
-            this.#miss(pane, current);
+            // After a Ctrl+C that did not come through, its line is not whole for anyone.
+            this.#miss(pane, current, interrupt || !this.#holdsMissed(pane, own, current));
         };
         const taken = (ok: boolean) => {
           if (!ok || sentAt < peer.cleared) return;
@@ -379,10 +380,13 @@ export class BroadcastInput {
           !this.secretLatched(pane) &&
           (interrupt || this.takesKeys(controller)) &&
           (!route.acceptance || this.#acceptTarget(pane, false));
+        // A key sent before may have reached the pane only after this one was typed.
         const valid = () =>
-          !interrupt && this.#missesLine(pane, current)
-            ? "It missed a part of this line"
-            : allowed();
+          !interrupt && this.#holdsMissed(pane, own, current)
+            ? "It holds another line"
+            : !interrupt && this.#missesLine(pane, current)
+              ? "It missed a part of this line"
+              : allowed();
         if (interrupt)
           void this.automaticInput
             .interrupt(

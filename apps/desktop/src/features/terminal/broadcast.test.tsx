@@ -102,9 +102,9 @@ async function heldSplit() {
 }
 
 /** Panes broadcasting to each other, whose agents ask when told to. */
-async function gatedSplit(count = 2) {
+async function gatedSplit(count = 2, sessions = deaf) {
   let asking: readonly (string | undefined)[] = [];
-  const app = shell(undefined, deaf, async (session) =>
+  const app = shell(undefined, sessions, async (session) =>
     asking.includes(session)
       ? { kind: "skipped", reason: "the agent is waiting", confirmation: null, busy: false }
       : { kind: "allowed" },
@@ -299,6 +299,55 @@ describe("Workbench broadcast", () => {
     await key("rm -rf old");
     await key("\r");
     expect(sent()).toEqual(["cd /srv && "]);
+  });
+
+  it("joins no line to what a slow peer took only after the next key was typed", async () => {
+    let arrive!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    const { one, sent, key } = await gatedSplit(2, {
+      ...deaf,
+      async open(spec, size, events) {
+        const session = await deaf.open(spec, size, events);
+        vi.spyOn(session, "writeAutomatic").mockImplementation(async () => {
+          await slow;
+          return { kind: "allowed" };
+        });
+        return session;
+      },
+    });
+    const session = vi.spyOn(one, "sessionId", "get");
+    await key("cd /srv && ");
+    await vi.waitFor(() => expect(sent()).toEqual(["cd /srv && "]));
+    session.mockReturnValue("another");
+    await key("rm -rf old");
+    arrive();
+    await key("\r");
+    expect(sent()).toEqual(["cd /srv && "]);
+  });
+
+  it("joins nothing to what a pane holds after it refused the sender's Ctrl+C", async () => {
+    let busy: string | undefined;
+    const { one, two, sent, key } = await gatedSplit(3, {
+      ...deaf,
+      async open(spec, size, events) {
+        const session = await deaf.open(spec, size, events);
+        vi.spyOn(session, "writeAutomatic").mockImplementation(async (data) =>
+          data === "\u0003" && session.id === busy
+            ? { kind: "skipped", reason: "busy", confirmation: null, busy: true }
+            : { kind: "allowed" },
+        );
+        return session;
+      },
+    });
+    busy = two.sessionId;
+    await key("rm -rf /srv");
+    vi.spyOn(one, "sessionId", "get").mockReturnValue("another");
+    await key("\u0003");
+    await key("ls", [], 2);
+    await key("\r", [], 2);
+    expect(sent()).toEqual(["rm -rf /srv"]);
   });
 
   it("sends broadcast input only after a saved peer finishes opening", async () => {
