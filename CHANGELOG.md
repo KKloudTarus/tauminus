@@ -126,6 +126,9 @@ and this project adheres to
 
 ### Fixed
 
+- What you typed into a password question stays in the field when you split its
+  pane. It is kept in memory only, until you answer or cancel the question
+  ([#1314](https://github.com/KKloudTarus/tauminus/issues/1314)).
 - A new split made while a password or host key question has the keyboard is
   selected and gets the keyboard. The question stays in its own pane, and
   selecting that pane gives it the keyboard again, so an answer typed there no
