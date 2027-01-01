@@ -259,10 +259,8 @@ test("a stalled terminal fails the frame budget while the webview still receives
       await new Promise<void>((resolve) => terminal.write("\x1b[?2026h", resolve));
       // The terminal reads the mode in a later task, and may draw more than once until then.
       drawnAtStall = drawn;
-      for (let i = 0; i < 12; i++) {
-        // oxlint-disable-next-line no-await-in-loop -- keep the webview refreshing during the stall
-        await new Promise(requestAnimationFrame);
-      }
+      // Stay below xterm's 1 s synchronized-output safety timeout even at a low frame rate.
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }, terminal);
     expect(drawn).toBe(drawnAtStall);
     expect(result.source).toBe("xterm");

@@ -809,26 +809,35 @@ it.each(["start", "end"])(
   async (boundary) => {
     let polls = 0;
     let completedAt = 0;
-    const result = await scenario(
-      "frame boundary fixture",
-      undefined,
-      undefined,
-      () => {
-        if (boundary === "start") stall();
-      },
-      () => {
-        polls += 1;
-        if (polls < 4) return false;
-        if (boundary === "end") stall();
-        completedAt = performance.timeOrigin + performance.now();
-        return true;
-      },
-      2000,
-    );
-    expect(result.completed).toBe(true);
-    expect(result.endedAt).toBeGreaterThanOrEqual(completedAt);
-    expect(result.maxGapMs).toBeGreaterThan(140);
-    expect(result.droppedShare).toBeGreaterThan(0.05);
+    const requestFrame = window.requestAnimationFrame.bind(window);
+    // This fixture measures a wall-clock block, not the compositor's queued display times.
+    const frames = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback) => requestFrame(() => callback(performance.now())));
+    try {
+      const result = await scenario(
+        "frame boundary fixture",
+        undefined,
+        undefined,
+        () => {
+          if (boundary === "start") stall();
+        },
+        () => {
+          polls += 1;
+          if (polls < 4) return false;
+          if (boundary === "end") stall();
+          completedAt = performance.timeOrigin + performance.now();
+          return true;
+        },
+        2000,
+      );
+      expect(result.completed).toBe(true);
+      expect(result.endedAt).toBeGreaterThanOrEqual(completedAt);
+      expect(result.maxGapMs).toBeGreaterThan(140);
+      expect(result.droppedShare).toBeGreaterThan(0.05);
+    } finally {
+      frames.mockRestore();
+    }
   },
 );
 
