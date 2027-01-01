@@ -59,8 +59,15 @@ async fn two_devices_sync_through_a_bare_repository_that_holds_only_ciphertext()
         .unwrap();
     assert!(status.success());
     let url = bare.to_string_lossy().into_owned();
-    let a_git = Arc::new(Git::local(&url, root.join("a-clone"), None));
-    let b_git = Arc::new(Git::local(&url, root.join("b-clone"), None));
+    let global = root.join("identity.gitconfig");
+    std::fs::write(
+        &global,
+        "[author]\nname = Author\nemail = author@example.invalid\n\
+         [committer]\nname = Committer\nemail = committer@example.invalid\n",
+    )
+    .unwrap();
+    let a_git = Arc::new(Git::local(&url, root.join("a-clone"), Some(global.clone())));
+    let b_git = Arc::new(Git::local(&url, root.join("b-clone"), Some(global)));
     let key = create(a_git.as_ref(), "correct horse", Kdf::LEAST).unwrap();
     let b_key = join(b_git.as_ref(), "correct horse").unwrap();
     let a = Remote::new(a_git.clone(), key, root.join("a-state.json"));
@@ -139,16 +146,16 @@ fn assert_private_bounded_history(bare: &Path) {
     let log = Command::new("git")
         .arg("-C")
         .arg(bare)
-        .args(["log", "--format=%an <%ae>", BRANCH])
+        .args(["log", "--format=%an <%ae>%n%cn <%ce>", BRANCH])
         .output()
         .unwrap();
     assert!(log.status.success());
-    let authors = String::from_utf8_lossy(&log.stdout);
+    let identities = String::from_utf8_lossy(&log.stdout);
     assert!(
-        authors
+        identities
             .lines()
             .all(|l| l == "Tauminus <sync@tauminus.invalid>"),
-        "{authors}"
+        "{identities}"
     );
     // A few syncs, a few commits; never more than the history kept.
     let count = Command::new("git")
@@ -162,7 +169,7 @@ fn assert_private_bounded_history(bare: &Path) {
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(authors.lines().count(), count);
+    assert_eq!(identities.lines().count(), 2 * count);
     assert!((1..=8).contains(&count), "{count}");
 }
 

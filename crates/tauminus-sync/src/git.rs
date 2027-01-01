@@ -182,9 +182,6 @@ impl Git {
             "core.fsmonitor=false",
             "submodule.recurse=false",
             "commit.gpgSign=false",
-            // Commits carry no name of the user's or the device's.
-            "user.name=Tauminus",
-            "user.email=sync@tauminus.invalid",
             // No reflog keeps a replaced commit's objects from `prune`.
             "core.logAllRefUpdates=false",
             // No gc of git's own choosing: with nothing kept, one after a
@@ -210,6 +207,11 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS", "")
+            // Override both inherited identities and Git's author/committer settings.
+            .env("GIT_AUTHOR_NAME", "Tauminus")
+            .env("GIT_AUTHOR_EMAIL", "sync@tauminus.invalid")
+            .env("GIT_COMMITTER_NAME", "Tauminus")
+            .env("GIT_COMMITTER_EMAIL", "sync@tauminus.invalid")
             // Commit times tell the target when, not where: no time zone.
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00+0000")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00+0000");
