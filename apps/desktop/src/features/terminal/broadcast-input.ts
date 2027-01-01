@@ -307,6 +307,13 @@ export class BroadcastInput {
           `target:${pane}`,
           `Broadcast skipped ${controller.title || "a pane"}: waiting for authentication`,
         );
+      } else if (!interrupt && this.#holdsMissed(pane, own, current)) {
+        // Its own line is whole, and goes on once the user types there again.
+        this.#miss(pane, current, false);
+        this.#heldBack(
+          `line:${pane}`,
+          `Broadcast skipped ${controller.title || "a pane"}: it holds a line this pane missed. Press Ctrl+C here, or Enter or Ctrl+C in that pane.`,
+        );
       } else if (!interrupt && this.#missesLine(pane, current)) {
         this.#miss(pane, current);
         const title = controller.title || "a pane";
@@ -516,13 +523,12 @@ export class BroadcastInput {
     }
   }
 
-  /** A new session is on a new line: what others hold of the old one never ends. */
+  /** A new session is on a new line. */
   #lineOf(pane: PaneId): number {
     const known = this.#lines.get(pane);
-    if (known && known.session === this.#app.workspace.terminal(pane)?.sessionId) return known.line;
-    for (const peer of this.#peerLines.values())
-      if (known && peer.open === known.line) peer.torn = true;
-    return ++this.#serial;
+    return known && known.session === this.#app.workspace.terminal(pane)?.sessionId
+      ? known.line
+      : ++this.#serial;
   }
 
   #setLine(pane: PaneId, line: number): void {
@@ -547,11 +553,17 @@ export class BroadcastInput {
     return peer.torn || peer.missed.has(line);
   }
 
-  #miss(pane: PaneId, line: number): void {
+  /** Whether `pane` holds a part of another line, which the sender missed: the two must not join. */
+  #holdsMissed(pane: PaneId, sender: PeerLine, line: number): boolean {
+    const { open } = this.#peerLine(pane);
+    return open !== undefined && open !== line && sender.missed.has(open);
+  }
+
+  #miss(pane: PaneId, line: number, tears = true): void {
     const peer = this.#peerLine(pane);
     const unfinished = new Set([...this.#lines.values()].map((known) => known.line));
     peer.missed = new Set([...peer.missed].filter((known) => unfinished.has(known)).concat(line));
-    if (peer.open !== undefined) peer.torn = true;
+    if (tears && peer.open !== undefined) peer.torn = true;
   }
 
   #heldBack(kind: string, message: string): void {

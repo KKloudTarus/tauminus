@@ -215,6 +215,12 @@ describe("Workbench broadcast", () => {
     expect(sent(0)).toEqual([]);
     expect(sent(2)).toEqual(["cd /srv", "/old"]);
 
+    // Nor does the next line join what the others still hold, which goes on as it was.
+    await key("ls", [], 1);
+    await key("\r", [], 1);
+    expect(sent(0)).toEqual([]);
+    expect(sent(2)).toEqual(["cd /srv", "/old"]);
+
     // Nor does it run as a line of its own where the line has ended.
     await key("\r");
     await key("rm -rf ");
@@ -276,9 +282,9 @@ describe("Workbench broadcast", () => {
   it("keeps a peer out of a line another pane typed a key into", async () => {
     const { sent, key } = await gatedSplit();
     await key("cd /srv && ", [1]);
-    // The user answers the agent there, and the first pane gets that key too.
+    // The user answers the agent there, which is no part of the first pane's line.
     await key("1", [], 1);
-    expect(sent(0)).toEqual(["1"]);
+    expect(sent(0)).toEqual([]);
     await key("\u007f");
     await key("rm -rf old");
     await key("\r");
