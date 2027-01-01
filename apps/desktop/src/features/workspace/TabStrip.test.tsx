@@ -1047,11 +1047,80 @@ describe("TabStrip", () => {
       try {
         await userEvent.keyboard("j");
         expect(typed).toEqual(["j"]);
+        if (destination === "another tab") app.tabs.cycleTab(-1);
+        else app.tabs.focusNeighbor("left");
+        await expect.element(password).toHaveFocus();
+        await userEvent.keyboard("q");
+        await expect.element(password).toHaveValue("q");
+        expect(typed).toEqual(["j"]);
       } finally {
         stop.dispose();
       }
     },
   );
+
+  it("selects a new split made while a prompt has the keyboard and keeps the prompt", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    const target = app.activeController()!;
+    expect(target).not.toBe(source);
+    await expect.poll(() => target.getStatus().kind).toBe("running");
+    await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+    expect(app.activeController()).toBe(target);
+    const typed: string[] = [];
+    const leaked: string[] = [];
+    const stops = [
+      target.terminal.onData((data) => typed.push(data)),
+      source.terminal.onData((data) => leaked.push(data)),
+    ];
+    try {
+      await userEvent.keyboard("j");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+      await expect.element(password).toHaveValue("");
+      app.tabs.focusNeighbor("left");
+      await expect.element(password).toHaveFocus();
+      expect(app.activeController()).toBe(source);
+      await userEvent.keyboard("q");
+      await expect.element(password).toHaveValue("q");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const stop of stops) stop.dispose();
+    }
+  });
+
+  it("gives a prompt the keyboard again when its selected pane is drawn anew", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    await running(app, a!);
+    const sibling = app.workspace.activeTab!.focused;
+    app.tabs.focusNeighbor("left");
+    await expect.poll(() => document.activeElement).toBe(source.terminal.textarea);
+    void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    const before = password.element();
+    app.workspace.closePane(sibling);
+    await expect.poll(() => before.isConnected).toBe(false);
+    await expect.element(password).toHaveFocus();
+    expect(app.activeController()).toBe(source);
+  });
 
   it("keeps a reopened tab menu ahead of a pending Session info focus return", async () => {
     const { app, home } = await setup();

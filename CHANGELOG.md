@@ -126,6 +126,11 @@ and this project adheres to
 
 ### Fixed
 
+- A new split made while a password or host key question has the keyboard is
+  selected and gets the keyboard. The question stays in its own pane, and
+  selecting that pane gives it the keyboard again, so an answer typed there no
+  longer goes to another session
+  ([#1312](https://github.com/KKloudTarus/tauminus/issues/1312)).
 - Closing a dialog no longer takes the keyboard from a menu or another dialog
   opened right after it.
 - On Windows, a program that fails to start no longer puts its command line,
