@@ -2169,7 +2169,9 @@ fi
             .unwrap();
         let mut seen = Vec::new();
         read_to(&mut handle, PROMPT_END, &mut seen).await;
-        let text = String::from_utf8_lossy(&seen);
+        // The folder is in the prompt's marks, and its name may hold the word.
+        let folder = home.path().canonicalize().unwrap();
+        let text = String::from_utf8_lossy(&seen).replace(&*folder.to_string_lossy(), "");
         assert!(text.contains("hi") && !text.contains("tauminus"), "{text}");
         handle.terminator.kill();
     }
