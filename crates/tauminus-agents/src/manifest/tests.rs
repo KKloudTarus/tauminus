@@ -390,7 +390,7 @@ fn unknown_fields_regions_and_regexes_are_refused() {
     for rules in [
         "[[rules]]\nid = \"typo\"\nstate = \"working\"\ncontain = [\"Working\"]\n",
         "[[rules]]\nid = \"empty\"\nstate = \"working\"\n",
-        "[[rules]]\nid = \"bad_region\"\nregion = \"after_last_promt_marker\"\ncontains = [\"x\"]\n",
+        "[[rules]]\nid = \"bad_region\"\nregion = \"after_last_prompt\"\ncontains = [\"x\"]\n",
         "[[rules]]\nid = \"bad_regex\"\nstate = \"working\"\nregex = [\"[\"]\n",
         "[[rules]]\nid = \"nested\"\nstate = \"working\"\nany = [{ line_regex = [\"[\"] }]\n",
         "[[rules]]\nid = \"bare\"\nnot = [{ contains = [\"x\"] }]\n",

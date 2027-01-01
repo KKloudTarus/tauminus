@@ -2518,7 +2518,7 @@ mod streams {
     /// A child's question of the same kind hides the root's: the keys the root
     /// offered are refused at dispatch.
     #[tokio::test]
-    async fn a_childs_question_withdraws_the_roots_keys() {
+    async fn a_child_question_withdraws_the_roots_keys() {
         use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusRecords, parse_osc};
 
         let world = world();
