@@ -3,7 +3,7 @@
 
 /* oxlint-disable no-await-in-loop -- each step of these tests settles before the next */
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -66,6 +66,10 @@ class Feed implements ConfigFeed {
 }
 
 const controllers: TerminalController[] = [];
+beforeAll(async () => {
+  // These settings tests require WebGL; load its module before timing renderer startup.
+  await import("@xterm/addon-webgl");
+});
 afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
 });
