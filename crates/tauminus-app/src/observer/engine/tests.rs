@@ -2519,10 +2519,11 @@ impl Reports {
             id: None,
         });
         let command = self.0.records().command();
-        for change in sim.tracker.reported(sid(session), command, sim.now) {
+        let now = sim.now;
+        for change in sim.tracker.reported(sid(session), command, now) {
             let tracker = &mut sim.tracker;
             sim.hub
-                .batch(|batch| tracker.apply_report(batch, sid(session), change));
+                .batch(|batch| tracker.apply_report(batch, sid(session), change, now));
         }
     }
 }
@@ -2738,7 +2739,7 @@ fn a_restored_report_marks_what_the_run_showed() {
         };
         let tracker = &mut sim.tracker;
         sim.hub
-            .batch(|batch| tracker.apply_report(batch, sid(1), change));
+            .batch(|batch| tracker.apply_report(batch, sid(1), change, 1));
         let row = sim.hub.snapshot().rows.remove(0);
         (row.restored, row.request, row.status.result_serial)
     };

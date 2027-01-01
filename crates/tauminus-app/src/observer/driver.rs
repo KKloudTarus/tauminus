@@ -39,7 +39,9 @@
 //! itself with OSC 7501: the task asks the session for a reader
 //! ([`ScreenSlot`]) and applies what it says. The reader goes with the run,
 //! its generation and the pane, and with each report the run takes, which
-//! forgets what the screen said. One that lost output, or got no checkpoint,
+//! forgets what the screen said. After a `clear` the next one waits for
+//! [`CLEAR_READ_MS`](super::engine::CLEAR_READ_MS), on the timer that ends
+//! followed runs. One that lost output, or got no checkpoint,
 //! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
 //! one-shot command, has no reader, nor has a stale run while the shell's prompt
 //! stands between it and the terminal. From a return to the prompt until a read
@@ -559,12 +561,13 @@ impl Driver {
             } else {
                 (0, false)
             };
+            let now = self.now();
             let tracker = &mut self.tracker;
             self.hub.batch(|batch| {
                 if tracker.follows(session) {
                     tracker.follow_report(batch, session, command, change, painted, at);
                 } else {
-                    tracker.apply_report(batch, session, change);
+                    tracker.apply_report(batch, session, change, now);
                 }
             });
         }

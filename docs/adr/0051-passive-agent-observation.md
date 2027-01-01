@@ -752,7 +752,10 @@ marks, submitting a line starts that record, even if the reader starts before
 the command prints anything. The terminal view keeps its last title.
 
 There is no reader while the run's records hold an OSC 7501 report, and what
-the screen said before goes with the first report. A `clear` with no report to
+the screen said before goes with the first report. For 1 s after a `clear`
+(`CLEAR_READ_MS`) there is none either: Claude Code sends one on its way out and
+takes its own screen away, so a question answered before it would show as open
+until its exit is heard. A `clear` with no report to
 release changes nothing, the reader included. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,
 IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.

@@ -190,6 +190,11 @@ pub const EDGE_READS: usize = 3;
 /// How long after a `clear` a run known by its reports alone ends. Claude
 /// Code sends `clear` after its trust question and `idle` 1.6 s later.
 pub const CLEAR_ENDS_MS: u64 = 3000;
+/// How long after a `clear` the screen of a run found by its process stays
+/// unread. Claude Code sends one on its way out and takes its own screen away:
+/// a question answered before it would show as open until the exit is heard.
+/// The installed app heard it within 0.6 s, and an open question may take 2 s.
+pub const CLEAR_READ_MS: u64 = 1000;
 
 /// A pane with no process to read: its reports are all there is.
 #[derive(Debug)]
@@ -321,6 +326,8 @@ struct Pane {
     cli: Option<CliId>,
     /// A report or possible suspension invalidated the screen reader.
     reread: bool,
+    /// Until when a `clear` keeps the screen unread ([`CLEAR_READ_MS`]).
+    unread: Option<u64>,
     /// The command the bound run is in: the records' when the latest read
     /// that found it was issued. It takes the changes of no other.
     command: u64,
@@ -394,6 +401,7 @@ impl Pane {
             bound: None,
             cli: None,
             reread: false,
+            unread: None,
             command: 0,
             found: 0,
             verified: 0,
@@ -711,6 +719,7 @@ impl Pane {
         self.seen = None;
         self.bound = None;
         self.cli = None;
+        self.unread = None;
         self.failures = 0;
         self.watch_missing = false;
         self.watch_failures = 0;
@@ -986,17 +995,23 @@ impl RunTracker {
         }
     }
 
-    /// When the next followed run ends by its `clear`.
+    /// When the next wait after a `clear` is over: a followed run ends, or a
+    /// bound run's screen may be read.
     pub fn next_end(&self) -> Option<u64> {
         self.followed
             .values()
             .filter(|pane| pane.down.is_none())
             .filter_map(|pane| pane.ends)
+            .chain(self.panes.values().filter_map(|pane| pane.unread))
             .min()
     }
 
-    /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old.
+    /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old, and lets
+    /// the screens whose wait is over be read.
     pub fn end_due(&mut self, batch: &mut Batch<'_>, now: u64) {
+        for pane in self.panes.values_mut() {
+            pane.unread.take_if(|until| *until <= now);
+        }
         let due: Vec<_> = self
             .followed
             .iter()
@@ -1068,6 +1083,7 @@ impl RunTracker {
         batch: &mut Batch<'_>,
         session: SessionId,
         change: StatusChange,
+        now: u64,
     ) {
         let Some(pane) = self.panes.get_mut(&session) else {
             return;
@@ -1092,6 +1108,11 @@ impl RunTracker {
                     .and_then(|changed| {
                         // A report that changed nothing leaves the reader be.
                         pane.reread |= changed;
+                        if changed {
+                            pane.unread = (report.state
+                                == tauminus_domain::osc_status::StatusState::Clear)
+                                .then_some(now + CLEAR_READ_MS);
+                        }
                         if restored {
                             batch.restored(session, generation, process)?;
                         }
@@ -1107,7 +1128,7 @@ impl RunTracker {
     /// Applies what waits in the records of a pane with a bound run of their
     /// command: what was queued at this moment, so output never holds a bind or
     /// an exit.
-    fn apply_kept(&mut self, batch: &mut Batch<'_>, session: SessionId, cli: &CliId) {
+    fn apply_kept(&mut self, batch: &mut Batch<'_>, session: SessionId, cli: &CliId, now: u64) {
         let Some(pane) = self.panes.get(&session) else {
             return;
         };
@@ -1123,7 +1144,7 @@ impl RunTracker {
             records.drain()
         };
         for change in changes {
-            self.apply_report(batch, session, change);
+            self.apply_report(batch, session, change, now);
         }
     }
 
@@ -1357,13 +1378,16 @@ impl RunTracker {
     }
 
     /// The bound run whose screen is to be read, and its CLI: not while its
-    /// link is down, nor while its program reports itself with OSC 7501, nor
-    /// while it is stale behind a prompt of the shell, until a read finds it
-    /// in front again.
+    /// link is down, nor while its program reports itself with OSC 7501 or has
+    /// just withdrawn its report, nor while it is stale behind a prompt of the
+    /// shell, until a read finds it in front again.
     pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
         let pane = self.panes.get(&session)?;
         let cli = pane.cli.as_ref()?;
-        let hidden = pane.dropped || pane.left_behind() || pane.reported(cli, pane.command);
+        let hidden = pane.dropped
+            || pane.unread.is_some()
+            || pane.left_behind()
+            || pane.reported(cli, pane.command);
         (pane.bound.is_some() && !hidden).then_some((pane.generation, cli))
     }
 
@@ -1600,7 +1624,7 @@ impl RunTracker {
                 // end, such as a mark it wrote itself.
                 if pane.command != probe.command {
                     pane.command = probe.command;
-                    self.apply_kept(batch, session, &candidate.cli);
+                    self.apply_kept(batch, session, &candidate.cli, now);
                 }
                 return Ok(actions);
             }
@@ -1638,7 +1662,7 @@ impl RunTracker {
             });
             // Bind first, then what the CLI reported meanwhile: the row
             // starts at it.
-            self.apply_kept(batch, session, &candidate.cli);
+            self.apply_kept(batch, session, &candidate.cli, now);
             return Ok(actions);
         }
         if confirmed && pane.badge.as_ref() != Some(&candidate.cli) {

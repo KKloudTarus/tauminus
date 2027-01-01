@@ -1603,7 +1603,7 @@ async fn the_screen_is_not_read_while_the_cli_reports_itself() {
     typed
         .output(b"\x1b]7501;app=gemini-cli:state=clear\x07")
         .await;
-    wait(500).await;
+    wait(1500).await;
     assert_eq!(typed.started(), 2);
     assert_eq!(typed.activity(), Some(Activity::NeedsInput));
     assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
@@ -1719,7 +1719,7 @@ async fn a_release_of_nothing_does_not_move_the_silence_deadline() {
         let typed = running("gemini-cli", GEMINI_WORKING).await;
         if released {
             typed.output(format!("{REPORT}{NAMED}").as_bytes()).await;
-            wait(500).await;
+            wait(1500).await;
         }
         assert_eq!(typed.activity(), Some(Activity::Working));
         assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
