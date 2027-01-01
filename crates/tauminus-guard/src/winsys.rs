@@ -815,26 +815,137 @@ fn create(
     }
 }
 
+/// Identify an execution alias by its reparse tag, or an installed package
+/// by the path Windows registers for its full name.
+fn packaged(program: &OsStr) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo,
+        GetFileInformationByHandleEx,
+    };
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+
+    let path = Path::new(program);
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    if within_package(path) {
+        return true;
+    }
+    let Ok(file) = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let Ok(size) = u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()) else {
+        return false;
+    };
+    // SAFETY: the file is live and the buffer matches the information class.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    read != 0 && info.ReparseTag == IO_REPARSE_TAG_APPEXECLINK
+}
+
+fn within_package(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && path.ancestors().skip(1).any(registered_package)
+}
+
+fn registered_package(parent: &Path) -> bool {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
+
+    let Some(name) = parent.file_name() else {
+        return false;
+    };
+    // Full names have five fields separated by underscores. Ordinary
+    // folders need no package manager lookup.
+    if name.to_str().is_none_or(|n| n.split('_').nth(4).is_none()) {
+        return false;
+    }
+    let name = wide(name);
+    let mut registered = vec![0; parent.as_os_str().encode_wide().count() + 1];
+    let Ok(mut len) = u32::try_from(registered.len()) else {
+        return false;
+    };
+    // SAFETY: name is terminated and len counts writable UTF-16 units.
+    let result =
+        unsafe { GetPackagePathByFullName(name.as_ptr(), &raw mut len, registered.as_mut_ptr()) };
+    result == 0
+        && registered
+            .strip_suffix(&[0])
+            .is_some_and(|path| same_name(&std::ffi::OsString::from_wide(path), parent.as_os_str()))
+}
+
 /// Starts a program attached to `console`, suspended. It inherits nothing.
 pub(crate) fn start_in_console(
     console: &PseudoConsole,
     job: &Job,
     start: &Start<'_>,
 ) -> io::Result<Started> {
-    let mut attributes = Attributes::new(2)?;
-    attributes.set(
-        threads::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        console.0 as *const std::ffi::c_void,
-        size_of::<HPCON>(),
-    )?;
-    // Born in the job, so no moment is left in which it could outlive this.
-    let jobs = [job.0.as_raw_handle()];
-    attributes.set(
-        threads::PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        jobs.as_ptr(),
-        size_of_val(&jobs),
-    )?;
-    create(start, &mut attributes, false, None, true)
+    let with_console = |count| {
+        let mut attributes = Attributes::new(count)?;
+        attributes.set(
+            threads::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            console.0 as *const std::ffi::c_void,
+            size_of::<HPCON>(),
+        )?;
+        Ok::<_, io::Error>(attributes)
+    };
+    if !start.application.is_some_and(packaged) {
+        let jobs = [job.0.as_raw_handle()];
+        let mut attributes = with_console(2)?;
+        attributes.set(
+            threads::PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            jobs.as_ptr(),
+            size_of_val(&jobs),
+        )?;
+        return create(start, &mut attributes, false, None, true);
+    }
+    // Packaged processes can escape inherited jobs. During creation only,
+    // Windows' default debugger kill-on-exit covers the gap until assignment.
+    // No user code runs until after detach and the holder records the PID.
+    let protected = Start {
+        flags: start.flags | threads::DEBUG_ONLY_THIS_PROCESS,
+        ..*start
+    };
+    let started = create(&protected, &mut with_console(1)?, false, None, true)?;
+    assign_before_resume(job, &started)?;
+    Ok(started)
+}
+
+fn assign_before_resume(job: &Job, started: &Started) -> io::Result<()> {
+    use windows_sys::Win32::System::Diagnostics::Debug::DebugActiveProcessStop;
+
+    // SAFETY: the job and suspended process are live. Only this thread
+    // created this child, and detaches before the child is resumed.
+    unsafe {
+        if jobs::AssignProcessToJobObject(job.0.as_raw_handle(), started.process.as_raw_handle())
+            == 0
+            || DebugActiveProcessStop(started.pid) == 0
+        {
+            let error = io::Error::last_os_error();
+            if TerminateProcess(started.process.as_raw_handle(), 1) != 0 {
+                DebugActiveProcessStop(started.pid);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Starts a program, running at once, that inherits exactly the three
@@ -1002,6 +1113,67 @@ mod tests {
     use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
     use super::{Start, start_with_handles};
+
+    #[test]
+    fn a_regular_program_is_not_a_store_alias() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(!super::packaged(exe.as_os_str()));
+        assert!(!super::packaged(OsStr::new("pwsh.exe")));
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = dir.path().join("pwsh.exe");
+        File::create(&ordinary).unwrap();
+        assert!(!super::packaged(ordinary.as_os_str()));
+    }
+
+    #[test]
+    #[ignore = "requires TAUMINUS_TEST_PACKAGE_ROOT pointing to a registered MSIX package"]
+    fn an_executable_in_a_package_subfolder_is_packaged() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("TAUMINUS_TEST_PACKAGE_ROOT").unwrap());
+        assert!(super::within_package(&root.join("bin").join("tool.exe")));
+        let temp = tempfile::tempdir().unwrap();
+        let lookalike = temp
+            .path()
+            .join(root.file_name().unwrap())
+            .join("bin/tool.exe");
+        assert!(!super::within_package(&lookalike));
+    }
+
+    fn check_failed_start(job: &super::Job, flags: u32) {
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let cmd = std::env::var_os("ComSpec").unwrap();
+        let child = super::create(
+            &Start {
+                application: Some(&cmd),
+                command_line: OsStr::new("cmd.exe /d /c exit 9"),
+                env: None,
+                cwd: None,
+                flags: CREATE_NO_WINDOW | flags,
+            },
+            &mut super::Attributes::new(1).unwrap(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(super::assign_before_resume(job, &child).is_err());
+        // SAFETY: the process handle stays open while we wait.
+        let ended = unsafe { super::WaitForSingleObject(child.process.as_raw_handle(), 5000) };
+        assert_eq!(ended, super::WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn failed_assignment_ends_the_suspended_child() {
+        // A live non-job handle makes Windows reject the assignment.
+        let invalid = super::Job(File::open("NUL").unwrap().into());
+        check_failed_start(&invalid, super::threads::DEBUG_ONLY_THIS_PROCESS);
+    }
+
+    #[test]
+    fn failed_detach_ends_the_suspended_child() {
+        // Nothing is attached, so assigning succeeds but detaching fails.
+        check_failed_start(&super::Job::new().unwrap(), 0);
+    }
 
     /// The holder is started this way: if its launcher ends right after, it
     /// must not stay suspended with what it inherited.

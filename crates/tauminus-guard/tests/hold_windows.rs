@@ -1467,3 +1467,112 @@ fn a_holder_without_the_pinned_console_host_uses_the_built_in_one() {
         }
     }
 }
+
+/// Run explicitly with a Microsoft Store PowerShell execution alias.
+fn store_shell(place: &Place, script: &str) -> Launch {
+    let alias = std::env::var("TAUMINUS_TEST_PWSH_ALIAS").expect("absolute Store pwsh.exe alias");
+    assert!(std::path::Path::new(&alias).is_absolute());
+    let mut launch = place.powershell(script);
+    launch.argv[0] = alias.into_bytes();
+    for key in [
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "ProgramFiles",
+    ] {
+        let value = std::env::var(key).unwrap();
+        launch
+            .env
+            .push((key.as_bytes().to_vec(), value.into_bytes()));
+    }
+    launch
+}
+
+#[test]
+#[ignore = "requires TAUMINUS_TEST_PWSH_ALIAS pointing to Store PowerShell"]
+fn a_store_shell_survives_reattach_and_returns_its_exit_code() {
+    let place = Place::new();
+    let launch = store_shell(
+        &place,
+        r"
+        [IO.File]::AppendAllText((Join-Path $PWD runs), 'x')
+        Write-Output 'before-detach'
+        $answer = [Console]::ReadLine()
+        Write-Output ('after-attach-' + $answer)
+        exit 513",
+    );
+    let held = place.start(&launch).unwrap();
+    let (mut first, started) = held.attach();
+    assert_eq!(started.failure, None);
+    first.until("before-detach");
+    drop(first);
+    let (mut second, resumed) = held.attach();
+    assert_eq!(resumed.pid, started.pid);
+    second.until("before-detach");
+    second.type_in("ok\r");
+    second.until("after-attach-ok");
+    assert_eq!(second.exit().code, Some(513));
+    assert_eq!(
+        std::fs::read_to_string(place.root.join("runs")).unwrap(),
+        "x"
+    );
+    second.send(&Frame::ExitAck);
+    second.closed();
+    clean(&place, &held);
+}
+
+#[test]
+#[ignore = "requires TAUMINUS_TEST_PWSH_ALIAS pointing to Store PowerShell"]
+fn a_store_shell_dies_with_its_holder() {
+    let place = Place::new();
+    let launch = store_shell(
+        &place,
+        r"
+        [IO.File]::WriteAllText((Join-Path $PWD shellpid), [string]$PID)
+        Write-Output 'shell-running'
+        Start-Sleep -Seconds 60",
+    );
+    let held = place.start(&launch).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    client.until("shell-running");
+    let pid = std::fs::read_to_string(place.root.join("shellpid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        attached.pid, pid,
+        "the observer root must be the actual shell"
+    );
+    let shell = windows_fixture::Opened::open(pid, None).expect("the shell runs");
+    place.end(&held);
+    assert!(shell.ends_within(SOON), "the shell outlived its holder");
+    eventually("the session root to exit", || {
+        (!alive(attached.pid)).then_some(())
+    });
+}
+
+#[test]
+#[ignore = "requires TAUMINUS_TEST_PWSH_ALIAS pointing to Store PowerShell"]
+fn a_store_shell_receives_ctrl_c() {
+    let place = Place::new();
+    let launch = store_shell(
+        &place,
+        r"
+        [Console]::TreatControlCAsInput = $true
+        Write-Output 'reading-interrupt'
+        if ([int][Console]::ReadKey($true).KeyChar -eq 3) { exit 42 }
+        exit 1",
+    );
+    let held = place.start(&launch).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    client.until("reading-interrupt");
+    client.send(&Frame::Signal(Signal::Interrupt));
+    assert_eq!(client.exit().code, Some(42));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
