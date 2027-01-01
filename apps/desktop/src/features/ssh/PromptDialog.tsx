@@ -175,7 +175,13 @@ function TouchPrompt({
         <code className="break-all">{prompt.keyPath}</code>.
       </p>
       <div className={`mt-4 ${ACTIONS}`}>
-        <button ref={cancel} type="button" className="tm-btn" onClick={onCancel}>
+        <button
+          ref={cancel}
+          data-prompt-focus=""
+          type="button"
+          className="tm-btn"
+          onClick={onCancel}
+        >
           Cancel
         </button>
       </div>
@@ -300,6 +306,7 @@ function SecretsForm({
           <span className="mb-1 block whitespace-pre-wrap opacity-80">{field.text}</span>
           <input
             ref={index === 0 ? firstRef : undefined}
+            data-prompt-focus={index === 0 ? "" : undefined}
             type={field.echo ? "text" : "password"}
             autoComplete="off"
             spellCheck={false}
@@ -339,6 +346,7 @@ function Button({
   return (
     <button
       ref={buttonRef}
+      data-prompt-focus={buttonRef ? "" : undefined}
       type={type}
       onClick={onClick}
       className={primary ? "tm-btn tm-btn-primary" : "tm-btn"}

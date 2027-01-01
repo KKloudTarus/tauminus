@@ -1047,6 +1047,12 @@ describe("TabStrip", () => {
       try {
         await userEvent.keyboard("j");
         expect(typed).toEqual(["j"]);
+        if (destination === "another tab") app.tabs.cycleTab(-1);
+        else app.tabs.focusNeighbor("left");
+        await expect.element(password).toHaveFocus();
+        await userEvent.keyboard("q");
+        await expect.element(password).toHaveValue("q");
+        expect(typed).toEqual(["j"]);
       } finally {
         stop.dispose();
       }
@@ -1081,6 +1087,13 @@ describe("TabStrip", () => {
       expect(typed).toEqual(["j"]);
       expect(leaked).toEqual([]);
       await expect.element(password).toHaveValue("");
+      app.tabs.focusNeighbor("left");
+      await expect.element(password).toHaveFocus();
+      expect(app.activeController()).toBe(source);
+      await userEvent.keyboard("q");
+      await expect.element(password).toHaveValue("q");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
     } finally {
       for (const stop of stops) stop.dispose();
     }

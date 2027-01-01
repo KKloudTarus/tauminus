@@ -4545,15 +4545,27 @@ export class TerminalController {
     if (held && !this.#disposed) this.#waitForFocus();
   }
 
-  /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
+  /** Focuses the terminal, or the prompt that is open in its pane. */
   focus(): void {
     if (!this.#canFocus()) {
       this.#cancelFocusWait();
+      this.#focusPrompt();
       return;
     }
     if (this.#host === undefined) return;
     this.#cancelFocusWait();
     this.terminal.focus();
+  }
+
+  /**
+   * Gives the open prompt of this pane the keyboard. Without it another pane would keep the
+   * keyboard, and get what is typed as the answer. A control of the prompt that has it keeps it.
+   */
+  #focusPrompt(): void {
+    if (this.#disposed || this.#unseen || this.#prompts.length === 0) return;
+    const prompt = this.#host?.parentElement?.querySelector("dialog[data-connect-question]");
+    if (!prompt || prompt.contains(document.activeElement)) return;
+    prompt.querySelector<HTMLElement>("[data-prompt-focus]")?.focus();
   }
 
   #canFocus(): boolean {
