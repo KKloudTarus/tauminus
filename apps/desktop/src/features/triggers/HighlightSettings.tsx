@@ -326,8 +326,9 @@ function SetEditor({
         />
         <p className="text-xs opacity-70">
           Patterns are regular expressions; <code>(?i)</code> ignores case. An earlier rule wins
-          where two colour the same text. Other actions run once for each finished line of output,
-          not in full-screen programs; sent text is not sent at a password prompt.
+          where two colour the same text. Notify and capture run once for each finished line of
+          output. Send text answers the line the cursor waits on once output pauses, never a
+          password prompt. None of them run in full-screen programs.
         </p>
         <ol aria-label="Rules" className="flex flex-col gap-2">
           {rules.map((rule, at) => (
