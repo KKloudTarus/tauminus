@@ -177,6 +177,14 @@ const focusedOf = (app: Workbench, tabId: string) => {
   if (!terminal) throw new Error("no terminal");
   return terminal;
 };
+/**
+ * Gives `tabId`'s tab the keyboard. Its pane takes the keyboard in a later frame
+ * than the one that shows it, which would take it from the tab.
+ */
+const focusTab = async (app: Workbench, tabId: string) => {
+  await expect.poll(() => document.activeElement).toBe(focusedOf(app, tabId).terminal.textarea);
+  tabEl(tabId)!.focus();
+};
 /** Connects to the saved host `label` in a new tab and returns the tab's id. */
 function connect(app: Workbench, label: string): string {
   const host = app.hosts.getSnapshot().view.hosts.find((h) => h.label === label);
@@ -540,7 +548,7 @@ describe("TabStrip", () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
     const menu = page.getByRole("menu", { name: "Actions for Terminal" });
     await expect.element(menu).toBeVisible();
@@ -1545,7 +1553,7 @@ describe("TabStrip", () => {
     await running(app, a!);
     focusedOf(app, a!).terminal.write("\u001b]0;vim notes\u0007");
     await expect.poll(tabNames).toEqual(["vim notes"]);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     const field = page.getByRole("textbox", { name: "Tab name" });
     await expect.element(field).toHaveFocus();
@@ -1562,7 +1570,7 @@ describe("TabStrip", () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
@@ -1579,7 +1587,7 @@ describe("TabStrip", () => {
     app.workspace.renameTab(a!, "build");
     await show(app);
     await expect.poll(tabNames).toEqual(["build"]);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
     await userEvent.keyboard("{Backspace}{Enter}");
