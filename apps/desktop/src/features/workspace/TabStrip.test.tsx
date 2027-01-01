@@ -994,6 +994,10 @@ describe("TabStrip", () => {
     await close.click();
     await expect.element(dialog).not.toBeInTheDocument();
 
+    // The dialog gives the keyboard back to the pane in a later frame,
+    // which would take it from the tab.
+    await expect.poll(() => document.activeElement).toBe(focusedOf(app, a!).terminal.textarea);
+
     // Reachable and closable by keyboard from the tab menu, returning focus to the active pane.
     tabEl(a!)!.focus();
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
