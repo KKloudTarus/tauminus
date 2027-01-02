@@ -76,6 +76,41 @@ function session(runtimeId: string, startOrder: number): AgentRowView {
   };
 }
 
+it("regroups on opener changes and keeps a detached worker until it ends", () => {
+  const client = new EmittingAgents();
+  const store = new AgentsStore(client);
+  store.start();
+  const a = session("a", 1);
+  const b = session("b", 2);
+  const worker = {
+    ...session("child", 3),
+    call: {
+      session: "s",
+      openedBy: a.key,
+      state: "working" as const,
+      headless: true,
+      firstLine: "Task",
+      startedMs: 100,
+      stoppedMs: null,
+      branch: null,
+      hasHeld: false,
+      error: null,
+    },
+  };
+  client.emit({ kind: "rows", rows: [worker, b, a] });
+  const roots = () => store.getSnapshot().groups[0]!.rows;
+  expect(roots()[0]!.workers).toEqual([worker]);
+  const moved = { ...worker, call: { ...worker.call, openedBy: b.key } };
+  client.emit({ kind: "row", row: moved });
+  expect(roots()[0]!.workers).toBeUndefined();
+  expect(roots()[1]!.workers).toEqual([moved]);
+  client.emit({ kind: "removed", key: b.key });
+  expect(roots()).toEqual([a, moved]);
+  client.emit({ kind: "row", row: { ...moved, call: { ...moved.call, state: "ended" } } });
+  expect(store.getSnapshot().rows).toEqual([a]);
+  store.dispose();
+});
+
 it("treats snapshots as baselines and emits only the attention attached to a row change", () => {
   const client = new EmittingAgents();
   const store = new AgentsStore(client);

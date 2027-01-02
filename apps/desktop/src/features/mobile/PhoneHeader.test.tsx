@@ -95,6 +95,30 @@ describe("Phone screen headers", () => {
     expect(getComputedStyle(title).fontSize).toBe("28px");
   });
 
+  it("counts both asking workers under one idle opener", async () => {
+    const root = agent("parent", "idle", null);
+    const workers = ["first", "second"].map((id) => {
+      const worker = agent(id, "needsInput", null);
+      worker.call = {
+        session: id,
+        openedBy: root.key,
+        state: "asking" as const,
+        headless: false,
+        firstLine: null,
+        startedMs: null,
+        stoppedMs: null,
+        branch: null,
+        hasHeld: false,
+        error: null,
+      };
+      return worker;
+    });
+    const groups = groupRows([root, ...workers]);
+    expect(groups.map((group) => [group.id, group.rows.length])).toEqual([["idle", 1]]);
+    const view = await render(<PhoneHeader screen="Agents" groups={groups} />);
+    await expect.element(view.getByText("2 need attention")).toBeVisible();
+  });
+
   it("uses the list's actual groups, including failed idle agents", async () => {
     const groups = groupRows([
       { ...agent("a", "idle", "failed"), unseen: true },

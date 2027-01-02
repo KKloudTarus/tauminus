@@ -37,6 +37,13 @@
   min-height: 48px;
   width: 100%;
 }
+.tm-phone-agent-row:has([data-worker]) {
+  border-top: 0;
+}
+.tm-agent-row-touch > [data-worker] {
+  min-height: 44px;
+  padding-block: 4px;
+}
 .tm-agent-row-front > button,
 .tm-agent-action-sheet button {
   min-height: 44px;

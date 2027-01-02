@@ -31,12 +31,15 @@ export const AGENT_GROUPS: readonly AgentGroup[] = [
 ];
 
 /** A backend row with the requesting device's pending cancel, when present. */
-export type ListedAgent = AgentRowView & { readonly cancelling?: true };
+export type ListedAgent = AgentRowView & {
+  readonly cancelling?: true;
+  readonly workers?: ListedAgent[];
+};
 
 /** What the table reads of a run, started from the app or found in a terminal. */
 export type StatusRow = Pick<
   ListedAgent,
-  "activity" | "result" | "unseen" | "stale" | "inputKind" | "cancelling"
+  "activity" | "result" | "unseen" | "stale" | "inputKind" | "cancelling" | "call"
 > & { readonly cli?: string | null; readonly cliId?: string };
 
 export function isInProgress(row: Pick<AgentRowView, "activity">): boolean {
@@ -115,7 +118,7 @@ export function displayStatus(row: StatusRow): DisplayStatus {
   }
   if (row.cancelling) return { group: "working", word: "Working", tip: "Cancelling…" };
   if (activity === "starting" || activity === "working") {
-    const tip = activity === "starting" ? "Starting" : "Working";
+    const tip = activity === "starting" || row.call?.state === "opening" ? "Starting" : "Working";
     return { group: "working", word: "Working", tip };
   }
   // `unseen` is never set for a cancel, or without a result.
@@ -195,6 +198,10 @@ export function compareRunOrder<T extends OrderedRow>(
   keyOf: (row: T) => string,
 ): number {
   if (a.unseen !== b.unseen) return a.unseen ? -1 : 1;
+  return launchOrder(a, b, keyOf);
+}
+
+function launchOrder<T extends OrderedRow>(a: T, b: T, keyOf: (row: T) => string): number {
   if (a.startOrder !== b.startOrder) return a.startOrder < b.startOrder ? -1 : 1;
   const keyA = keyOf(a);
   const keyB = keyOf(b);
@@ -203,6 +210,32 @@ export function compareRunOrder<T extends OrderedRow>(
 
 function compareRows(a: AgentRowView, b: AgentRowView): number {
   return compareRunOrder(a, b, (row) => agentKeyId(row.key));
+}
+
+export function compareWorkers(a: ListedAgent, b: ListedAgent): number {
+  return launchOrder(a, b, (row) => agentKeyId(row.key));
+}
+
+/** Keep the stream rows flat. Only the groups own the parent/worker links. */
+function roots(rows: readonly ListedAgent[]): ListedAgent[] {
+  const byKey = new Map(rows.map((row) => [agentKeyId(row.key), row]));
+  const children = new Map<ListedAgent, ListedAgent[]>();
+  const top: ListedAgent[] = [];
+  for (const row of rows) {
+    const by = row.call?.openedBy;
+    const parent = by && typeof by !== "string" ? byKey.get(agentKeyId(by)) : undefined;
+    if (!parent) top.push(row);
+    else {
+      const workers = children.get(parent);
+      if (workers) workers.push(row);
+      else children.set(parent, [row]);
+    }
+  }
+  function family(row: ListedAgent): ListedAgent {
+    const workers = children.get(row);
+    return workers ? { ...row, workers: workers.toSorted(compareWorkers).map(family) } : row;
+  }
+  return top.map(family);
 }
 
 /**
@@ -218,7 +251,7 @@ export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
     idle: [],
     unknown: [],
   };
-  for (const row of rows.toSorted(compareRows)) byGroup[displayStatus(row).group].push(row);
+  for (const row of roots(rows).toSorted(compareRows)) byGroup[displayStatus(row).group].push(row);
   return AGENT_GROUPS.flatMap((group) => {
     const members = byGroup[group.id];
     return members.length === 0 ? [] : [{ ...group, rows: members }];
@@ -228,7 +261,7 @@ export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
 /** Host identity survives a rename. Unseen changes reorder rows only inside their host. */
 export function groupByHost(rows: readonly ListedAgent[], label: (host: string | null) => string) {
   const hosts = new Map<string | null, ListedAgent[]>();
-  for (const row of rows) {
+  for (const row of roots(rows)) {
     const id = row.key.hostId;
     const members = hosts.get(id);
     if (members) members.push(row);

@@ -71,6 +71,11 @@ const EMPTY: AgentsSnapshot = {
   at: 0,
 };
 
+function openerId(row: ListedAgent): string | undefined {
+  const opener = row.call?.openedBy;
+  return typeof opener === "string" ? opener : opener ? agentKeyId(opener) : undefined;
+}
+
 /**
  * Whether `rows` changed in a way that moves a row: a row added or gone, or
  * one whose group or unseen mark changed. A change of `changedMs` or `stale`
@@ -82,6 +87,7 @@ function needsRegroup(before: readonly ListedAgent[], rows: readonly ListedAgent
   for (const row of rows) {
     const was = old.get(agentKeyId(row.key));
     if (!was || was.unseen !== row.unseen) return true;
+    if (openerId(was) !== openerId(row)) return true;
     if (displayStatus(was).group !== displayStatus(row).group) return true;
   }
   return false;
@@ -97,9 +103,13 @@ function reuseGroups(
   rows: readonly ListedAgent[],
 ): AgentGroupRows[] {
   const fresh = new Map(rows.map((row) => [agentKeyId(row.key), row]));
+  function replace(row: ListedAgent): ListedAgent {
+    const next = fresh.get(agentKeyId(row.key)) ?? row;
+    return row.workers ? { ...next, workers: row.workers.map(replace) } : next;
+  }
   return groups.map((group) => ({
     ...group,
-    rows: group.rows.map((row) => fresh.get(agentKeyId(row.key)) ?? row),
+    rows: group.rows.map(replace),
   }));
 }
 
@@ -277,6 +287,11 @@ export class AgentsStore {
 
   #apply(event: AgentListEventView): void {
     if (this.#disposed) return;
+    if (event.kind === "row" && event.row.call?.state === "ended") {
+      event = { kind: "removed", key: event.row.key };
+    } else if (event.kind === "rows") {
+      event = { ...event, rows: event.rows.filter((row) => row.call?.state !== "ended") };
+    }
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
     for (const device of ["desktop", "phone"] as const) {
