@@ -736,6 +736,30 @@ struct SocketDial {
     root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
+/// Takes a private lock already on disk, never through a link. A missing,
+/// busy or unreadable lock is no proof that a session has ended.
+pub fn try_session_lock(path: &Path) -> Option<std::fs::File> {
+    // The program can write to this folder too: a link is not followed.
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = options.open(path).ok()?;
+    if !lock.metadata().ok()?.is_file() {
+        return None;
+    }
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
 impl SocketDial {
     fn file(&self, kind: &str) -> PathBuf {
         self.holders.folder.join(format!("{}.{kind}", self.id))
@@ -744,25 +768,7 @@ impl SocketDial {
     /// Whether the holder is dead for certain: it has its lock for as long as
     /// it lives. A refused connection alone may be a full queue.
     fn dead(&self) -> bool {
-        // The program can write to this folder too: a link is not followed.
-        let mut options = std::fs::File::options();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            options.custom_flags(
-                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-            );
-        }
-        let lock = options.open(self.file("lock"));
-        lock.is_ok_and(|lock| {
-            lock.metadata().is_ok_and(|meta| meta.is_file()) && lock.try_lock().is_ok()
-        })
+        try_session_lock(&self.file("lock")).is_some()
     }
 
     #[cfg(unix)]

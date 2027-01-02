@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use super::program::{self, Program};
 
 mod files;
+pub(crate) use files::sweep_launch_files;
 #[cfg(test)]
 mod tests;
 

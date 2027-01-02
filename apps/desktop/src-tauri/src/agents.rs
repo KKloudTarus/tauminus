@@ -46,6 +46,7 @@ mod tests;
 mod worker;
 #[cfg(test)]
 pub(crate) use tests::runtime::{Opened, Quiet, app_with_test_agents, open_agent};
+pub(crate) use worker::sweep_launch_files;
 
 /// Whether a capability can be used, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]

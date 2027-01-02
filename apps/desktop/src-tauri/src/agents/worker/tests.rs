@@ -45,7 +45,7 @@ async fn server_uses_the_pinned_prefix_environment_and_folder_then_reaps() {
         lines.next_line().await.unwrap().unwrap(),
         format!(
             "{}/home with space/app-server/two words/ready",
-            root.path().display()
+            root.path().canonicalize().unwrap().display()
         )
     );
     drop(input);
@@ -169,4 +169,104 @@ fn relative_files_share_a_private_subfolder_and_roll_back_together() {
             .is_none()
     );
     assert!(!dir.exists());
+}
+
+#[test]
+fn startup_only_removes_confirmed_stale_sessions_from_its_snapshot() {
+    use tauminus_app::ports::{KeptSession, KeptState};
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    let leave = |n| {
+        let mut parts = settings();
+        runtime
+            .stage(SessionId::new(n), &mut parts)
+            .unwrap()
+            .unwrap()
+            .detach();
+        Path::new(&parts.args[2]).parent().unwrap().to_owned()
+    };
+    let live = leave(1);
+    let unknown = leave(2);
+    let ended = leave(3);
+    let stale = leave(4);
+    let mut opening = settings();
+    let pending = runtime
+        .stage(SessionId::new(8), &mut opening)
+        .unwrap()
+        .unwrap();
+    let folder = live.parent().unwrap();
+    let unrelated = folder.join("notes");
+    fs::create_dir(&unrelated).unwrap();
+    let foreign = folder.join(SessionId::new(9).hex());
+    fs::create_dir(&foreign).unwrap();
+    let file = folder.join(SessionId::new(7).hex());
+    fs::write(&file, b"leave this").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&live, folder.join(SessionId::new(6).hex())).unwrap();
+
+    runtime.snapshot().unwrap().sweep(Ok((vec![], false)));
+    runtime.snapshot().unwrap().sweep(Err("unavailable".into()));
+    assert!(stale.exists());
+    let at_start = runtime.snapshot().unwrap();
+    // Another launch acquired a lock while holder discovery was running.
+    let claimed = tauminus_pty::held::try_session_lock(&stale.join(".active")).unwrap();
+    let fresh = leave(5);
+    at_start.sweep(Ok((
+        vec![
+            KeptSession {
+                id: SessionId::new(1),
+                state: KeptState::Here,
+            },
+            KeptSession {
+                id: SessionId::new(2),
+                state: KeptState::Unreachable,
+            },
+            KeptSession {
+                id: SessionId::new(3),
+                state: KeptState::Ended { code: Some(0) },
+            },
+        ],
+        true,
+    )));
+
+    for path in [&fresh, &live, &unknown] {
+        assert_eq!(fs::read(path.join("claude.json")).unwrap(), b"hooks");
+    }
+    assert!(unrelated.is_dir());
+    assert!(foreign.is_dir());
+    assert!(file.is_file());
+    assert_eq!(fs::read(&opening.args[2]).unwrap(), b"hooks");
+    drop(pending);
+    #[cfg(unix)]
+    assert!(folder.join(SessionId::new(6).hex()).is_symlink());
+    assert!(!ended.exists());
+    assert!(stale.exists());
+    drop(claimed);
+    runtime.snapshot().unwrap().sweep(Ok((
+        vec![KeptSession {
+            id: SessionId::new(1),
+            state: KeptState::Here,
+        }],
+        true,
+    )));
+    assert!(!stale.exists());
+    assert!(live.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn only_the_holder_acl_is_accepted_at_the_runtime_root() {
+    use tauminus_guard::windows_image::PinnedFolder;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("worker-launch");
+    fs::create_dir(&path).unwrap();
+    assert!(Runtime::open(root.path(), root.path()).is_err());
+    fs::remove_dir(&path).unwrap();
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    assert!(PinnedFolder::private(&path).is_ok());
+    assert!(fs::remove_dir(&path).is_err());
+    drop(runtime);
+    fs::remove_dir(path).unwrap();
 }
