@@ -621,3 +621,42 @@ async fn a_transcript_fifo_never_holds_a_blocking_worker() {
     std::fs::remove_file(&path).unwrap();
     assert!(writer.is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn codex_idle_polling_backs_off_and_resets_on_partial_data() {
+    use std::io::Write;
+    use tokio::time::{Instant, sleep, timeout};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Codex::new(
+        Arc::new(move |event| tx.send(event).unwrap()),
+        |_, _| unreachable!(),
+    );
+    for partial in [false, true] {
+        let path = socket_path();
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let id = if partial { "partial" } else { "complete" };
+        let begin = Instant::now();
+        adapter.hook(&prompt(&path, id), "", &[]).unwrap();
+        sleep(Duration::from_millis(1000)).await;
+        let line = json!({"type":"event_msg","payload":{
+            "type":"task_complete","turn_id":id,"error":{"message":"ready"}
+        }});
+        write!(file, "{line}").unwrap();
+        // Reads at 50, 150, 350, 750, then 1250 ms. Partial data resets the delay.
+        if partial {
+            sleep(Duration::from_millis(270)).await;
+        }
+        writeln!(file).unwrap();
+        let event = timeout(Duration::from_millis(400), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            AgentEvent::Stopped(Reason::Error("ready".into()), None)
+        );
+        assert!((1200..1420).contains(&begin.elapsed().as_millis()));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+}
