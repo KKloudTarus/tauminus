@@ -1202,6 +1202,8 @@ impl fmt::Debug for TerminalStream {
 
 #[derive(Debug, Error)]
 pub enum LaunchError {
+    #[error("Could not attach to the program. It may still run.")]
+    MayStillRun,
     #[error("could not open shell folder {}: {source}", path.display())]
     FolderUnavailable {
         path: std::path::PathBuf,
@@ -1228,7 +1230,7 @@ pub trait PtyLauncher: Send + Sync + 'static {
     /// `note` back. Runs on a blocking thread of a tokio runtime.
     ///
     /// # Errors
-    /// Only when the program itself cannot start.
+    /// The program failed to start, or attaching failed and it may still run.
     fn launch_kept(
         &self,
         _id: tauminus_domain::SessionId,
@@ -1408,8 +1410,8 @@ pub trait OutputSink: Send + Sync + 'static {
 
 /// Hears once that a session's stream ended, watched or not.
 pub trait StreamFollower: Send + Sync + 'static {
-    /// `lost`: the connection went; what ran may still run on its host.
-    fn ended(&self, lost: bool);
+    /// A lost connection or a close without a status may leave the program running.
+    fn ended(&self, end: crate::SessionEnd);
     /// The program ended by itself with a status that is not 0 or by a
     /// signal, before [`Self::ended`]: no close was asked for and no
     /// connection was lost.
@@ -5424,8 +5426,9 @@ pub trait AgentAdapter: Send + Sync {
     }
 }
 
-/// Takes an event an adapter read from its own channel.
-pub type AgentEvents = Arc<dyn Fn(tauminus_domain::agent_call::AgentEvent) + Send + Sync>;
+/// Takes an event from the adapter's own channel and its turn ID, if the CLI provides one.
+pub type AgentEvents =
+    Arc<dyn Fn(tauminus_domain::agent_call::AgentEvent, Option<&str>) + Send + Sync>;
 
 /// A CLI that can be opened as a worker, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5449,36 +5452,31 @@ pub trait WorkerLauncher: Send + Sync + 'static {
         &'a self,
         host: &'a HostRef,
     ) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>>;
-    /// The adapter of one launch of `cli`.
+    /// Check saved and caller words before reserving a new session. A later
+    /// run gets the same token and a fresh session.
     ///
     /// # Errors
-    /// The CLI has no adapter.
-    fn adapter(
-        &self,
-        cli: tauminus_domain::agent_launch::AgentCli,
-        events: AgentEvents,
-    ) -> Result<Arc<dyn AgentAdapter>, String>;
-    /// A session id nothing has used. `token` is the worker's own for a later
-    /// turn; `None` draws one.
-    ///
-    /// # Errors
-    /// No session can open now.
+    /// Invalid arguments, or a session cannot open now.
     fn reserve(
         &self,
+        host: &HostRef,
+        cli: tauminus_domain::agent_launch::AgentCli,
+        args: &[String],
         token: Option<&tauminus_domain::agent_launch::LaunchToken>,
-    ) -> Result<Box<dyn WorkerSlot>, String>;
+    ) -> Result<Box<dyn WorkerSlot>, crate::agent_calls::CallError>;
 }
 
 /// A session about to open. Dropping it gives the place back.
 pub trait WorkerSlot: Send + Sync {
     fn session(&self) -> tauminus_domain::SessionId;
     fn token(&self) -> tauminus_domain::agent_launch::LaunchToken;
-    fn program<'a>(
-        &'a self,
-        cli: tauminus_domain::agent_launch::AgentCli,
-        host: &'a HostRef,
-        folder: &'a str,
-    ) -> BoxFuture<'a, Result<WorkerProgram, String>>;
+    /// An adapter bound to this slot's program, including later deliveries.
+    ///
+    /// # Errors
+    /// The CLI has no adapter.
+    fn adapter(&self, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String>;
+    /// Prepare the launch once, before calling the adapter.
+    fn program<'a>(&'a mut self, folder: &'a str) -> BoxFuture<'a, Result<WorkerProgram, String>>;
     /// Starts the terminal, with `parts` in the New agent launch.
     fn open(
         self: Box<Self>,

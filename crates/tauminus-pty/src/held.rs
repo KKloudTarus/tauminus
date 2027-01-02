@@ -316,12 +316,13 @@ impl HeldPtyLauncher {
             Err(error) => {
                 // It may have started the program. A second one beside it
                 // could do the same work twice.
-                let over = self.holders.end(id);
-                if over && note.agent.is_none() {
+                if !self.holders.end(id) {
+                    return Err(Unheld::Failed(LaunchError::MayStillRun));
+                }
+                if note.agent.is_none() {
                     return Err(not(error.to_string()));
                 }
-                let state = if over { "" } else { " and may still run" };
-                let why = format!("{error}{state}. Try again.");
+                let why = format!("{error}. Try again.");
                 Err(Unheld::Failed(io::Error::other(why).into()))
             }
         }
@@ -1493,7 +1494,10 @@ esac"#
             });
             match &opened {
                 Ok(stream) => stream.terminator.terminate(),
-                Err(error) => assert!(error.to_string().contains("may still run"), "{error}"),
+                Err(error) => assert_eq!(
+                    error.to_string(),
+                    "Could not attach to the program. It may still run."
+                ),
             }
             assert_eq!(opened.is_ok(), over, "{what}");
             let forgotten = std::fs::read_to_string(folder.path().join("forgotten")).ok();

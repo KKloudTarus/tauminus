@@ -152,16 +152,10 @@ pub struct LocalShell {
 
 impl fmt::Debug for LocalShell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Values can be secrets, as Mosh's session key: names only.
-        let names: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("LocalShell")
-            .field("program", &self.program)
-            .field("args", &self.args)
-            .field("cwd", &self.cwd)
-            .field("env", &names)
             .field("integration", &self.integration)
             .field("typed", &self.typed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -193,6 +187,20 @@ mod tests {
             &format!("0{hex}"),
         ] {
             assert_eq!(SessionId::parse(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn local_shell_debug_keeps_launch_data_private() {
+        let shell = LocalShell {
+            program: Some("private-program".into()),
+            args: vec!["private-task".into()],
+            cwd: Some("private-folder".into()),
+            env: vec![("TOKEN".into(), "private-credential".into())],
+            ..LocalShell::default()
+        };
+        for text in [format!("{shell:?}"), format!("{shell:#?}")] {
+            assert!(!text.contains("private-"));
         }
     }
 

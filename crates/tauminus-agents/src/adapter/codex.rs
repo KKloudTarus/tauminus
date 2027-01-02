@@ -73,7 +73,10 @@ impl Transcript {
             if let Ok(Some(message)) = follow(&path, &expected, &offset).await
                 && let Some(events) = events.upgrade()
             {
-                events(AgentEvent::Stopped(Reason::Error(message), None));
+                events(
+                    AgentEvent::Stopped(Reason::Error(message), None),
+                    Some(&expected),
+                );
             }
         });
         self.active = Some(Turn {
@@ -252,6 +255,9 @@ impl AgentAdapter for Codex {
                     return Err("Invalid Codex thread ID".into());
                 }
                 args.extend(["resume".into(), id.clone()]);
+            }
+            if ctx.headless {
+                args.push("--skip-git-repo-check".into());
             }
             let commands = EVENTS.map(|event| command(&ctx.helper, event));
             let mut server = vec!["app-server".into()];

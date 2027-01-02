@@ -10,7 +10,7 @@ use tauminus_domain::{LocalShell, SessionId, SessionMeta, TerminalSize};
 use crate::agents::AgentSessions;
 use crate::ports::{
     FoundShell, HeldNote, KeptSession, KeptShells, KeptState, OutputSink, PtyLauncher, ScreenModel,
-    ShellFinder,
+    ShellFinder, StreamFollower,
 };
 use crate::session::{SessionEnd, SessionError, SessionManager};
 
@@ -18,6 +18,9 @@ use crate::session::{SessionEnd, SessionError, SessionManager};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0} is not a shell found on this computer")]
 pub struct UnknownShell(pub String);
+
+type Follower = Arc<dyn StreamFollower>;
+type Rejoin = dyn Fn(SessionId, Option<Follower>) -> Option<Follower> + Send + Sync;
 
 /// What a local terminal is told so that `tauminus` works in it (#1187).
 pub struct CallSetup {
@@ -27,6 +30,8 @@ pub struct CallSetup {
     pub helper: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// Where a terminal starts that no folder is asked for.
     pub home: Option<String>,
+    /// Let a reattached local agent reclaim its private launch files.
+    pub rejoin: Option<Arc<Rejoin>>,
 }
 
 impl std::fmt::Debug for CallSetup {
@@ -243,6 +248,14 @@ impl LocalShells {
                         Some((back.ok()?, list, screens))
                     });
                     let follower = back.as_ref().map(|(one, ..)| Arc::clone(&one.follower));
+                    let follower = if meta.agent
+                        && let Some(rejoin) =
+                            self.calls.as_ref().and_then(|calls| calls.rejoin.as_ref())
+                    {
+                        rejoin(id, follower)
+                    } else {
+                        follower
+                    };
                     self.sessions.attach_kept(slot, stream, meta, follower);
                     if let Some((one, list, screens)) = back {
                         list.returned(&one, id, screens, size, &self.sessions);
@@ -1023,6 +1036,7 @@ mod tests {
             endpoint: endpoint.map(str::to_owned),
             helper: Arc::new(move || helper.clone()),
             home: Some("/home/me".into()),
+            rejoin: None,
         });
         (shells, record, sessions)
     }

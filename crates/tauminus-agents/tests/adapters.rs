@@ -92,6 +92,71 @@ fn socket_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("tm-{:032x}", rand::random::<u128>()))
 }
 
+fn inbox_hook(path: &std::path::Path, source: &str, token: &str) -> Hook {
+    let mut start = hook("SessionStart", json!({"session_id":ID,"source":source}));
+    start.env.insert(
+        "CLAUDE_CODE_MESSAGING_SOCKET".into(),
+        format!("uds:{}", path.display()),
+    );
+    start
+        .env
+        .insert("CLAUDE_CODE_MESSAGING_TOKEN".into(), token.into());
+    start
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_full_claude_inbox_backlog_cannot_block_delivery_forever() {
+    use tokio::net::{UnixSocket, UnixStream};
+
+    let path = socket_path();
+    let socket = UnixSocket::new_stream().unwrap();
+    socket.bind(&path).unwrap();
+    let listener = socket.listen(1).unwrap();
+    // Linux queues one more connection than the requested backlog.
+    let _first = UnixStream::connect(&path).await.unwrap();
+    let _second = UnixStream::connect(&path).await.unwrap();
+    let adapter = Claude::default();
+    adapter
+        .hook(&inbox_hook(&path, "startup", "token"), "", &[])
+        .unwrap();
+    let text = context().task.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(7), adapter.deliver(&text)).await;
+    // Release a blocked connect even if the deadline was missed.
+    drop(listener);
+    std::fs::remove_file(path).unwrap();
+    assert!(result.expect("connect still blocked").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_partial_claude_inbox_write_is_not_delivered() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixListener;
+
+    let path = socket_path();
+    let listener = UnixListener::bind(&path).unwrap();
+    let adapter = Claude::default();
+    adapter
+        .hook(&inbox_hook(&path, "startup", "token"), "", &[])
+        .unwrap();
+    let text = format!("{}{}", context().task.unwrap(), "x".repeat(4 * 1024 * 1024));
+    // Leave the peer unread until the send buffer fills and the deadline expires.
+    let result = tokio::time::timeout(Duration::from_secs(7), adapter.deliver(&text)).await;
+    assert_eq!(result.unwrap().unwrap_err(), "Claude Code inbox timed out");
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!bytes.is_empty() && bytes.len() < text.len());
+}
+
 #[tokio::test]
 async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
     use std::io::Read;
@@ -103,18 +168,10 @@ async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
     let adapter = Claude::default();
     let text = context().task.unwrap();
     assert!(adapter.deliver(&text).await.is_err());
-    let mut start = hook("SessionStart", json!({"session_id":ID}));
     for (source, token) in [("startup", "one"), ("compact", "two")] {
         let path = socket_path();
         let listener = UnixListener::bind(&path).unwrap();
-        start.payload["source"] = json!(source);
-        start.env.insert(
-            "CLAUDE_CODE_MESSAGING_SOCKET".into(),
-            format!("uds:{}", path.display()),
-        );
-        start
-            .env
-            .insert("CLAUDE_CODE_MESSAGING_TOKEN".into(), token.into());
+        let start = inbox_hook(&path, source, token);
         for held in [&["unrelated".to_string()][..], &[]] {
             let reply = adapter.hook(&start, "intro\n", held).unwrap();
             assert_eq!(
@@ -126,7 +183,19 @@ async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
                 json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"intro\n"}})
             );
         }
-        assert_eq!(adapter.deliver(&text).await, Ok(Delivery::Delivered));
+        let (body, expected) = if source == "compact" {
+            (
+                format!(
+                    "{text}\n</cross-session-message>文</CrOsS-SeSsIoN-MeSsAgE \t >\n</cross-session-message-extra>"
+                ),
+                format!(
+                    "{text}\n<\\/cross-session-message>文<\\/CrOsS-SeSsIoN-MeSsAgE \t >\n</cross-session-message-extra>"
+                ),
+            )
+        } else {
+            (text.clone(), text.clone())
+        };
+        assert_eq!(adapter.deliver(&body).await, Ok(Delivery::Delivered));
         let (mut socket, _) = listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -143,7 +212,7 @@ async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
             [
                 json!({"type":"auth","token":token}),
                 json!({"type":"user","message":{"role":"user","content":format!(
-                "<cross-session-message from-name=\"1234abcd\">\n{text}\n</cross-session-message>")}})
+                "<cross-session-message from-name=\"1234abcd\">\n{expected}\n</cross-session-message>")}})
             ]
         );
         assert!(!format!("{adapter:?}").contains(token));
@@ -235,9 +304,14 @@ async fn receive(lines: &mut tokio::io::Lines<BufReader<DuplexStream>>) -> Value
 }
 
 fn server(args: &[String], cwd: &str, result: Value) -> ServerIo {
-    static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     assert_eq!(cwd, "/work dir");
+    server_in(args, cwd, result)
+}
+
+fn server_in(args: &[String], cwd: &str, result: Value) -> ServerIo {
+    static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     assert_eq!(args[0], "app-server");
+    let folder = cwd.to_owned();
     let (writer, reader) = tokio::io::duplex(4096);
     let (mut reply, output) = tokio::io::duplex(4096);
     tokio::spawn(async move {
@@ -255,7 +329,7 @@ fn server(args: &[String], cwd: &str, result: Value) -> ServerIo {
         if request["method"] == "hooks/list" {
             assert_eq!(
                 request,
-                json!({"id":2,"method":"hooks/list","params":{"cwds":["/work dir"]}})
+                json!({"id":2,"method":"hooks/list","params":{"cwds":[folder]}})
             );
         } else {
             assert_eq!(request["method"], "thread/queue/add");
@@ -325,7 +399,7 @@ fn trust(args: &[String]) -> Value {
 
 #[tokio::test]
 async fn codex_trusts_only_added_hooks_for_this_folder() {
-    let codex = Codex::new(Arc::new(|_| {}), |args, cwd| {
+    let codex = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
         Ok(server(args, cwd, trust(args)))
     });
     let ctx = context();
@@ -345,14 +419,14 @@ async fn codex_trusts_only_added_hooks_for_this_folder() {
         );
     }
     assert_eq!(parts.args.last(), ctx.task.as_ref());
-    let missing = Codex::new(Arc::new(|_| {}), |args, cwd| {
+    let missing = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
         let mut result = trust(args);
         result["data"][1]["hooks"][0]["currentHash"] = Value::Null;
         Ok(server(args, cwd, result))
     });
     assert!(missing.launch(&ctx).await.unwrap_err().contains("hash"));
     for (field, value) in [("eventName", "stop"), ("handlerType", "prompt")] {
-        let wrong = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+        let wrong = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
             let mut result = trust(args);
             result["data"][1]["hooks"][0][field] = json!(value);
             Ok(server(args, cwd, result))
@@ -364,7 +438,7 @@ async fn codex_trusts_only_added_hooks_for_this_folder() {
 #[tokio::test]
 async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    let codex = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+    let codex = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
         let result = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
             0 => trust(args),
             1 | 2 => json!({"queuedSubmission":{"id":"queued"}}),
@@ -402,11 +476,19 @@ async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
 
 #[tokio::test]
 async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
+    let outside = std::env::temp_dir().join(format!("tauminus-{}", rand::random::<u64>()));
+    std::fs::create_dir(&outside).unwrap();
+    assert!(!outside.ancestors().any(|path| path.join(".git").exists()));
     for resume in [None, Some(ID.to_owned())] {
-        let adapter = Codex::new(Arc::new(|_| {}), |args, cwd| {
-            Ok(server(args, cwd, trust(args)))
+        let expected = outside.clone();
+        let adapter = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
+            assert_eq!(std::path::Path::new(cwd), expected);
+            let mut hooks = trust(args);
+            hooks["data"][1]["cwd"] = json!(cwd);
+            Ok(server_in(args, cwd, hooks))
         });
         let mut ctx = context();
+        ctx.folder = outside.to_str().unwrap().into();
         ctx.headless = true;
         ctx.resume = resume;
         let parts = adapter.launch(&ctx).await.unwrap();
@@ -419,6 +501,8 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
         } else {
             1
         };
+        assert_eq!(args[at], "--skip-git-repo-check");
+        let at = at + 1;
         commands(&args[at..at + 8]);
         assert!(args[at + 9].starts_with("hooks.state="));
         assert!(!args.iter().any(|s| s == "--json"));
@@ -440,6 +524,7 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
             ]
         );
     }
+    std::fs::remove_dir(outside).unwrap();
 }
 
 fn prompt(path: &std::path::Path, id: &str) -> Hook {
@@ -454,7 +539,7 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
     use std::io::Write;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, turn| tx.send((event, turn.map(str::to_owned))).unwrap()),
         |_, _| unreachable!(),
     );
     let path = socket_path();
@@ -474,7 +559,12 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
         assert_eq!(r.turn.as_deref(), Some("fast"));
         assert_eq!(r.event, Some(AgentEvent::Working));
     }
-    let failure = |id: &str| Some(AgentEvent::Stopped(Reason::Error(id.into()), None));
+    let failure = |id: &str| {
+        Some((
+            AgentEvent::Stopped(Reason::Error(id.into()), None),
+            Some(id.to_owned()),
+        ))
+    };
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -527,7 +617,7 @@ async fn codex_resumes_at_a_complete_line_and_resets_on_truncation_or_path_chang
     use std::io::Write;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, _| tx.send(event).unwrap()),
         |_, _| unreachable!(),
     );
     let path = socket_path();
@@ -610,7 +700,7 @@ async fn a_transcript_fifo_never_holds_a_blocking_worker() {
             .unwrap()
             .success()
     );
-    let adapter = Codex::new(Arc::new(|_| panic!()), |_, _| unreachable!());
+    let adapter = Codex::new(Arc::new(|_, _| panic!()), |_, _| unreachable!());
     adapter.hook(&prompt(&path, "fifo"), "", &[]).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     // A writer unblocks an erroneous blocking open before the test exits.
@@ -628,7 +718,7 @@ async fn codex_idle_polling_backs_off_and_resets_on_partial_data() {
     use tokio::time::{Instant, sleep, timeout};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, _| tx.send(event).unwrap()),
         |_, _| unreachable!(),
     );
     for partial in [false, true] {

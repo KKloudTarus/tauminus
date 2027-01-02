@@ -418,9 +418,9 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     #[cfg(test)]
     let launcher = tauri::Manager::try_state::<Arc<dyn PtyLauncher>>(app)
         .map_or(launcher, |injected| Arc::clone(&injected));
-    let calls = crate::call_setup::set_up(app, local_data_dir, home);
-    if let (Some(home), Some(endpoint), Some(holders)) = (home, calls.endpoint.as_deref(), &kept) {
-        crate::agents::sweep_launch_files(home, local_data_dir, endpoint, Arc::clone(holders));
+    let mut calls = crate::call_setup::set_up(app, local_data_dir, home);
+    if let (Some(home), Some(holders)) = (home, &kept) {
+        crate::agents::sweep_launch_files(home, local_data_dir, &mut calls, Arc::clone(holders));
     }
     let shells = LocalShells::new(launcher, Arc::clone(sessions))
         .with_finder(Arc::new(NativeShellFinder))

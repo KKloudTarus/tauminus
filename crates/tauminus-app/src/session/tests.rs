@@ -5308,7 +5308,7 @@ struct TapsAtTheEnd {
 }
 
 impl crate::ports::StreamFollower for TapsAtTheEnd {
-    fn ended(&self, _lost: bool) {
+    fn ended(&self, _end: SessionEnd) {
         let manager = self.manager.upgrade().unwrap();
         let id = lock(&self.id).unwrap();
         let set = manager

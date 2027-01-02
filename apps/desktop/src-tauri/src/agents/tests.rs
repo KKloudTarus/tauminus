@@ -1026,6 +1026,25 @@ pub(super) mod runtime {
         assert_eq!(set(1, false).unwrap()["selected"], json!(["codex"]));
         assert_eq!(set(2, true).unwrap()["enabled"], true);
         assert_eq!(consent.asked.lock().unwrap().len(), 3);
+        let mut request = StartRequest {
+            host: HostRef::Local,
+            cli: AgentCli::Codex,
+            args: vec!["-c".into(), "model=o3".into()],
+            mode: AgentMode::Normal,
+            folder: None,
+            executable: None,
+            project: None,
+        };
+        let mode = |request: &StartRequest, worker: bool| {
+            tauri::async_runtime::block_on(policy::interactive_mode(Some(&store), request, worker))
+        };
+        assert_eq!(mode(&request, false), AgentMode::Normal);
+        assert_eq!(mode(&request, true), AgentMode::Yolo);
+        request.executable = Some("other".into());
+        assert_eq!(mode(&request, true), AgentMode::Normal);
+        request.executable = None;
+        request.host = HostRef::Saved(HostId::parse("other").unwrap());
+        assert_eq!(mode(&request, true), AgentMode::Normal);
         let moved = files.file("moved-codex", "shim\n");
         facts.probes[0].data[0].path.clone_from(&moved);
         facts.agents = Some(agents_leading(&moved, &program));
@@ -1081,7 +1100,7 @@ pub(super) mod runtime {
     }
 
     /// The agent scan's record of `path` leading to `target`.
-    fn agents_leading(
+    pub(in crate::agents) fn agents_leading(
         path: &str,
         target: &str,
     ) -> tauminus_domain::agent_inventory::AgentInventory {

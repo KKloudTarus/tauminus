@@ -8,8 +8,9 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauminus_app::ports::{KeptSession, KeptShells, KeptState, LaunchParts};
+use tauminus_app::ports::{KeptSession, KeptShells, KeptState, LaunchParts, StreamFollower};
 use tauminus_domain::{LocalOs, SessionId, local_name};
 #[cfg(windows)]
 use tauminus_guard::windows_image::PinnedFolder;
@@ -17,6 +18,16 @@ use tauminus_pty::held::try_session_lock;
 use tauminus_store::state::create_new_private;
 
 const LOCK: &str = ".active";
+
+// A restore must not mistake the snapshot's temporary lock for a live owner.
+pub(super) static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn available(folder: &Path) -> bool {
+    let _probe = PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    try_session_lock(&folder.join(LOCK)).is_some()
+}
 
 #[cfg(windows)]
 const LAUNCH_FOLDER: &str = "worker-launch";
@@ -26,9 +37,12 @@ const LAUNCH_FOLDER: &str = "worker-launch";
 pub(crate) fn sweep_launch_files(
     home: &Path,
     data: &Path,
-    endpoint: &str,
+    calls: &mut tauminus_app::CallSetup,
     holders: Arc<dyn KeptShells>,
 ) {
+    let Some(endpoint) = calls.endpoint.as_deref() else {
+        return;
+    };
     let home = home.to_owned();
     let data = data.to_owned();
     #[cfg(unix)]
@@ -37,6 +51,21 @@ pub(crate) fn sweep_launch_files(
     let _ = endpoint;
     #[cfg(windows)]
     let folder = data.join(LAUNCH_FOLDER);
+    let root = folder.clone();
+    let profile = (home.clone(), data.clone());
+    calls.rejoin = Some(Arc::new(move |id, follower| {
+        if !root.join(id.hex()).is_dir() {
+            return follower;
+        }
+        let Some(mut files) = Runtime::open(&profile.0, &profile.1)
+            .ok()
+            .and_then(|runtime| runtime.rejoin(id))
+        else {
+            return follower;
+        };
+        files.follower = follower;
+        Some(files.follow())
+    }));
     tauri::async_runtime::spawn_blocking(move || {
         if folder.is_dir()
             && let Ok(runtime) = Runtime::open(&home, &data)
@@ -78,7 +107,7 @@ impl Runtime {
             let entry = entry?;
             if let Some(id) = entry.file_name().to_str().and_then(SessionId::parse)
                 && entry.file_type()?.is_dir()
-                && try_session_lock(&entry.path().join(LOCK)).is_some()
+                && available(&entry.path())
             {
                 sessions.insert(id, entry.path());
             }
@@ -86,8 +115,27 @@ impl Runtime {
         Ok(Snapshot(sessions))
     }
 
+    pub(super) fn rejoin(&self, id: SessionId) -> Option<LaunchFiles> {
+        let folder = self.folder.join(id.hex());
+        if !fs::symlink_metadata(&folder).ok()?.is_dir() {
+            return None;
+        }
+        #[cfg(windows)]
+        let _pin = PinnedFolder::pin(&folder).ok()?;
+        let _probe = PROBE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = try_session_lock(&folder.join(LOCK))?;
+        Some(LaunchFiles {
+            folder,
+            detached: AtomicBool::new(true),
+            lock: Some(lock),
+            follower: None,
+        })
+    }
+
     /// Run before handing the arguments to the launcher. Keep the result
-    /// until session end. A failed launch drops it immediately.
+    /// until session end. Only a definite failure removes it immediately.
     pub(super) fn stage(
         &self,
         id: SessionId,
@@ -109,8 +157,9 @@ impl Runtime {
         create(&folder)?;
         let mut files = LaunchFiles {
             folder,
-            detached: false,
+            detached: AtomicBool::new(false),
             lock: None,
+            follower: None,
         };
         let lock = create_new_private(&files.folder.join(LOCK))
             .map_err(|_| "Cannot create private launch lock")?;
@@ -179,21 +228,26 @@ impl Snapshot {
 
 pub(super) struct LaunchFiles {
     folder: PathBuf,
-    detached: bool,
+    detached: AtomicBool,
     lock: Option<fs::File>,
+    follower: Option<Arc<dyn StreamFollower>>,
 }
 
 impl LaunchFiles {
     /// A holder may still be using the files after the app goes away.
-    pub(super) fn detach(mut self) {
-        self.detached = true;
+    pub(super) fn detach(&self) {
+        self.detached.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn follow(self) -> Arc<dyn StreamFollower> {
+        self.detach();
+        Arc::new(self)
     }
 }
 
 impl Drop for LaunchFiles {
     fn drop(&mut self) {
-        drop(self.lock.take());
-        if !self.detached {
+        if !*self.detached.get_mut() {
             remove(&self.folder);
         }
     }
@@ -202,5 +256,22 @@ impl Drop for LaunchFiles {
 fn remove(path: &Path) {
     if fs::remove_dir_all(path).is_err() {
         tracing::warn!("Could not remove private launch files");
+    }
+}
+
+impl StreamFollower for LaunchFiles {
+    fn failed(&self, cause: tauminus_domain::agent_status::ExitCause) {
+        if let Some(follower) = &self.follower {
+            follower.failed(cause);
+        }
+    }
+
+    fn ended(&self, end: tauminus_app::SessionEnd) {
+        if !end.lost && (end.code.is_some() || end.signal.is_some()) {
+            self.detached.store(false, Ordering::Relaxed);
+        }
+        if let Some(follower) = &self.follower {
+            follower.ended(end);
+        }
     }
 }

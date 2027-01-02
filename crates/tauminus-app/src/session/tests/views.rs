@@ -507,10 +507,10 @@ async fn a_view_that_asks_just_before_the_stream_ends_gets_the_end_once() {
 #[tokio::test(start_paused = true)]
 async fn the_streams_end_reaches_its_follower_whoever_watches() {
     #[derive(Default)]
-    struct Ends(Mutex<Vec<bool>>);
+    struct Ends(Mutex<Vec<SessionEnd>>);
     impl StreamFollower for Ends {
-        fn ended(&self, lost: bool) {
-            lock(&self.0).push(lost);
+        fn ended(&self, end: SessionEnd) {
+            lock(&self.0).push(end);
         }
     }
     struct Followed(Arc<Ends>);
@@ -553,7 +553,14 @@ async fn the_streams_end_reaches_its_follower_whoever_watches() {
         };
         remote.events.send(end).await.unwrap();
         settle().await;
-        assert_eq!(*lock(&ends.0), [lost]);
+        assert_eq!(
+            *lock(&ends.0),
+            [SessionEnd {
+                lost,
+                code: (!lost).then_some(0),
+                signal: None
+            }]
+        );
     }
 }
 
@@ -675,7 +682,7 @@ async fn only_a_failure_nobody_asked_for_reaches_the_follower() {
     #[derive(Default)]
     struct Failures(Mutex<Vec<ExitCause>>);
     impl StreamFollower for Failures {
-        fn ended(&self, _: bool) {}
+        fn ended(&self, _: SessionEnd) {}
         fn failed(&self, cause: ExitCause) {
             lock(&self.0).push(cause);
         }

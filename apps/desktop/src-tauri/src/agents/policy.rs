@@ -208,8 +208,8 @@ pub(super) async fn granted(
     })
 }
 
-/// A YOLO grant as the policy holds it, to check once more on the thread
-/// that spawns the launch, right before the spawn (#1136).
+/// A checked launch, from the grant for YOLO or the scan for a Normal worker.
+#[derive(PartialEq, Eq)]
 pub(super) struct Pinned {
     path: String,
     binding: Binding,
@@ -244,6 +244,18 @@ impl Pinned {
     }
 }
 
+/// Pin a Normal worker to the scanned installation without granting it any rights.
+pub(super) async fn worker_pin(
+    inventory: &HostInventory,
+    cli: AgentCli,
+    found: &FoundAgent,
+) -> Option<Pinned> {
+    Some(Pinned {
+        path: found.executable.clone(),
+        binding: binding(inventory, cli, found).await?,
+    })
+}
+
 /// The current YOLO grant of `cli`, or `None` when there is none.
 pub(super) async fn pinned(store: &Arc<dyn StateStore>, cli: AgentCli) -> Option<Pinned> {
     let (_, p) = read(store).await.ok()?;
@@ -260,15 +272,17 @@ pub(super) async fn pinned(store: &Arc<dyn StateStore>, cli: AgentCli) -> Option
 pub(super) async fn interactive_mode(
     store: Option<&Arc<dyn StateStore>>,
     request: &StartRequest,
+    worker: bool,
 ) -> AgentMode {
     if request.host != HostRef::Local
         || request.executable.is_some()
-        || request.args.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some("resume" | "--resume" | "-r" | "--continue" | "-c")
-            )
-        })
+        || (!worker
+            && request.args.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some("resume" | "--resume" | "-r" | "--continue" | "-c")
+                )
+            }))
     {
         return AgentMode::Normal;
     }

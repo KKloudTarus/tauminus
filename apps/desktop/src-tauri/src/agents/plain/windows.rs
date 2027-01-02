@@ -437,6 +437,16 @@ fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+pub(super) fn check_direct(argv: &[String]) -> Result<(), CommandError> {
+    // CreateProcessW's 32,767 units include the NUL. No .NET wrapper runs here.
+    const LIMIT: usize = 32_766;
+    let length = units(&windows_command::command_line(argv));
+    if length > LIMIT {
+        return Err(too_long("Windows command line", length, LIMIT));
+    }
+    Ok(())
+}
+
 fn too_long(what: &str, length: usize, limit: usize) -> CommandError {
     launch_error(format!(
         "The launch arguments make a {what} of {length} characters, over its limit of {limit}. Shorten the agent's launch arguments in Settings."
@@ -2322,6 +2332,23 @@ mod tests {
     }
 
     #[test]
+    fn direct_launch_checks_the_quoted_utf16_line_including_the_program() {
+        use tauminus_domain::{HostRef, OsFamily};
+        // a.exe, two spaces, and a quoted argument with a surrogate pair, a
+        // literal quote and a trailing backslash take 15 UTF-16 units.
+        let mut launch = plan("a.exe", &["😀\"\\", &"x".repeat(32_766 - 15)]);
+        let direct =
+            |plan| super::super::start_of(plan, &HostRef::Local, OsFamily::Windows, None, true);
+        assert!(direct(launch.clone()).is_ok());
+        launch.argv[2].push('x');
+        let error = direct(launch)
+            .err()
+            .expect("no room for the terminating NUL");
+        assert!(error.message.contains("32767"));
+        assert!(!error.message.contains('😀'));
+    }
+
+    #[test]
     fn launches_over_a_limit_are_refused_by_size_without_their_contents() {
         let quotes = "\"".repeat(MAX_ARG_BYTES);
         let percents = "%".repeat(2000);
@@ -2743,7 +2770,10 @@ mod tests {
                 TerminalSize::new(80, 24).unwrap(),
                 (
                     tauminus_domain::SessionId::new(1),
-                    tauminus_app::ports::HeldNote::default(),
+                    tauminus_app::ports::HeldNote {
+                        full_access: true,
+                        ..Default::default()
+                    },
                 ),
             )
             .await

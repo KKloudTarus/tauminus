@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use tauminus_app::agent_calls::{AgentCalls, NewAgent, Read, Sent, StartRequest, Waited};
+use tauminus_app::agent_calls::{
+    AgentCalls, CallError, NewAgent, Read, Sent, StartRequest, Waited,
+};
 use tauminus_app::ports::{
     AgentAdapter, AgentEvents, BoxFuture, CallTerminals, CallerTerminal, FsError, FsStat,
     HostAction, HostFs, LaunchCtx, LaunchParts, ProjectFs, ProjectReadHandle, ProjectStage,
@@ -39,7 +41,13 @@ struct Launcher {
     reported: Arc<tokio::sync::Notify>,
 }
 
-struct Slot(SessionId, LaunchToken, mpsc::UnboundedSender<Opening>);
+struct Slot {
+    session: SessionId,
+    token: LaunchToken,
+    send: mpsc::UnboundedSender<Opening>,
+    cli: AgentCli,
+    reported: Arc<tokio::sync::Notify>,
+}
 
 impl WorkerLauncher for Launcher {
     fn worker_clis<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>> {
@@ -54,14 +62,42 @@ impl WorkerLauncher for Launcher {
         })
     }
 
-    fn adapter(&self, cli: AgentCli, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
-        match cli {
+    fn reserve(
+        &self,
+        _: &HostRef,
+        cli: AgentCli,
+        _: &[String],
+        token: Option<&LaunchToken>,
+    ) -> Result<Box<dyn WorkerSlot>, CallError> {
+        let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
+        let token = token
+            .cloned()
+            .unwrap_or_else(|| LaunchToken::from_bytes([u8::try_from(session).unwrap(); 16]));
+        Ok(Box::new(Slot {
+            session: SessionId::new(session.into()),
+            token,
+            send: self.send.clone(),
+            cli,
+            reported: Arc::clone(&self.reported),
+        }))
+    }
+}
+
+impl WorkerSlot for Slot {
+    fn session(&self) -> SessionId {
+        self.session
+    }
+    fn token(&self) -> LaunchToken {
+        self.token.clone()
+    }
+    fn adapter(&self, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
+        match self.cli {
             AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
             AgentCli::Codex => {
                 let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
-                    Arc::new(move |event| {
-                        events(event);
+                    Arc::new(move |event, turn| {
+                        events(event, turn);
                         reported.notify_one();
                     }),
                     |args, cwd| Ok(server(args, cwd, trust(args))),
@@ -70,33 +106,7 @@ impl WorkerLauncher for Launcher {
             _ => unreachable!(),
         }
     }
-
-    fn reserve(&self, token: Option<&LaunchToken>) -> Result<Box<dyn WorkerSlot>, String> {
-        let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
-        let token = token
-            .cloned()
-            .unwrap_or_else(|| LaunchToken::from_bytes([u8::try_from(session).unwrap(); 16]));
-        Ok(Box::new(Slot(
-            SessionId::new(session.into()),
-            token,
-            self.send.clone(),
-        )))
-    }
-}
-
-impl WorkerSlot for Slot {
-    fn session(&self) -> SessionId {
-        self.0
-    }
-    fn token(&self) -> LaunchToken {
-        self.1.clone()
-    }
-    fn program<'a>(
-        &'a self,
-        _: AgentCli,
-        _: &'a HostRef,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<WorkerProgram, String>> {
+    fn program<'a>(&'a mut self, _: &'a str) -> BoxFuture<'a, Result<WorkerProgram, String>> {
         Box::pin(async {
             Ok(WorkerProgram {
                 program: context().program,
@@ -111,7 +121,7 @@ impl WorkerSlot for Slot {
     ) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async move {
             let (opened, gate) = oneshot::channel();
-            self.2.send(Opening { ctx, parts, opened }).unwrap();
+            self.send.send(Opening { ctx, parts, opened }).unwrap();
             gate.await.unwrap();
             Ok(())
         })
@@ -375,13 +385,16 @@ async fn one_result_reaches_the_opener_in_both_orders_of_transcript_and_stop_or_
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         calls
-            .register(NewAgent {
-                session: shell(),
-                token: LaunchToken::from_bytes([0xac; 16]),
-                cli: AgentCli::ClaudeCode,
-                host: HostRef::Local,
-                folder: Some(context().folder),
-            })
+            .register(
+                NewAgent {
+                    session: shell(),
+                    token: LaunchToken::from_bytes([0xac; 16]),
+                    cli: AgentCli::ClaudeCode,
+                    host: HostRef::Local,
+                    folder: Some(context().folder),
+                },
+                |_| Ok(Arc::new(Claude::default())),
+            )
             .await
             .unwrap();
         let mut started = hook("SessionStart", json!({"session_id":ID}));
@@ -469,11 +482,16 @@ async fn inbox_message(listener: &UnixListener) -> String {
     })
     .await
     .unwrap();
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    text
+    // Leave the runtime free to finish the sender's asynchronous write.
+    tokio::task::spawn_blocking(move || {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    })
+    .await
+    .unwrap()
 }

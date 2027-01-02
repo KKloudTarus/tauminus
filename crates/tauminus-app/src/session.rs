@@ -2146,7 +2146,7 @@ impl Close {
             if let Some(cause) = end.failure().filter(|_| !pump.closing) {
                 follower.failed(cause);
             }
-            follower.ended(end.lost);
+            follower.ended(end);
         }
         // Taken out first: `end` may take a while to write its last lines.
         // An agent's tap set after the pump stopped had nobody to hand it the

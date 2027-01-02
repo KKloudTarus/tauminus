@@ -33,9 +33,13 @@
 
 use std::sync::Arc;
 
+use tauminus_app::agents::StartRequest;
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
+use tauminus_app::settings::SettingsBook;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, custom_executable};
+use tauminus_domain::agent_product::{AgentProduct, Key};
 use tauminus_domain::agent_status::Source;
+use tauminus_domain::settings::Value;
 use tauminus_domain::{HostRef, OsFamily};
 use thiserror::Error;
 
@@ -57,6 +61,8 @@ pub enum LaunchError {
     ArgsTooLong,
     #[error("an argument cannot hold a NUL character")]
     Nul,
+    #[error("Check the agent's launch arguments in Settings.")]
+    SavedArguments,
     #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
     Reserved { cli: AgentCli, flag: String },
     #[error("YOLO is available only for agents on this computer.")]
@@ -78,7 +84,7 @@ pub enum LaunchError {
 }
 
 /// What to launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub cli: AgentCli,
     /// Approval mode for this launch (spec 27-R1, 27-R2, ADR 0038).
@@ -100,6 +106,16 @@ pub struct LaunchRequest {
     pub conversation: Option<String>,
 }
 
+impl std::fmt::Debug for LaunchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchRequest")
+            .field("cli", &self.cli)
+            .field("mode", &self.mode)
+            .field("family", &self.family)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Whether `text` is a UUID in lower-case hex, `8-4-4-4-12`: the shape of a
 /// Claude Code conversation id, and the only shape the launch passes to it.
 #[must_use]
@@ -112,7 +128,7 @@ pub fn is_conversation_uuid(text: &str) -> bool {
 }
 
 /// The argv and environment of one launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub cli: AgentCli,
     /// Mode enforced by the arguments in this plan, when the CLI has such flags.
@@ -122,6 +138,16 @@ pub struct LaunchPlan {
     pub env: Vec<(&'static str, String)>,
     /// The strongest status source this launch has.
     pub status: Source,
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("cli", &self.cli)
+            .field("mode", &self.mode)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Approval arguments this adapter supplies at launch in YOLO mode
@@ -205,27 +231,46 @@ pub fn check_mode(host: &HostRef, cli: AgentCli, mode: AgentMode) -> Result<(), 
 /// flag Tauminus passes, and for an empty executable or one with a control
 /// character.
 pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+    plan_normal(executable, request, false)
+}
+
+/// Builds a worker plan for a pinned executable. Elevated launches need
+/// inventory and grant checks through [`Launcher::plan_worker`].
+///
+/// # Errors
+/// Returns the errors of [`plan`] or a worker argument error.
+pub fn plan_worker(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+    plan_normal(executable, request, true)
+}
+
+fn plan_normal(
+    executable: &str,
+    request: &LaunchRequest,
+    worker: bool,
+) -> Result<LaunchPlan, LaunchError> {
     if request.mode == AgentMode::Yolo {
         return Err(LaunchError::UnverifiedElevation);
     }
-    direct_plan(executable, request)
+    build_plan(executable, request, worker)
 }
 
+#[cfg(test)]
 fn direct_plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
-    let mode_args = match request.mode {
-        AgentMode::Normal => &[][..],
-        AgentMode::Yolo => yolo_args(request.cli),
-    };
-    build_plan(executable, request, mode_args)
+    build_plan(executable, request, false)
 }
 
 fn build_plan(
     executable: &str,
     request: &LaunchRequest,
-    mode_args: &[&str],
+    worker: bool,
 ) -> Result<LaunchPlan, LaunchError> {
-    check_args(request.cli, &request.args)?;
-    if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args) {
+    let mode_args = match request.mode {
+        AgentMode::Normal => &[][..],
+        AgentMode::Yolo => yolo_args(request.cli),
+    };
+    check_args(request.cli, &request.args, worker)?;
+    if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args, worker)
+    {
         return Err(LaunchError::UnsupportedYoloArguments);
     }
     if let Some(id) = &request.conversation
@@ -259,17 +304,30 @@ fn build_plan(
 }
 
 // A local launch can still be a one-shot command through saved CLI arguments.
-fn interactive_yolo_args(cli: AgentCli, args: &[String]) -> bool {
+fn interactive_yolo_args(cli: AgentCli, args: &[String], worker: bool) -> bool {
     match cli {
         AgentCli::Codex => {
-            !args
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "resume")
-                && tauminus_domain::agent_launch::first_disallowed_codex_arg(
-                    args.iter().map(String::as_str),
-                )
-                .is_none()
+            // Workers already reject bare subcommands. Only a model override
+            // is equivalent to an allowed model option under a local grant.
+            let mut words = args.iter().map(String::as_str).peekable();
+            let checked = std::iter::from_fn(|| {
+                let word = words.next()?;
+                if worker
+                    && matches!(word, "-c" | "--config")
+                    && words
+                        .next_if(|v| v.starts_with("model=") && v.len() > 6)
+                        .is_some()
+                {
+                    return Some("--model=override");
+                }
+                Some(word)
+            });
+            (worker
+                || !args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "resume"))
+                && tauminus_domain::agent_launch::first_disallowed_codex_arg(checked).is_none()
         }
         AgentCli::ClaudeCode | AgentCli::GeminiCli => match args {
             [] => true,
@@ -287,14 +345,81 @@ fn interactive_yolo_args(cli: AgentCli, args: &[String]) -> bool {
     }
 }
 
-fn check_args(cli: AgentCli, args: &[String]) -> Result<(), LaunchError> {
+/// User arguments admitted for a particular worker CLI.
+pub struct WorkerArgs {
+    host: HostRef,
+    cli: AgentCli,
+    args: Vec<String>,
+}
+
+impl std::fmt::Debug for WorkerArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerArgs")
+            .field("cli", &self.cli)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerArgs {
+    /// Check the host's saved arguments and the caller's literal words before accepting a start.
+    ///
+    /// # Errors
+    /// Unreadable settings, invalid arguments or a switch owned by the launcher.
+    pub fn from_settings(
+        book: &SettingsBook,
+        host: HostRef,
+        cli: AgentCli,
+        caller: Vec<String>,
+    ) -> Result<Self, LaunchError> {
+        let group = AgentProduct::for_cli(cli)
+            .and_then(|product| product.key(Key::ProbeGroup))
+            .ok_or(LaunchError::SavedArguments)?;
+        let id = match &host {
+            HostRef::Local => None,
+            HostRef::Saved(id) => Some(id),
+        };
+        let Ok((Value::Text(raw), _)) = book.get(&format!("agents.{group}Args"), id) else {
+            return Err(LaunchError::SavedArguments);
+        };
+        let mut saved: Vec<String> = if raw.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&raw).map_err(|_| LaunchError::SavedArguments)?
+        };
+        // A separator in Settings cannot hide a switch supplied by the caller.
+        check_args(cli, &caller, true)?;
+        saved.extend(caller);
+        check_args(cli, &saved, true)?;
+        Ok(Self {
+            host,
+            cli,
+            args: saved,
+        })
+    }
+
+    /// The same CLI and arguments that were admitted, before local policy is applied.
+    #[must_use]
+    pub fn into_request(self, folder: String) -> StartRequest {
+        StartRequest {
+            host: self.host,
+            cli: self.cli,
+            args: self.args,
+            mode: AgentMode::Normal,
+            folder: Some(folder),
+            executable: None,
+            project: None,
+        }
+    }
+}
+
+fn check_args(cli: AgentCli, args: &[String], worker: bool) -> Result<(), LaunchError> {
     use tauminus_domain::agent_launch::{ArgumentError, validate_arg_list};
     validate_arg_list(args).map_err(|why| match why {
         ArgumentError::Count => LaunchError::TooManyArgs,
         ArgumentError::Bytes => LaunchError::ArgsTooLong,
         ArgumentError::Nul => LaunchError::Nul,
     })?;
-    match reserved(cli, args) {
+    match reserved(cli, args, worker) {
         Some(flag) => Err(LaunchError::Reserved { cli, flag }),
         None => Ok(()),
     }
@@ -363,33 +488,164 @@ fn flags(cli: AgentCli) -> Flags {
     }
 }
 
-/// The first reserved flag among the arguments, as the user wrote it.
-fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
+/// Workers keep the adapter's conversation, working directory and permission policy.
+fn worker_flags(cli: AgentCli) -> Flags {
+    match cli {
+        AgentCli::ClaudeCode => Flags {
+            long: &[
+                "--print",
+                "--resume",
+                "--continue",
+                "--fork-session",
+                "--no-session-persistence",
+                "--from-pr",
+                "--bg",
+                "--background",
+                "--cloud",
+                "--environment",
+                "--teleport",
+                "--desktop",
+                "--tmux",
+                "--worktree",
+                "--add-dir",
+                "--permission-prompt-tool",
+                "--permission-prompts",
+            ],
+            short: &['p', 'r', 'c', 'w'],
+            ..NONE
+        },
+        AgentCli::Codex => Flags {
+            long: &[
+                "--approve-for-me",
+                "--not-so-yolo",
+                "--approvals-reviewer",
+                "--cloud",
+                "--env",
+                "--remote",
+                "--remote-auth-token-env",
+                "--trust",
+                "--ignore-rules",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--last",
+                "--ephemeral",
+                "--cd",
+                "--worktree",
+                "--add-dir",
+            ],
+            short: &['C'],
+            takes_value: &['o'],
+            config: &["approvals_reviewer", "default_permissions", "permissions"],
+        },
+        AgentCli::GeminiCli => Flags {
+            long: &[
+                "--resume",
+                "--worktree",
+                "--include-directories",
+                "--includeDirectories",
+            ],
+            short: &['r', 'w'],
+            takes_value: &['o'],
+            ..NONE
+        },
+        AgentCli::OpenCode => Flags {
+            long: &["--session", "--continue", "--fork"],
+            short: &['s', 'c'],
+            takes_value: &['m', 'f', 'p', 'u'],
+            ..NONE
+        },
+        AgentCli::Custom => NONE,
+    }
+}
+
+// Codex 0.180 accepts a subcommand even after a positional prompt.
+fn codex_command(word: &str) -> bool {
+    matches!(
+        word,
+        "agents"
+            | "exec"
+            | "e"
+            | "review"
+            | "login"
+            | "logout"
+            | "mcp"
+            | "plugin"
+            | "app-server"
+            | "remote-control"
+            | "completion"
+            | "update"
+            | "doctor"
+            | "sandbox"
+            | "debug"
+            | "resume"
+            | "queue"
+            | "archive"
+            | "delete"
+            | "migrate-rollouts"
+            | "migrate-nfs-db"
+            | "unarchive"
+            | "fork"
+            | "exec-server"
+            | "features"
+            | "help"
+    )
+}
+
+fn codex_value_option(name: &str) -> bool {
+    matches!(
+        name,
+        "--config"
+            | "--enable"
+            | "--disable"
+            | "--image"
+            | "--model"
+            | "--local-provider"
+            | "--web-search"
+            | "--service-tier"
+            | "--reasoning-summary"
+            | "--verbosity"
+            | "--effort"
+            | "--thread-source"
+            | "--cyber-access-program"
+            | "--output-schema"
+            | "--color"
+            | "--output-last-message"
+    )
+}
+
+/// The first reserved flag or command among the arguments, as the user wrote it.
+fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
     let flags = flags(cli);
+    let extra = if worker { worker_flags(cli) } else { NONE };
+    let codex = worker && cli == AgentCli::Codex;
+    let mut value_next = false;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         if word == "--" {
             return None;
         }
+        // An option-looking word must still go through the reserved flag checks.
+        let is_value = std::mem::take(&mut value_next);
         if let Some(long) = word.strip_prefix("--") {
             let (name, value) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
             let name = format!("--{name}");
-            if flags.long.contains(&name.as_str()) {
+            if flags.long.contains(&name.as_str()) || extra.long.contains(&name.as_str()) {
                 return Some(name);
             }
             if name == "--config" && !flags.config.is_empty() {
                 let value = value.or_else(|| words.clone().next().map(String::as_str));
-                if config_reserved(&flags, value) {
+                if config_reserved(&flags, &extra, value) {
                     // The name only: the value can hold a secret.
                     return Some(name);
                 }
             }
+            value_next = codex && value.is_none() && codex_value_option(&name);
         } else if let Some(cluster) = word.strip_prefix('-') {
             for (at, letter) in cluster.char_indices() {
-                if flags.short.contains(&letter) {
+                if flags.short.contains(&letter) || extra.short.contains(&letter) {
                     return Some(format!("-{letter}"));
                 }
                 if letter == 'c' && !flags.config.is_empty() {
@@ -399,14 +655,17 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
                     } else {
                         Some(rest.strip_prefix('=').unwrap_or(rest))
                     };
-                    if config_reserved(&flags, value) {
+                    if config_reserved(&flags, &extra, value) {
                         return Some("-c".to_owned());
                     }
                 }
-                if flags.takes_value.contains(&letter) {
+                if flags.takes_value.contains(&letter) || extra.takes_value.contains(&letter) {
+                    value_next = codex && at + 1 == cluster.len();
                     break;
                 }
             }
+        } else if codex && !is_value && codex_command(word) {
+            return Some(word.clone());
         }
     }
     None
@@ -414,7 +673,7 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
 
 /// Whether a `key=value` override sets a reserved key. A missing value
 /// is left to the CLI, which refuses it.
-fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
+fn config_reserved(flags: &Flags, extra: &Flags, value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let key = value.split_once('=').map_or(value, |(key, _)| key);
         // TOML lets a key be quoted or spaced around its dots.
@@ -422,7 +681,11 @@ fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
             .chars()
             .filter(|c| !matches!(c, '"' | '\'') && !c.is_whitespace())
             .collect();
-        flags.config.iter().any(|prefix| key.starts_with(*prefix))
+        flags
+            .config
+            .iter()
+            .chain(extra.config)
+            .any(|prefix| key.starts_with(*prefix))
     })
 }
 
@@ -473,6 +736,7 @@ impl Launcher {
         &self,
         found: &FoundAgent,
         request: &LaunchRequest,
+        worker: bool,
     ) -> Result<LaunchPlan, LaunchError> {
         if request.mode == AgentMode::Yolo
             && (!supports_yolo(request.cli, found)
@@ -480,7 +744,20 @@ impl Launcher {
         {
             return Err(LaunchError::UnverifiedElevation);
         }
-        direct_plan(&found.executable, request)
+        build_plan(&found.executable, request, worker)
+    }
+
+    /// Plans a worker using the same inventory, host and executable checks.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::plan`] or a worker argument error.
+    pub async fn plan_worker(
+        &self,
+        host: &HostRef,
+        host_name: &str,
+        request: &LaunchRequest,
+    ) -> Result<LaunchPlan, LaunchError> {
+        self.plan_for(host, host_name, request, true).await
     }
 
     /// Plans from stored inventory.
@@ -495,16 +772,26 @@ impl Launcher {
         host_name: &str,
         request: &LaunchRequest,
     ) -> Result<LaunchPlan, LaunchError> {
+        self.plan_for(host, host_name, request, false).await
+    }
+
+    async fn plan_for(
+        &self,
+        host: &HostRef,
+        host_name: &str,
+        request: &LaunchRequest,
+        worker: bool,
+    ) -> Result<LaunchPlan, LaunchError> {
         check_mode(host, request.cli, request.mode)?;
         if request.cli == AgentCli::Custom {
             let executable = request.executable.as_deref().unwrap_or_default();
             if !executable.is_empty() && !custom_executable(executable, request.family) {
                 return Err(LaunchError::BadCustomExecutable);
             }
-            return plan(executable, request);
+            return plan_normal(executable, request, worker);
         }
         match self.inventory.find(host, request.cli).await? {
-            Some(found) => self.plan_installed(&found, request).await,
+            Some(found) => self.plan_installed(&found, request, worker).await,
             None => Err(not_installed(request.cli, host_name)),
         }
     }
@@ -528,7 +815,7 @@ impl Launcher {
                 if let Err(error) = check_mode(host, cli, request.mode) {
                     return Recheck::Refused { agent, error };
                 }
-                match self.plan_installed(&agent, request).await {
+                match self.plan_installed(&agent, request, false).await {
                     Ok(plan) => Recheck::Ready {
                         moved: agent.executable != tried
                             && plan.argv.first().is_none_or(|path| path != tried),

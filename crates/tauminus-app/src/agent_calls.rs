@@ -470,7 +470,6 @@ impl Drop for Registration<'_> {
 
 /// One run of a worker.
 struct Run {
-    cli: AgentCli,
     host: HostRef,
     folder: String,
     args: Vec<String>,
@@ -777,11 +776,12 @@ impl AgentCalls {
         let slot = self
             .shared
             .launcher
-            .reserve(None)
-            .map_err(CallError::Failed)?;
+            .reserve(&host, cli, &request.args, None)?;
         let token = slot.token();
         let session = slot.session();
-        let adapter = self.adapter(cli, session)?;
+        let adapter = slot
+            .adapter(self.events(session))
+            .map_err(CallError::CliUnavailable)?;
         let intro = intro::intro(&clis);
         let (id, run) = {
             let mut book = self.lock();
@@ -811,7 +811,6 @@ impl AgentCalls {
             entry.depth = depth + 1;
             entry.root = root;
             let mut run = Run {
-                cli,
                 host,
                 folder: request.folder,
                 args: request.args,
@@ -1093,10 +1092,15 @@ impl AgentCalls {
     ///
     /// # Errors
     /// The CLI has no adapter, or the launch could not be recorded.
-    pub async fn register(&self, agent: NewAgent) -> Result<Registered, CallError> {
+    pub async fn register(
+        &self,
+        agent: NewAgent,
+        make_adapter: impl FnOnce(AgentEvents) -> Result<Arc<dyn AgentAdapter>, String>,
+    ) -> Result<Registered, CallError> {
         let clis = self.worker_clis(&agent.host).await?;
         let intro = intro::intro(&clis);
-        let adapter = self.adapter(agent.cli, agent.session)?;
+        let adapter =
+            make_adapter(self.events(agent.session)).map_err(CallError::CliUnavailable)?;
         let node = AgentNode::new(
             agent.session,
             None,
@@ -1133,8 +1137,22 @@ impl AgentCalls {
 
     /// What a session's CLI said outside a hook, as OSC 7501 does.
     pub fn report(&self, session: SessionId, event: AgentEvent) {
+        self.report_for_turn(session, event, None);
+    }
+
+    fn report_for_turn(&self, session: SessionId, event: AgentEvent, turn: Option<&str>) {
         let debt = {
             let mut book = self.lock();
+            // A follower can already be waiting for this lock when the next prompt aborts it.
+            if let Some(turn) = turn
+                && book
+                    .agents
+                    .get(&session)
+                    .and_then(|entry| entry.active_turn.as_deref())
+                    != Some(turn)
+            {
+                return;
+            }
             self.observe(&mut book, session, event)
         };
         drop(debt);
@@ -1232,22 +1250,14 @@ impl AgentCalls {
             .map_err(CallError::Failed)
     }
 
-    fn adapter(
-        &self,
-        cli: AgentCli,
-        session: SessionId,
-    ) -> Result<Arc<dyn AgentAdapter>, CallError> {
+    fn events(&self, session: SessionId) -> AgentEvents {
         let shared = Arc::downgrade(&self.shared);
         // By session: what an earlier run says late finds no node.
-        let events: AgentEvents = Arc::new(move |event| {
+        Arc::new(move |event, turn| {
             if let Some(shared) = shared.upgrade() {
-                AgentCalls { shared }.report(session, event);
+                AgentCalls { shared }.report_for_turn(session, event, turn);
             }
-        });
-        self.shared
-            .launcher
-            .adapter(cli, events)
-            .map_err(CallError::CliUnavailable)
+        })
     }
 
     /// Reads the root folder's limits file, on every start.
@@ -1635,7 +1645,7 @@ impl AgentCalls {
     ) -> Result<Sent, CallError> {
         let task = texts.join("\n");
         let held = if held { texts } else { Vec::new() };
-        let (conversation, cli) = {
+        let (conversation, cli, host) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
             if entry.ended() {
@@ -1649,14 +1659,19 @@ impl AgentCalls {
                 drop(debt);
                 return Err(CallError::CannotReceive(NO_CONVERSATION.into()));
             };
-            (conversation, entry.node.cli)
+            (conversation, entry.node.cli, entry.node.host.clone())
         };
         // Each run has its own session, and an adapter bound to it.
-        let reserved = self.shared.launcher.reserve(Some(token)).and_then(|slot| {
-            let adapter = self.adapter(cli, slot.session());
-            let adapter = adapter.map_err(|error| error.to_string())?;
-            Ok((slot, adapter))
-        });
+        let reserved = self
+            .shared
+            .launcher
+            .reserve(&host, cli, &[], Some(token))
+            .and_then(|slot| {
+                let adapter = slot
+                    .adapter(self.events(slot.session()))
+                    .map_err(CallError::CliUnavailable)?;
+                Ok((slot, adapter))
+            });
         let (slot, run, before) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
@@ -1666,11 +1681,11 @@ impl AgentCalls {
             }
             let (slot, adapter) = match reserved {
                 Ok(reserved) => reserved,
-                Err(cause) => {
-                    let debt = self.abort_resume(&mut book, token, held, cause.clone(), None);
+                Err(error) => {
+                    let debt = self.abort_resume(&mut book, token, held, error.to_string(), None);
                     drop(book);
                     drop(debt);
-                    return Err(CallError::Failed(cause));
+                    return Err(error);
                 }
             };
             let before = entry.node.clone();
@@ -1682,7 +1697,6 @@ impl AgentCalls {
             entry.ended_turns.clear();
             let intro = entry.intro.clone();
             let run = Run {
-                cli: before.cli,
                 host: before.host.clone(),
                 folder: before.folder.clone().unwrap_or_default(),
                 args: Vec::new(),
@@ -1794,10 +1808,14 @@ impl AgentCalls {
     }
 
     /// Opens one run in the slot's session.
-    async fn open(&self, slot: Box<dyn WorkerSlot>, run: Run) -> Result<Option<Receipt>, Unopened> {
+    async fn open(
+        &self,
+        mut slot: Box<dyn WorkerSlot>,
+        run: Run,
+    ) -> Result<Option<Receipt>, Unopened> {
         let session = slot.session();
         link_saved(run.link).await.map_err(Unopened::Terminal)?;
-        let program = slot.program(run.cli, &run.host, &run.folder).await;
+        let program = slot.program(&run.folder).await;
         let program = program.map_err(Unopened::Terminal)?;
         let ctx = LaunchCtx {
             session,

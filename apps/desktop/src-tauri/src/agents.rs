@@ -40,7 +40,7 @@ mod tests;
     not(test),
     allow(
         dead_code,
-        reason = "joined to WorkerLauncher in the next slice of #1187"
+        reason = "the agent calls endpoint stays disconnected until session integration (#1187)"
     )
 )]
 mod worker;
