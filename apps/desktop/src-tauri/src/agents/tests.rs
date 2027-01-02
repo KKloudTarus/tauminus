@@ -1081,7 +1081,7 @@ pub(super) mod runtime {
     }
 
     /// The agent scan's record of `path` leading to `target`.
-    fn agents_leading(
+    pub(in crate::agents) fn agents_leading(
         path: &str,
         target: &str,
     ) -> tauminus_domain::agent_inventory::AgentInventory {

@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauminus_app::ports::{KeptSession, KeptShells, KeptState, LaunchParts};
 use tauminus_domain::{LocalOs, SessionId, local_name};
@@ -109,7 +110,7 @@ impl Runtime {
         create(&folder)?;
         let mut files = LaunchFiles {
             folder,
-            detached: false,
+            detached: AtomicBool::new(false),
             lock: None,
         };
         let lock = create_new_private(&files.folder.join(LOCK))
@@ -179,21 +180,21 @@ impl Snapshot {
 
 pub(super) struct LaunchFiles {
     folder: PathBuf,
-    detached: bool,
+    detached: AtomicBool,
     lock: Option<fs::File>,
 }
 
 impl LaunchFiles {
     /// A holder may still be using the files after the app goes away.
-    pub(super) fn detach(mut self) {
-        self.detached = true;
+    pub(super) fn follow(self) -> Arc<dyn tauminus_app::ports::StreamFollower> {
+        self.detached.store(true, Ordering::Relaxed);
+        Arc::new(self)
     }
 }
 
 impl Drop for LaunchFiles {
     fn drop(&mut self) {
-        drop(self.lock.take());
-        if !self.detached {
+        if !*self.detached.get_mut() {
             remove(&self.folder);
         }
     }
@@ -202,5 +203,13 @@ impl Drop for LaunchFiles {
 fn remove(path: &Path) {
     if fs::remove_dir_all(path).is_err() {
         tracing::warn!("Could not remove private launch files");
+    }
+}
+
+impl tauminus_app::ports::StreamFollower for LaunchFiles {
+    fn ended(&self, end: tauminus_app::SessionEnd) {
+        if !end.lost && (end.code.is_some() || end.signal.is_some()) {
+            self.detached.store(false, Ordering::Relaxed);
+        }
     }
 }

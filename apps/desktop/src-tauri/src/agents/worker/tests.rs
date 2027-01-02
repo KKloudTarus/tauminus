@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -190,7 +191,7 @@ fn startup_only_removes_confirmed_stale_sessions_from_its_snapshot() {
             .stage(SessionId::new(n), &mut parts)
             .unwrap()
             .unwrap()
-            .detach();
+            .follow();
         Path::new(&parts.args[2]).parent().unwrap().to_owned()
     };
     let live = leave(1);
@@ -295,4 +296,362 @@ fn a_link_at_the_session_or_launch_root_cannot_redirect_settings() {
     symlink(elsewhere.path(), &folder).unwrap();
     assert!(Runtime::open(root.path(), root.path()).is_err());
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn admission_uses_only_enabled_local_workers_and_validates_both_sources() {
+    use tauminus_app::agent_calls::CallError;
+    use tauminus_app::ports::WorkerLauncher as _;
+    use tauminus_domain::HostRef;
+    use tauminus_domain::settings::{Scope, Value};
+    use tauri::Manager as _;
+
+    let (app, _scratch) = crate::ipc_tests::app("worker-admission");
+    tauri::async_runtime::block_on(async {
+        let launcher = super::launcher::Workers::new(
+            app.handle().clone(),
+            Arc::new(|| Some("/bin/tauminus".into())),
+        );
+        let cli = AgentCli::ClaudeCode;
+        let host = HostRef::Local;
+        let available = || launcher.worker_clis(&host);
+        let store = app
+            .state::<crate::settings::StateDb>()
+            .store
+            .clone()
+            .unwrap();
+        let settings = app.state::<crate::settings::Settings>();
+        let book = settings.book().unwrap();
+        assert_eq!(available().await.unwrap(), []);
+        store
+            .put_setting(
+                "agents.calls.local.claude-code".into(),
+                r#"{"enabled":true,"checked_version":null}"#.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(available().await.unwrap(), []);
+        super::super::plain::tests::install_cli(&app, "claude").await;
+        let clis = available().await.unwrap();
+        let slot = launcher.reserve(&host, cli, &[], None).unwrap();
+        assert!(slot.adapter(Arc::new(|_, _| {})).is_ok());
+        drop(slot);
+        assert_eq!(clis.len(), 1);
+        assert_eq!(clis[0].cli, cli);
+        assert!(clis[0].tui && clis[0].headless);
+        let remote = HostRef::Saved(tauminus_domain::HostId::parse("remote").unwrap());
+        assert_eq!(launcher.worker_clis(&remote).await.unwrap(), []);
+        assert!(launcher.reserve(&remote, cli, &[], None).is_err());
+        assert!(
+            launcher
+                .reserve(&host, AgentCli::OpenCode, &[], None)
+                .is_err()
+        );
+        for saved in [false, true] {
+            let words = ["--settings=private".to_owned()];
+            if saved {
+                book.write(
+                    &Scope::App,
+                    "agents.claudeArgs",
+                    Value::Text(serde_json::to_string(&words).unwrap()),
+                )
+                .await
+                .unwrap();
+            }
+            let caller = if saved { &[][..] } else { &words[..] };
+            let error = launcher.reserve(&host, cli, caller, None).err().unwrap();
+            assert!(
+                matches!(error, CallError::Invalid(ref why) if why.contains("--settings") && !why.contains("private"))
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+mod launch {
+    use super::*;
+    use tauminus_app::ports::{
+        HeldNote, LaunchCtx, LaunchError, PtyLauncher, TerminalEvent, TerminalStream, Terminator,
+        WorkerLauncher as _,
+    };
+    use tauminus_domain::settings::{Scope, Value};
+    use tauminus_domain::{HostRef, LocalShell, TerminalSize};
+    use tauri::Manager as _;
+    use tokio::sync::mpsc;
+
+    struct Started {
+        session: SessionId,
+        shell: LocalShell,
+        note: HeldNote,
+        events: mpsc::Sender<TerminalEvent>,
+    }
+
+    struct Capture(std::sync::mpsc::Sender<Started>);
+    impl Terminator for Capture {
+        fn terminate(&self) {}
+    }
+    impl PtyLauncher for Capture {
+        fn launch(&self, _: &LocalShell, _: TerminalSize) -> Result<TerminalStream, LaunchError> {
+            unreachable!()
+        }
+
+        fn launch_kept(
+            &self,
+            session: SessionId,
+            shell: &LocalShell,
+            _: TerminalSize,
+            note: &HeldNote,
+        ) -> Result<TerminalStream, LaunchError> {
+            let (tx, events) = mpsc::channel(4);
+            self.0
+                .send(Started {
+                    session,
+                    shell: shell.clone(),
+                    note: note.clone(),
+                    events: tx,
+                })
+                .unwrap();
+            Ok(TerminalStream {
+                input: mpsc::channel(8).0,
+                events,
+                terminator: Box::new(Self(self.0.clone())),
+            })
+        }
+    }
+
+    fn fake_server(home: &Path, ctx: &LaunchCtx, token: &str) {
+        use serde_json::json;
+        let folder = &ctx.folder;
+        let hooks = [
+            ("SessionStart", "sessionStart"),
+            ("UserPromptSubmit", "userPromptSubmit"),
+            ("Stop", "stop"),
+            ("Interrupt", "interrupt"),
+        ]
+        .map(|(event, name)| {
+            json!({
+                "eventName":name, "handlerType":"command", "key":name, "currentHash":"verified",
+                "source":"sessionFlags", "command":format!("'/bin/tauminus' hook codex {event}")
+            })
+        });
+        let reply = json!({"id":2,"result":{"data":[{"cwd":folder,"hooks":hooks}]}});
+        // The pinned shell reads its first argument as a script in the requested cwd.
+        fs::write(
+            home.join("app-server"),
+            format!(
+                r#"set -eu
+test "$TAUMINUS_SESSION" = "{}"
+test "$TAUMINUS_AGENT" = "{}"
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r request
+if test "$#" -eq 0; then
+    echo '{{"id":2,"result":{{"queuedSubmission":{{"id":"queued"}}}}}}'
+else
+    cat hooks.json
+fi
+"#,
+                ctx.session.hex(),
+                token
+            ),
+        )
+        .unwrap();
+        fs::write(home.join("hooks.json"), format!("{reply}\n")).unwrap();
+    }
+
+    fn capture(
+        name: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        crate::ipc_tests::Scratch,
+        std::sync::mpsc::Receiver<Started>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let builder =
+            tauri::test::mock_builder().manage(Arc::new(Capture(tx)) as Arc<dyn PtyLauncher>);
+        let (app, scratch) = crate::ipc_tests::app_with_builder(name, |_| {}, builder);
+        (app, scratch, rx)
+    }
+
+    #[test]
+    fn codex_keeps_one_program_for_hooks_the_terminal_and_later_messages() {
+        use crate::agents::plain::tests::install_cli;
+        use serde_json::json;
+        use tauminus_app::ports::{Delivery, Hook};
+        let (app, _scratch, rx) = capture("worker-codex");
+        tauri::async_runtime::block_on(async {
+            install_cli(&app, "codex").await;
+            let home = app
+                .state::<crate::Paths>()
+                .home
+                .clone()
+                .unwrap()
+                .canonicalize()
+                .unwrap();
+            let tool = home.join("codex");
+            fs::copy("/bin/sh", &tool).unwrap();
+            let folder = home.to_str().unwrap();
+            let launcher = super::super::launcher::Workers::new(
+                app.handle().clone(),
+                Arc::new(|| Some("/bin/tauminus".into())),
+            );
+            let mut slot = launcher
+                .reserve(&HostRef::Local, AgentCli::Codex, &[], None)
+                .unwrap();
+            let adapter = slot.adapter(Arc::new(|_, _| {})).unwrap();
+            let program = slot.program(folder).await.unwrap();
+            assert_eq!(Path::new(&program.program), tool);
+            // No Codex left in inventory after preparation.
+            install_cli(&app, "claude").await;
+            let ctx = LaunchCtx {
+                session: slot.session(),
+                host: HostRef::Local,
+                folder: folder.into(),
+                program: program.program,
+                helper: program.helper,
+                user_args: vec![],
+                intro: String::new(),
+                task: Some("single task".into()),
+                headless: true,
+                resume: None,
+            };
+            fake_server(&home, &ctx, slot.token().as_str());
+            let parts = adapter.launch(&ctx).await.unwrap();
+            slot.open(ctx, parts).await.unwrap();
+            let started = rx.try_recv().unwrap();
+            assert_eq!(started.shell.program.as_deref(), tool.to_str());
+            assert_eq!(started.shell.cwd.as_ref(), Some(&home));
+            assert_eq!(&started.shell.args[..2], ["exec", "--skip-git-repo-check"]);
+            assert_eq!(started.shell.args.last().unwrap(), "single task");
+            let hook = Hook {
+                event: "SessionStart".into(),
+                payload: json!({"session_id":"thread"}),
+                env: std::collections::BTreeMap::new(),
+            };
+            adapter.hook(&hook, "", &[]).unwrap();
+            assert_eq!(adapter.deliver("next").await, Ok(Delivery::Delivered));
+            fs::remove_file(&tool).unwrap();
+            fs::copy("/bin/sh", &tool).unwrap();
+            assert_eq!(
+                adapter.deliver("changed").await.unwrap_err(),
+                "Codex program changed"
+            );
+            started
+                .events
+                .send(TerminalEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                })
+                .await
+                .unwrap();
+        });
+    }
+
+    async fn wait_for_release(path: &Path, confirmed: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists()
+                && (confirmed
+                    || tauminus_pty::held::try_session_lock(&path.with_file_name(".active"))
+                        .is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn admitted_words_and_private_settings_follow_the_reserved_session() {
+        let (app, _scratch, rx) = capture("worker-session");
+        tauri::async_runtime::block_on(async {
+            crate::agents::plain::tests::install_cli(&app, "claude").await;
+            let launcher = super::super::launcher::Workers::new(
+                app.handle().clone(),
+                Arc::new(|| Some("/bin/tauminus".into())),
+            );
+            let cli = AgentCli::ClaudeCode;
+            let host = HostRef::Local;
+            let settings = app.state::<crate::settings::Settings>();
+            let book = settings.book().unwrap();
+            let mut previous = None;
+            for confirmed in [false, true] {
+                book.write(
+                    &Scope::App,
+                    "agents.claudeArgs",
+                    Value::Text(r#"["--model","saved"]"#.into()),
+                )
+                .await
+                .unwrap();
+                let caller = vec![String::new(), "two words".into()];
+                let mut slot = launcher
+                    .reserve(
+                        &host,
+                        cli,
+                        &caller,
+                        previous.as_ref().map(|(_, token)| token),
+                    )
+                    .unwrap();
+                let session = slot.session();
+                let token = slot.token();
+                if let Some((old, old_token)) = previous.take() {
+                    assert_ne!(session, old);
+                    assert_eq!(token, old_token);
+                }
+                previous = Some((session, token.clone()));
+                book.write(
+                    &Scope::App,
+                    "agents.claudeArgs",
+                    Value::Text(r#"["--settings=changed"]"#.into()),
+                )
+                .await
+                .unwrap();
+                let adapter = slot.adapter(Arc::new(|_, _| {})).unwrap();
+                let program = slot.program("/work").await.unwrap();
+                assert!(slot.program("/other").await.is_err());
+                let ctx = LaunchCtx {
+                    session,
+                    host: host.clone(),
+                    folder: "/work".into(),
+                    program: program.program.clone(),
+                    helper: program.helper,
+                    user_args: caller,
+                    intro: String::new(),
+                    task: Some("private task".into()),
+                    headless: true,
+                    resume: confirmed.then(|| "12345678-1234-1234-1234-123456789abc".into()),
+                };
+                let parts = adapter.launch(&ctx).await.unwrap();
+                let adapter_args = parts.args.clone();
+                slot.open(ctx, parts).await.unwrap();
+                let started = rx.try_recv().unwrap();
+                assert_eq!(started.session, session);
+                assert_eq!(started.note.agent.unwrap().token, token.as_str());
+                assert!(!started.note.full_access);
+                let shell = started.shell;
+                assert_eq!(shell.cwd.as_deref(), Some(Path::new("/work")));
+                assert_eq!(shell.program, Some(program.program));
+                assert_eq!(&shell.args[..4], &adapter_args[..4]);
+                assert_eq!(
+                    &shell.args[5..],
+                    &["private task", "--model", "saved", "", "two words"]
+                );
+                let path = Path::new(&shell.args[4]);
+                assert!(path.ends_with(Path::new(&session.hex()).join("claude.json")));
+                assert!(fs::read_to_string(path).unwrap().contains("/bin/tauminus"));
+                let end = if confirmed {
+                    TerminalEvent::Exited {
+                        code: Some(0),
+                        signal: None,
+                    }
+                } else {
+                    TerminalEvent::Closed
+                };
+                started.events.send(end).await.unwrap();
+                wait_for_release(path, confirmed).await;
+                assert_eq!(path.exists(), !confirmed);
+            }
+        });
+    }
 }

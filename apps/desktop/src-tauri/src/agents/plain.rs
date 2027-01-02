@@ -199,7 +199,7 @@ impl Start {
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         checkout: Option<tauminus_app::ports::TaskAgentPin>,
-        yolo: Option<super::policy::Pinned>,
+        program: Option<super::policy::Pinned>,
         size: TerminalSize,
         (id, note): (SessionId, HeldNote),
     ) -> Result<(TerminalStream, SessionMeta), CommandError> {
@@ -227,15 +227,19 @@ impl Start {
                     };
                     #[cfg(not(windows))]
                     let _ = checkout;
-                    // The files the YOLO grant bound, read once more on this
+                    // The files the launch bound, read once more on this
                     // thread right before the spawn: one replaced or
                     // rewritten since the launch check refuses it (#1136).
                     // They stay open until the program has loaded, and on
                     // Windows nothing can swap them meanwhile (#1144).
-                    let held = match &yolo {
-                        Some(pinned) => {
-                            Some(pinned.program().hold().ok_or_else(unverified_elevation)?)
-                        }
+                    let held = match &program {
+                        Some(pinned) => Some(pinned.program().hold().ok_or_else(|| {
+                            if note.full_access {
+                                unverified_elevation()
+                            } else {
+                                launch_error("Worker program changed")
+                            }
+                        })?),
                         None => None,
                     };
                     let stream = local
@@ -254,7 +258,7 @@ impl Start {
                     // the files stay held until the session ends.
                     #[cfg(windows)]
                     if let Some(files) = held
-                        && yolo.is_some_and(|pinned| pinned.program().is_script())
+                        && program.is_some_and(|pinned| pinned.program().is_script())
                     {
                         stream.terminator =
                             Box::new(windows::Holding::new(files, stream.terminator));
@@ -326,16 +330,11 @@ fn add_parts(plan: &mut LaunchPlan, prefix: usize, parts: LaunchParts) {
 
 pub(crate) enum AgentLaunch {
     Foreground(AgentStartView),
-    #[allow(
-        dead_code,
-        reason = "the worker registry supplies this reservation in #1187"
-    )]
     Worker {
         args: WorkerArgs,
         folder: String,
         token: tauminus_domain::agent_launch::LaunchToken,
         slot: SessionSlot,
-        parts: LaunchParts,
     },
 }
 
@@ -351,21 +350,128 @@ pub(crate) struct OpenedAgent {
     pub(crate) meta: SessionMeta,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep verification and the guarded spawn together"
-)]
-pub(crate) async fn open_agent<R: tauri::Runtime>(
+pub(super) struct Prepared {
+    request: StartRequest,
+    selection: Option<crate::projects::TaskCheckoutSelection>,
+    token: tauminus_domain::agent_launch::LaunchToken,
+    session_slot: SessionSlot,
+    link: Option<tauminus_app::ports::AgentLink>,
+    family: OsFamily,
+    plan: LaunchPlan,
+    conversation: Option<AgentRef>,
+    pinned: Option<super::policy::Pinned>,
+}
+
+impl Prepared {
+    pub(super) fn matches(&self, ctx: &tauminus_app::ports::LaunchCtx) -> bool {
+        self.session_slot.id() == ctx.session
+            && self.request.host == ctx.host
+            && self.request.folder.as_ref() == Some(&ctx.folder)
+            && self.plan.argv.first() == Some(&ctx.program)
+    }
+
+    async fn add_worker_parts(
+        &mut self,
+        agents: &AgentsState,
+        parts: LaunchParts,
+    ) -> Result<(), CommandError> {
+        let pin = self
+            .pinned
+            .as_ref()
+            .ok_or_else(|| launch_error("Missing worker program"))?;
+        if self.request.mode == AgentMode::Yolo {
+            let store = agents
+                .state_store
+                .as_ref()
+                .ok_or_else(unverified_elevation)?;
+            let current = super::policy::pinned(store, self.request.cli)
+                .await
+                .ok_or_else(unverified_elevation)?;
+            if current != *pin {
+                return Err(unverified_elevation());
+            }
+        }
+        add_parts(&mut self.plan, pin.program().argv.len(), parts);
+        Ok(())
+    }
+
+    pub(super) fn program(&self) -> Option<&super::program::Program> {
+        self.pinned.as_ref().map(super::policy::Pinned::program)
+    }
+
+    pub(super) fn env(&self) -> Vec<(&'static str, String)> {
+        self.plan.env.clone()
+    }
+}
+
+async fn plan_launch(
+    inventory: PreflightInventory,
+    host: &HostRef,
+    launch: &LaunchRequest,
+    worker: bool,
+) -> Result<(LaunchPlan, Option<super::policy::Pinned>), CommandError> {
+    let store = inventory.1.clone();
+    let (mut plan, pinned) = if worker && launch.mode == AgentMode::Normal {
+        let facts = inventory
+            .0
+            .inventory_get(host)
+            .await
+            .map_err(launch_error)?;
+        let found = super::found_agent(&facts, launch.cli)
+            .ok()
+            .flatten()
+            .ok_or_else(|| launch_error("Worker is not installed"))?;
+        let pin = super::policy::worker_pin(&facts, launch.cli, &found)
+            .await
+            .ok_or_else(|| launch_error("Cannot verify worker program"))?;
+        let plan = tauminus_agents::launch::plan(pin.path(), launch).map_err(launch_error)?;
+        (plan, Some(pin))
+    } else {
+        let plan = Launcher::new(Arc::new(inventory))
+            .plan(
+                host,
+                match host {
+                    HostRef::Saved(id) => id.as_str(),
+                    HostRef::Local => "This computer",
+                },
+                launch,
+            )
+            .await
+            .map_err(|error| match error {
+                tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
+                other => launch_error(other),
+            })?;
+        let pinned = if launch.mode == AgentMode::Yolo {
+            let store = store.as_ref().ok_or_else(unverified_elevation)?;
+            let pinned = super::policy::pinned(store, launch.cli)
+                .await
+                .ok_or_else(unverified_elevation)?;
+            if plan.argv.first().map(String::as_str) != Some(pinned.path()) {
+                return Err(unverified_elevation());
+            }
+            Some(pinned)
+        } else {
+            None
+        };
+        (plan, pinned)
+    };
+    if let Some(pin) = &pinned {
+        plan.argv.splice(..1, pin.program().argv.iter().cloned());
+        plan.env.extend(pin.env());
+    }
+    Ok((plan, pinned))
+}
+
+pub(super) async fn prepare<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     launch: AgentLaunch,
-    size: TerminalSize,
-) -> Result<OpenedAgent, CommandError> {
+) -> Result<Prepared, CommandError> {
     let agents = app.state::<AgentsState>();
     let preflight = app.state::<crate::preflight::PreflightState>();
     let hosts = app.state::<crate::hosts::Hosts>();
     let links = app.state::<Arc<crate::host_links::SavedLinks>>();
     let shells = app.state::<LocalShells>();
-    let (mut request, selection, token, session_slot, parts) = match launch {
+    let (mut request, selection, token, session_slot, worker) = match launch {
         AgentLaunch::Foreground(mut view) => {
             let selection = view.task_checkout.take();
             let request: StartRequest = view.try_into()?;
@@ -376,7 +482,7 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
                 selection,
                 token,
                 shells.sessions().reserve()?,
-                None,
+                false,
             )
         }
         AgentLaunch::Worker {
@@ -384,11 +490,10 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
             folder,
             token,
             slot,
-            parts,
-        } => (args.into_request(folder), None, token, slot, Some(parts)),
+        } => (args.into_request(folder), None, token, slot, true),
     };
     let host = request.host.clone();
-    let mut link = super::launch_link(&hosts, &links, &host).await?;
+    let link = super::launch_link(&hosts, &links, &host).await?;
     request.mode = super::policy::interactive_mode(agents.state_store.as_ref(), &request).await;
     let (preflight_book, folders) = preflight
         .0
@@ -398,60 +503,65 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
     if let Some(folder) = &request.folder {
         tauminus_domain::HostPath::parse(family, folder).map_err(launch_error)?;
     }
-    let key = agents.sessions.reserve_plain(&host, &token);
-    let conversation = if parts.is_some() {
+    let conversation = if worker {
         // The adapter supplies the conversation switch, including on resume.
         tauminus_agents::runtime::LaunchConversation::Unknown
     } else {
         tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
             .map_err(launch_error)?
     };
-    let mut plan = Launcher::new(Arc::new(PreflightInventory(
-        Arc::clone(preflight_book),
-        agents.state_store.clone(),
-    )))
-    .plan(
+    let launch = launch_request(
+        &request,
+        &token,
+        &session_slot,
+        family,
+        conversation.new_id(),
+    );
+    let (plan, pinned) = plan_launch(
+        PreflightInventory(Arc::clone(preflight_book), agents.state_store.clone()),
         &host,
-        match &host {
-            HostRef::Saved(id) => id.as_str(),
-            HostRef::Local => "This computer",
-        },
-        &launch_request(
-            &request,
-            &token,
-            &session_slot,
-            family,
-            conversation.new_id(),
-        ),
+        &launch,
+        worker,
     )
-    .await
-    .map_err(|error| match error {
-        tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
-        other => launch_error(other),
-    })?;
-    // A YOLO launch runs the path its grant is for, and the files that grant
-    // bound are checked once more right before the spawn (#1136).
-    let yolo = if request.mode == AgentMode::Yolo {
-        let pinned = match agents.state_store.as_ref() {
-            Some(store) => super::policy::pinned(store, request.cli).await,
-            None => None,
-        };
-        let pinned = pinned.ok_or_else(unverified_elevation)?;
-        if plan.argv.first().map(String::as_str) != Some(pinned.path()) {
-            return Err(unverified_elevation());
-        }
-        // That program itself, never the shim or script that finds it: the
-        // flags reach only what the grant bound (#1144).
-        plan.argv.splice(..1, pinned.program().argv.iter().cloned());
-        plan.env.extend(pinned.env());
-        Some(pinned)
-    } else {
-        None
-    };
+    .await?;
+    Ok(Prepared {
+        request,
+        selection,
+        token,
+        session_slot,
+        link,
+        family,
+        plan,
+        conversation: conversation.reference(),
+        pinned,
+    })
+}
+
+pub(super) async fn open_agent<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    mut prepared: Prepared,
+    parts: Option<LaunchParts>,
+    size: TerminalSize,
+) -> Result<OpenedAgent, CommandError> {
+    let agents = app.state::<AgentsState>();
     if let Some(parts) = parts {
-        let prefix = yolo.as_ref().map_or(1, |pin| pin.program().argv.len());
-        add_parts(&mut plan, prefix, parts);
+        prepared.add_worker_parts(&agents, parts).await?;
     }
+    let Prepared {
+        request,
+        selection,
+        token,
+        session_slot,
+        mut link,
+        family,
+        mut plan,
+        conversation,
+        pinned,
+    } = prepared;
+    let preflight = app.state::<crate::preflight::PreflightState>();
+    let shells = app.state::<LocalShells>();
+    let host = request.host.clone();
+    let key = agents.sessions.reserve_plain(&host, &token);
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
         Some(
@@ -477,14 +587,13 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
     // Local command planning uses the selected folder to classify network batch
     // launchers. The wrapper inherits the cwd opened under the registration handles.
     // A task's wrapper checks its checkout, so it stays in between.
-    let direct = yolo.is_some() && pin.is_none();
+    let direct = pinned.is_some() && pin.is_none();
     let mut launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
     if let Start::Local(shell, _) = &mut launch
         && let Some(path) = tauminus_app::search_path::settled().await
     {
         set_path(shell, &path);
     }
-    let conversation = conversation.reference();
     let note = HeldNote {
         reports_only: false,
         agent: Some(HeldAgent::new(
@@ -505,7 +614,7 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
             &host,
             link.as_ref(),
             pin,
-            yolo,
+            pinned,
             size,
             kept,
         )
@@ -548,7 +657,13 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         session_slot,
         stream,
         meta,
-    } = open_agent(&app, AgentLaunch::Foreground(request), size).await?;
+    } = open_agent(
+        &app,
+        prepare(&app, AgentLaunch::Foreground(request)).await?,
+        None,
+        size,
+    )
+    .await?;
     let (sink, handle) = agents
         .sessions
         .sink(ChannelSink::new(on_output, on_exit, page));
@@ -586,7 +701,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[cfg(unix)]
     use tauminus_domain::agent_status::Source;
@@ -707,24 +822,36 @@ mod tests {
         assert!(!error.message.contains("private-"));
     }
 
-    #[cfg(unix)]
-    async fn install_claude(app: &tauri::App<tauri::test::MockRuntime>) {
+    pub(in crate::agents) async fn install_cli(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        name: &str,
+    ) {
         use tauminus_app::preflight::InventoryStore;
         use tauminus_domain::preflight::{
             CheckStatus, Discovery, HostInventory, ProbeResult, SignIn,
         };
         let db = app.state::<crate::settings::StateDb>();
         let inventory = tauminus_store::preflight::StateInventory::new(db.store.clone().unwrap());
+        let tool = app
+            .state::<crate::Paths>()
+            .home
+            .as_ref()
+            .unwrap()
+            .join(name);
+        let magic: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+        std::fs::write(&tool, magic).unwrap();
+        let path = tool.to_str().unwrap();
         let facts = HostInventory {
+            agents: Some(crate::agents::tests::runtime::agents_leading(path, path)),
             probes: vec![ProbeResult {
-                group: "claude".into(),
+                group: name.into(),
                 status: CheckStatus::Found,
                 reason: None,
                 checked_ms: 1,
                 observed_ms: Some(1),
                 data: vec![Discovery {
-                    name: "claude".into(),
-                    path: "/bin/claude".into(),
+                    name: name.into(),
+                    path: path.into(),
                     version: None,
                     distro_id: None,
                     signed_in: SignIn::Unknown,
@@ -772,7 +899,7 @@ mod tests {
             tauri::test::mock_builder().manage(Arc::new(Capture(tx)) as Arc<dyn PtyLauncher>);
         let (app, _scratch) = crate::ipc_tests::app_with_builder("worker-open", |_| {}, builder);
         tauri::async_runtime::block_on(async {
-            install_claude(&app).await;
+            install_cli(&app, "claude").await;
             let settings = app.state::<crate::settings::Settings>();
             let book = settings.book().unwrap();
             book.write(
@@ -805,20 +932,22 @@ mod tests {
                 task_in_args: true,
                 ..LaunchParts::default()
             };
-            let error = open_agent(
+            let prepared = prepare(
                 app.handle(),
                 AgentLaunch::Worker {
                     args,
                     folder: "/work".into(),
                     token: token.clone(),
                     slot,
-                    parts,
                 },
-                TerminalSize::new(80, 24).unwrap(),
             )
             .await
-            .err()
             .unwrap();
+            let size = TerminalSize::new(80, 24).unwrap();
+            let error = open_agent(app.handle(), prepared, Some(parts), size)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(error.code, ErrorCode::LaunchFailed);
             assert!(!error.message.contains("private-"));
             assert!(error.message.contains("os error 2"));
