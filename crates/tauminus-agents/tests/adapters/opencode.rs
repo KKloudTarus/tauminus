@@ -476,3 +476,24 @@ async fn an_ended_launch_closes_stdin_even_if_the_card_stays() {
     );
     assert!(server.adapter.deliver("x").await.is_err());
 }
+
+#[tokio::test]
+async fn closing_during_handshake_cancels_it_and_releases_stdin() {
+    let mut server = Server::new().await;
+    let ctx = context();
+    let close = async {
+        let (_pending, _) = request(&server.http, "POST /api/session").await;
+        server.adapter.close();
+        assert_eq!(
+            timeout(WAIT, server.stdin.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    };
+    let (launch, ()) = tokio::join!(server.adapter.launch(&ctx), close);
+    assert!(launch.is_err());
+    assert!(server.reports.try_recv().is_err());
+    assert!(server.adapter.launch(&ctx).await.is_err());
+}

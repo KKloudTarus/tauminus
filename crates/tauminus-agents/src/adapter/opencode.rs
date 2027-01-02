@@ -26,6 +26,7 @@ pub struct OpenCode {
     events: AgentEvents,
     start: Box<Starter>,
     server: Mutex<Option<Connection>>,
+    closed: tokio::sync::watch::Sender<bool>,
     check: Arc<Mutex<Check>>,
 }
 
@@ -54,6 +55,7 @@ impl OpenCode {
             events,
             start: Box::new(start),
             server: Mutex::default(),
+            closed: tokio::sync::watch::Sender::new(false),
             check: Arc::default(),
         }
     }
@@ -72,9 +74,12 @@ impl AgentAdapter for OpenCode {
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>> {
         Box::pin(async move {
             if !ctx.headless {
-                return timeout(DEADLINE, self.terminal(ctx))
-                    .await
-                    .map_err(|_| REQUIRED)?;
+                let mut closed = self.closed.subscribe();
+                return tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|done| *done) => Err(LOST.into()),
+                    result = timeout(DEADLINE, self.terminal(ctx)) => result.map_err(|_| REQUIRED)?,
+                };
             }
             let mut args = vec!["run".into()];
             if let Some(id) = &ctx.resume {
@@ -125,6 +130,7 @@ impl AgentAdapter for OpenCode {
     }
 
     fn close(&self) {
+        self.closed.send_replace(true);
         self.server.lock().unwrap().take();
     }
 
@@ -334,18 +340,29 @@ impl OpenCode {
             env: vec![("OPENCODE_PASSWORD", api.password.clone())],
             ..LaunchParts::default()
         };
-        (self.events)(AgentEvent::Started(api.session.clone()), None);
         let api = Arc::new(api);
-        let stream_api = Arc::clone(&api);
-        let events = Arc::clone(&self.events);
-        let task = tokio::spawn(async move {
-            stream_api.follow(stream, events).await;
-        });
-        *self.server.lock().unwrap() = Some(Connection {
-            api,
-            _input: input,
-            task,
-        });
+        let (ready, started) = tokio::sync::oneshot::channel();
+        {
+            let mut server = self.server.lock().unwrap();
+            if *self.closed.borrow() {
+                return Err(LOST.into());
+            }
+            let stream_api = Arc::clone(&api);
+            let events = Arc::clone(&self.events);
+            let task = tokio::spawn(async move {
+                if started.await.is_ok() {
+                    stream_api.follow(stream, events).await;
+                }
+            });
+            *server = Some(Connection {
+                api: Arc::clone(&api),
+                _input: input,
+                task,
+            });
+        }
+        // Started may release the first delivery. Run callbacks outside the server lock.
+        (self.events)(AgentEvent::Started(api.session.clone()), None);
+        ready.send(()).map_err(|()| LOST)?;
         Ok(parts)
     }
 }
