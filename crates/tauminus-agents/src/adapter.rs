@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Per-launch integrations for local agent calls. The launcher resolves private
-//! file names and adds checked user arguments exactly once. Place subcommands
-//! immediately after the entire pinned program prefix, before any options.
+//! Per-launch integrations for local agent calls. Resolve private file names
+//! and insert `LaunchParts.args` intact after the entire pinned program prefix.
+//! Append checked saved and caller arguments once, after the adapter block.
+//! Use `--flag=value` for variadic options so they cannot consume later words.
 
 mod claude;
 mod codex;

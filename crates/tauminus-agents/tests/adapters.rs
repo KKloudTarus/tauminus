@@ -387,9 +387,8 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
         assert!(parts.task_in_args);
         assert_eq!(args[0], "exec");
         let at = if ctx.resume.is_some() {
-            assert_eq!(args[1], "resume");
-            assert_eq!(args[args.len() - 2], ID);
-            2
+            assert_eq!(args[1..3], ["resume", ID]);
+            3
         } else {
             1
         };
@@ -397,6 +396,22 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
         assert!(args[at + 9].starts_with("hooks.state="));
         assert!(!args.iter().any(|s| s == "--json"));
         assert_eq!(args.last(), ctx.task.as_ref());
+        assert_eq!(args.len(), at + 11);
+        let mut argv = vec!["node".to_owned(), "codex.js".to_owned()];
+        argv.extend(args);
+        argv.extend(["--color".into(), "never".into()]);
+        argv.extend(ctx.user_args);
+        assert_eq!(
+            &argv[2 + at + 10..],
+            [
+                ctx.task.as_deref().unwrap(),
+                "--color",
+                "never",
+                "--model",
+                "custom",
+                ""
+            ]
+        );
     }
 }
 

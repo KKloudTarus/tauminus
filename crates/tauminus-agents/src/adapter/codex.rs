@@ -20,8 +20,8 @@ pub type ServerIo = (
 );
 type Starter = dyn Fn(&[String], &str) -> Result<ServerIo, String> + Send + Sync;
 
-/// One Codex launch. Place `exec` or `exec resume` after the entire pinned
-/// program prefix and before options. Keep the task last.
+/// One Codex launch. The block starts with `exec` or `exec resume <id>`
+/// for headless runs, then options and the marked task.
 pub struct Codex {
     start: Box<Starter>,
     cwd: Mutex<Option<String>>,
@@ -171,11 +171,24 @@ impl Codex {
 impl AgentAdapter for Codex {
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>> {
         Box::pin(async move {
+            let mut args = Vec::new();
+            if ctx.headless {
+                if ctx.task.is_none() {
+                    return Err("Missing headless task".into());
+                }
+                args.push("exec".into());
+            }
+            if let Some(id) = &ctx.resume {
+                if !crate::is_conversation_uuid(id) {
+                    return Err("Invalid Codex thread ID".into());
+                }
+                args.extend(["resume".into(), id.clone()]);
+            }
             let commands = EVENTS.map(|event| command(&ctx.helper, event));
-            let mut args = vec!["app-server".into()];
+            let mut server = vec!["app-server".into()];
             for (event, cmd) in EVENTS.iter().zip(&commands) {
                 let cmd = toml::Value::String(cmd.clone());
-                args.extend([
+                server.extend([
                     "-c".into(),
                     format!(
                         "hooks.{event}=[{{hooks=[{{type=\"command\",command={cmd},timeout=5}}]}}]"
@@ -184,32 +197,14 @@ impl AgentAdapter for Codex {
             }
             let hooks = self
                 .request(
-                    &args,
+                    &server,
                     &ctx.folder,
                     "hooks/list",
                     json!({"cwds":[ctx.folder]}),
                 )
                 .await?;
-            if ctx.headless {
-                if ctx.task.is_none() {
-                    return Err("Missing headless task".into());
-                }
-                args[0] = "exec".into();
-                if ctx.resume.is_some() {
-                    args.insert(1, "resume".into());
-                }
-            } else if ctx.resume.is_some() {
-                args[0] = "resume".into();
-            } else {
-                args.remove(0);
-            }
+            args.extend(server.into_iter().skip(1));
             args.extend(["-c".into(), hashes(&hooks, &ctx.folder, &commands)?]);
-            if let Some(id) = &ctx.resume {
-                if !crate::is_conversation_uuid(id) {
-                    return Err("Invalid Codex thread ID".into());
-                }
-                args.push(id.clone());
-            }
             args.extend(ctx.task.clone());
             *self.cwd.lock().unwrap() = Some(ctx.folder.clone());
             Ok(LaunchParts {
