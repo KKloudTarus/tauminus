@@ -41,7 +41,7 @@ pub mod limits;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -350,6 +350,8 @@ struct Entry {
     /// The turns of this run that ended, as the adapter names them. Any
     /// of them may be heard of again, so none is dropped before the run is.
     ended_turns: HashSet<String>,
+    /// Recent turns started by a stream, which has no stop hook to collect held messages.
+    stream_turns: VecDeque<String>,
     linked: bool,
     /// Its result is still wanted: listed and readable.
     kept: bool,
@@ -376,6 +378,7 @@ impl Entry {
             stop_hooks: 0,
             active_turn: None,
             ended_turns: HashSet::new(),
+            stream_turns: VecDeque::new(),
             linked: true,
             kept: true,
         }
@@ -401,7 +404,11 @@ impl Entry {
     }
 
     fn finish_turn(&mut self) {
-        self.ended_turns.extend(self.active_turn.take());
+        if let Some(turn) = self.active_turn.take()
+            && self.stream_turns.back() != Some(&turn)
+        {
+            self.ended_turns.insert(turn);
+        }
     }
 
     fn link(&self) -> AgentLinkRecord {
@@ -1140,16 +1147,36 @@ impl AgentCalls {
         let debt = {
             let mut book = self.lock();
             // A follower can already be waiting for this lock when the next prompt aborts it.
-            if let Some(turn) = turn
-                && book
-                    .agents
-                    .get(&session)
-                    .and_then(|entry| entry.active_turn.as_deref())
-                    != Some(turn)
-            {
-                return;
+            if let Some(turn) = turn {
+                let Some(entry) = book.agents.get_mut(&session) else {
+                    return;
+                };
+                if entry.active_turn.as_deref() != Some(turn) {
+                    if !matches!(event, AgentEvent::Working)
+                        || entry.ended_turns.contains(turn)
+                        || entry.stream_turns.iter().any(|id| id == turn)
+                    {
+                        return;
+                    }
+                    entry.finish_turn();
+                    if entry.stream_turns.len() == 128 {
+                        entry.stream_turns.pop_front();
+                    }
+                    entry.stream_turns.push_back(turn.to_owned());
+                } else if matches!(event, AgentEvent::Stopped(..))
+                    && entry.stream_turns.back().is_some_and(|id| id == turn)
+                {
+                    entry.finish_turn();
+                }
             }
-            self.observe(&mut book, session, event)
+            let start = turn.filter(|_| matches!(event, AgentEvent::Working));
+            let debt = self.observe(&mut book, session, event);
+            if let Some(turn) = start
+                && let Some(entry) = book.agents.get_mut(&session)
+            {
+                entry.active_turn = Some(turn.to_owned());
+            }
+            debt
         };
         drop(debt);
     }
@@ -1347,6 +1374,7 @@ impl AgentCalls {
             Change::Conversation => drop(self.write(LinkWrite::Put(entry.link()))),
             Change::Stopped => entry.turns += 1,
             Change::Ended => {
+                entry.adapter.close();
                 entry.turns += 1;
                 entry.open = false;
                 entry.task = None;
@@ -1423,7 +1451,11 @@ impl AgentCalls {
         code: Option<u32>,
         output: Option<String>,
     ) -> (Option<Arc<Debt>>, Option<HeldFor>) {
-        let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
+        let Some(entry) = book
+            .agents
+            .get_mut(&session)
+            .filter(|entry| !entry.ended() && !entry.exited)
+        else {
             return (None, None);
         };
         entry.open = false;
@@ -1442,19 +1474,41 @@ impl AgentCalls {
             return (None, None);
         }
         let hook = entry.hook_result.take();
-        let stopped = if code == Some(0) {
-            let said = |answer: &String| !answer.is_empty();
-            let answer = hook.and_then(|(_, answer)| answer).filter(said);
-            AgentEvent::Stopped(Reason::Finished, answer.or_else(|| output.filter(said)))
-        } else {
-            let detail = match hook {
-                Some((Reason::Error(detail), _)) if !detail.is_empty() => detail,
-                _ => code.map_or_else(
+        let decoded = entry
+            .adapter
+            .headless_output(output, entry.node.conversation.as_deref());
+        let answer = match decoded {
+            Ok(decoded) => {
+                if let Some(reference) = decoded.conversation {
+                    drop(self.apply(book, session, AgentEvent::Started(reference)));
+                }
+                decoded.answer
+            }
+            Err(detail) if code == Some(0) => Err(detail),
+            // A crash can leave truncated output. Keep the process status.
+            Err(_) => Ok(None),
+        };
+        let stopped = match (code, hook, answer) {
+            (Some(0), hook, Ok(output)) => {
+                let answer = hook
+                    .and_then(|(_, answer)| answer)
+                    .filter(|s| !s.is_empty());
+                AgentEvent::Stopped(
+                    Reason::Finished,
+                    answer.or_else(|| output.filter(|s| !s.is_empty())),
+                )
+            }
+            (_, Some((Reason::Error(detail), _)), _) if !detail.is_empty() => {
+                AgentEvent::Stopped(Reason::Error(detail), None)
+            }
+            (_, _, Err(detail)) => AgentEvent::Stopped(Reason::Error(detail), None),
+            _ => {
+                let detail = code.map_or_else(
                     || "the process ended without an exit code".to_owned(),
                     |code| format!("exit code {code}"),
-                ),
-            };
-            AgentEvent::Stopped(Reason::Error(detail), None)
+                );
+                AgentEvent::Stopped(Reason::Error(detail), None)
+            }
         };
         let debt = self.apply(book, session, stopped);
         let held = book
@@ -1694,6 +1748,7 @@ impl AgentCalls {
             entry.hook_result = None;
             entry.active_turn = None;
             entry.ended_turns.clear();
+            entry.stream_turns.clear();
             let intro = entry.intro.clone();
             let run = Run {
                 cli: before.cli,
@@ -1815,6 +1870,7 @@ impl AgentCalls {
         let program = program.map_err(Unopened::Terminal)?;
         let ctx = LaunchCtx {
             session,
+            token: slot.token(),
             host: run.host,
             folder: run.folder,
             program: program.program,

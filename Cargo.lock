@@ -5491,6 +5491,8 @@ dependencies = [
  "libc",
  "rand",
  "regex-automata",
+ "reqwest",
+ "rustls",
  "semver",
  "serde",
  "serde_json",

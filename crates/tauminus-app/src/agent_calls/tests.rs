@@ -1839,6 +1839,36 @@ async fn an_idle_headless_worker_ends_without_a_process() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stream_turns_reject_superseded_activity_and_stops_without_hooks() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    let events = Arc::clone(&lock(&world.adapters.events)[0]);
+    events(AgentEvent::Started("session".into()), None);
+    let stop = |turn: &str| {
+        events(
+            AgentEvent::Stopped(Reason::Finished, Some(turn.into())),
+            Some(turn),
+        );
+    };
+    events(AgentEvent::Working, Some("a"));
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    events(AgentEvent::Working, Some("b"));
+    stop("a");
+    events(AgentEvent::Working, Some("a"));
+    stop("a");
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    stop("b");
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+    events(AgentEvent::Working, Some("b"));
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+    assert_eq!(
+        world.calls.read(shell, &id).await,
+        Ok(Read::Answer("b".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_transcript_error_cannot_stop_the_next_turn() {
     let world = world();
     let shell = world.shell();

@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 fn context() -> LaunchCtx {
     LaunchCtx {
         session: SessionId::new(1),
+        token: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
         host: HostRef::Local,
         folder: "/work dir".into(),
         program: "/verified/cli".into(),
@@ -595,6 +596,8 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
 
 #[path = "adapters/calls.rs"]
 mod calls;
+#[path = "adapters/opencode.rs"]
+mod opencode;
 
 #[tokio::test]
 async fn codex_resumes_at_a_complete_line_and_resets_on_truncation_or_path_change() {

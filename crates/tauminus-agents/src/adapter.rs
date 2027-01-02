@@ -8,9 +8,11 @@
 
 mod claude;
 mod codex;
+mod opencode;
 
 pub use claude::Claude;
 pub use codex::{Codex, ServerIo};
+pub use opencode::OpenCode;
 
 use serde_json::json;
 use tauminus_app::ports::{Hook, HookReply};

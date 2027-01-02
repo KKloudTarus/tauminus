@@ -5317,6 +5317,8 @@ pub async fn submit<F: std::future::Future>(
 #[derive(Clone)]
 pub struct LaunchCtx {
     pub session: tauminus_domain::SessionId,
+    /// Stable across the headless runs of one worker.
+    pub token: tauminus_domain::agent_launch::LaunchToken,
     pub host: HostRef,
     /// The working directory the CLI runs in.
     pub folder: String,
@@ -5404,8 +5406,41 @@ pub enum Delivery {
     Hold,
 }
 
+/// A validated conversation can be resumed even when its turn failed.
+pub struct HeadlessOutput {
+    pub conversation: Option<String>,
+    pub answer: Result<Option<String>, String>,
+}
+
+impl fmt::Debug for HeadlessOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessOutput").finish_non_exhaustive()
+    }
+}
+
 /// The CLI-specific side of one launch, and the connection to it.
 pub trait AgentAdapter: Send + Sync {
+    /// Release a terminal's channel when the launch ends, even if its result is retained.
+    /// Runs under the call-tree lock, without I/O or callbacks.
+    fn close(&self) {}
+
+    /// Decode a finished run, checking the resumed ID. An invalid output is a
+    /// decode error. An error reported by the CLI belongs in the answer.
+    ///
+    /// # Errors
+    /// The output could not be decoded.
+    /// Runs under the call-tree lock, without I/O or callbacks.
+    fn headless_output(
+        &self,
+        output: Option<String>,
+        _conversation: Option<&str>,
+    ) -> Result<HeadlessOutput, String> {
+        Ok(HeadlessOutput {
+            conversation: None,
+            answer: Ok(output),
+        })
+    }
+
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;
     /// `held` are the messages waiting for the end of the turn: a hook that
     /// stops the turn and writes `stdout` has delivered them all. What it
