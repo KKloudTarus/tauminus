@@ -3615,6 +3615,16 @@ async fn saved_git_unstage_publishes_an_index_for_unborn_and_linked_split_checko
     repo.git(&["symbolic-ref", "HEAD", "refs/heads/nested/unborn"])
         .await;
     std::fs::write(repo.root.join("file"), "base\n").unwrap();
+    // The packed-refs lock comes after the newly created branch directories.
+    let lock = repo.root.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "other writer").unwrap();
+    repo.git
+        .unstage(&id, &repo.scope, &["file".into()])
+        .await
+        .unwrap_err();
+    assert!(!repo.root.join(".git/refs/heads/nested").exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"other writer");
+    std::fs::remove_file(lock).unwrap();
     repo.git
         .unstage(&id, &repo.scope, &["file".into()])
         .await
@@ -6022,6 +6032,16 @@ async fn round16_remote_blob_comparison_handles_both_snapshot_policies() {
         };
         assert_eq!(output.stdout, expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_snapshot_skips_the_empty_ref_cleanup_pipeline() {
+    let mut request = ExecRequest::new(vec!["true".to_owned()]).with_stdin(b"payload".to_vec());
+    request.atomic_stdin = true;
+    let (script, _) = extended_remote_parts(&request).unwrap();
+    assert!(script.contains(r#"if test -n "$ref_dirs"; then printf '%s' "$ref_dirs" |"#));
+    assert!(script.contains("rmdir --"));
 }
 
 #[cfg(unix)]

@@ -2337,7 +2337,7 @@ fn extended_parts(
             r#"if test -n "$sn"; then rm -rf -- "$sn"; fi; "#,
             r#"if test -n "$ti"; then rm -rf -- "$ti"; fi; "#,
             r#"for lock in "$packed_lock" "$ref_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
-            r#"printf '%s' "$ref_dirs" | while IFS= read -r dir; do rmdir -- "$dir" 2>/dev/null || :; done; "#,
+            r#"if test -n "$ref_dirs"; then printf '%s' "$ref_dirs" | while IFS= read -r dir; do rmdir -- "$dir" 2>/dev/null || :; done; fi; "#,
             r#"for lock in "$head_lock" "$index_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
             r#"}; trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#,
         ));
