@@ -393,9 +393,32 @@ async fn interruption_failure_and_lost_server_never_repeat_an_answer() {
     }
     stream.shutdown().await.unwrap();
     server.lost(&mut stream).await;
+    assert!(server.reports.try_recv().is_err());
 }
 
 impl Server {
+    async fn working_stream(&mut self) -> TcpStream {
+        let (mut stream, _) = self.open().await;
+        execution(&mut stream, "started", 1).await;
+        assert_eq!(self.next().await, working("evt_1"));
+        stream
+    }
+
+    async fn lost_during_turn(&mut self, stream: &mut TcpStream) {
+        self.lost(stream).await;
+        assert_eq!(
+            self.reports.try_recv().unwrap(),
+            (
+                AgentEvent::Stopped(
+                    Reason::Error("OpenCode server connection lost".into()),
+                    None
+                ),
+                Some("evt_1".into())
+            )
+        );
+        assert!(self.reports.try_recv().is_err());
+    }
+
     async fn lost(&self, stream: &mut TcpStream) {
         let end = timeout(WAIT, stream.read(&mut [0])).await.unwrap();
         assert!(matches!(end, Ok(0) | Err(_)));
@@ -409,11 +432,17 @@ impl Server {
 }
 
 #[tokio::test]
-async fn an_oversized_stream_cannot_deliver_again() {
-    let mut server = Server::new().await;
-    let (mut stream, _) = server.open().await;
-    let _ = stream.write_all(&vec![b'x'; 300_000]).await;
-    server.lost(&mut stream).await;
+async fn stream_loss_stops_an_open_turn_once() {
+    for payload in [Vec::new(), b"data: {\n\n".to_vec(), vec![b'x'; 300_000]] {
+        let mut server = Server::new().await;
+        let mut stream = server.working_stream().await;
+        if payload.is_empty() {
+            stream.shutdown().await.unwrap();
+        } else {
+            let _ = stream.write_all(&payload).await;
+        }
+        server.lost_during_turn(&mut stream).await;
+    }
 }
 
 async fn send_check(server: &Server) -> Value {
@@ -473,8 +502,10 @@ async fn only_the_checked_inbox_and_its_answer_count_as_settings_evidence() {
 #[tokio::test]
 async fn an_ended_launch_closes_stdin_even_if_the_card_stays() {
     let mut server = Server::new().await;
-    let (_stream, _) = server.open().await;
+    let mut stream = server.working_stream().await;
     server.adapter.close();
+    server.lost(&mut stream).await;
+    assert!(server.reports.try_recv().is_err());
     assert_eq!(
         timeout(WAIT, server.stdin.read(&mut [0]))
             .await
@@ -534,14 +565,14 @@ async fn a_redirect_or_an_oversized_session_reply_fails_before_open() {
 #[tokio::test]
 async fn slow_partial_frames_have_a_deadline() {
     let mut server = Server::new().await;
-    let (mut stream, _) = server.open().await;
+    let mut stream = server.working_stream().await;
     tokio::time::pause();
     for _ in 0..4 {
         stream.write_all(b"data: ").await.unwrap();
         tokio::time::sleep(Duration::from_secs(16)).await;
     }
     tokio::time::resume();
-    server.lost(&mut stream).await;
+    server.lost_during_turn(&mut stream).await;
 }
 
 #[tokio::test]

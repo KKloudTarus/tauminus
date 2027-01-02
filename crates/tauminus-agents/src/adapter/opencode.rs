@@ -367,9 +367,10 @@ impl OpenCode {
             }
             let stream_api = Arc::clone(&api);
             let events = Arc::clone(&self.events);
+            let closed = self.closed.subscribe();
             let task = tokio::spawn(async move {
                 if started.await.is_ok() {
-                    stream_api.follow(stream, events).await;
+                    stream_api.follow(stream, events, closed).await;
                 }
             });
             *server = Some(Connection {
@@ -395,17 +396,22 @@ struct Execution {
 }
 
 impl Api {
-    async fn follow(&self, mut stream: Response, events: AgentEvents) {
+    async fn follow(
+        &self,
+        mut stream: Response,
+        events: AgentEvents,
+        closed: tokio::sync::watch::Receiver<bool>,
+    ) {
         // The server sends a heartbeat every 15s. Bound a whole frame, even on a slow drip.
         const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
         let mut execution = Execution::default();
         let mut line = Vec::new();
         let mut frame = Vec::new();
         let mut deadline = Instant::now() + FRAME_TIMEOUT;
-        while let Ok(Ok(Some(chunk))) = timeout_at(deadline, stream.chunk()).await {
+        'stream: while let Ok(Ok(Some(chunk))) = timeout_at(deadline, stream.chunk()).await {
             for part in chunk.split_inclusive(|b| *b == b'\n') {
                 if part.len() > MAX_LINE - line.len() {
-                    return;
+                    break 'stream;
                 }
                 line.extend_from_slice(part);
                 if !line.ends_with(b"\n") {
@@ -418,7 +424,7 @@ impl Api {
                 if line.is_empty() {
                     if !frame.is_empty() {
                         let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
-                            return;
+                            break 'stream;
                         };
                         self.event(&event, &mut execution, &events).await;
                         frame.clear();
@@ -426,13 +432,21 @@ impl Api {
                     deadline = Instant::now() + FRAME_TIMEOUT;
                 } else if let Some(data) = line.strip_prefix(b"data:") {
                     if frame.len() + data.len() + 1 > MAX_LINE {
-                        return;
+                        break 'stream;
                     }
                     frame.extend_from_slice(data);
                     frame.push(b'\n');
                 }
                 line.clear();
             }
+        }
+        if let Some(turn) = execution.turn
+            && !*closed.borrow()
+        {
+            events(
+                AgentEvent::Stopped(Reason::Error(LOST.into()), None),
+                Some(&turn),
+            );
         }
     }
 
