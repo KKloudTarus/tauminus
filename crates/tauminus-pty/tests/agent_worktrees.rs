@@ -2246,6 +2246,7 @@ async fn a_checkout_switched_as_its_settings_are_read_is_not_reported_made() {
                 let folder = folder_of(request);
                 if folder.ends_with("repo-task-cart") && armed.swap(false, Ordering::SeqCst) {
                     std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+                    std::fs::write(folder.join("new.txt"), "new\n").unwrap();
                     git_sync(&folder, &["switch", "-q", "side"]);
                 }
             }
@@ -2276,7 +2277,9 @@ async fn a_checkout_switched_as_its_settings_are_read_is_not_reported_made() {
     assert_eq!(git(&f.repo, &["rev-parse", "task/cart"]).await, base);
     let kept = Path::new(&path);
     assert!(registered(&f.repo, kept).await);
+    assert_eq!(git(kept, &["branch", "--show-current"]).await, "side");
     assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
+    assert_eq!(std::fs::read(kept.join("new.txt")).unwrap(), b"new\n");
 }
 
 #[tokio::test]
