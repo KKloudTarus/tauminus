@@ -449,6 +449,23 @@ fn an_empty_override_turns_one_agents_rules_off_on_one_host() {
 }
 
 #[test]
+fn books_share_built_in_rules_but_not_updates_or_host_overrides() {
+    let mut book = RuleBook::built_in();
+    let other = RuleBook::built_in();
+    let original = book.rules_for(&host("a"), "codex").unwrap().0;
+    let shared = other.rules_for(&host("a"), "codex").unwrap().0;
+    assert!(Arc::ptr_eq(&original, &shared));
+
+    book.set_override(host("a"), "codex", "").unwrap();
+    book.update(&agent_set("codex", 5000, "new")).unwrap();
+    for id in ["a", "b"] {
+        let (set, overridden) = other.rules_for(&host(id), "codex").unwrap();
+        assert!(!overridden);
+        assert!(Arc::ptr_eq(&original, &set));
+    }
+}
+
+#[test]
 fn an_update_reaches_hosts_without_an_override_only() {
     let mut book = RuleBook::built_in();
     book.set_override(host("a"), "codex", &agent_set("codex", 1, "mine"))
