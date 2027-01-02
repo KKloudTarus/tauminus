@@ -2,12 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A fake terminal can report hooks and exit before its open returns.
+
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+use tokio::time::{sleep, timeout};
+#[cfg(windows)]
+use uds_windows::UnixListener;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use tauminus_app::agent_calls::{AgentCalls, Read, Sent, StartRequest, Waited};
+use tauminus_app::agent_calls::{AgentCalls, NewAgent, Read, Sent, StartRequest, Waited};
 use tauminus_app::ports::{
     AgentAdapter, AgentEvents, BoxFuture, CallTerminals, CallerTerminal, FsError, FsStat,
     HostAction, HostFs, LaunchCtx, LaunchParts, ProjectFs, ProjectReadHandle, ProjectStage,
@@ -29,6 +36,7 @@ struct Opening {
 struct Launcher {
     send: mpsc::UnboundedSender<Opening>,
     session: AtomicU64,
+    reported: Arc<tokio::sync::Notify>,
 }
 
 struct Slot(SessionId, LaunchToken, mpsc::UnboundedSender<Opening>);
@@ -49,9 +57,16 @@ impl WorkerLauncher for Launcher {
     fn adapter(&self, cli: AgentCli, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
         match cli {
             AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
-            AgentCli::Codex => Ok(Arc::new(Codex::new(events, |args, cwd| {
-                Ok(server(args, cwd, trust(args)))
-            }))),
+            AgentCli::Codex => {
+                let reported = Arc::clone(&self.reported);
+                Ok(Arc::new(Codex::new(
+                    Arc::new(move |event| {
+                        events(event);
+                        reported.notify_one();
+                    }),
+                    |args, cwd| Ok(server(args, cwd, trust(args))),
+                )))
+            }
             _ => unreachable!(),
         }
     }
@@ -127,30 +142,44 @@ async fn start(
     cli: &str,
     headless: bool,
 ) -> (AgentCalls, String, mpsc::UnboundedReceiver<Opening>) {
+    let (calls, rx, _) = setup();
+    let id = calls.start(shell(), request(cli, headless)).await.unwrap();
+    (calls, id, rx)
+}
+
+fn setup() -> (
+    AgentCalls,
+    mpsc::UnboundedReceiver<Opening>,
+    Arc<tokio::sync::Notify>,
+) {
     let (send, rx) = mpsc::unbounded_channel();
+    let reported = Arc::new(tokio::sync::Notify::new());
     let calls = AgentCalls::new(
         Arc::new(Launcher {
             send,
             session: AtomicU64::new(0),
+            reported: Arc::clone(&reported),
         }),
         Arc::new(Terminals),
         Arc::new(Empty),
         Arc::new(MemoryStateStore::new()),
     );
-    let request = StartRequest {
+    (calls, rx, reported)
+}
+
+fn request(cli: &str, headless: bool) -> StartRequest {
+    StartRequest {
         cli: cli.into(),
         headless,
         folder: context().folder,
         task: "work".into(),
         args: vec![],
         worktree: None,
-    };
-    let id = calls.start(shell(), request).await.unwrap();
-    (calls, id, rx)
+    }
 }
 
 async fn opening(rx: &mut mpsc::UnboundedReceiver<Opening>) -> Opening {
-    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+    timeout(Duration::from_secs(3), rx.recv())
         .await
         .unwrap()
         .unwrap()
@@ -307,7 +336,7 @@ async fn a_missing_claude_inbox_fails_the_first_task_after_open() {
     let started = hook("SessionStart", json!({"session_id":ID}));
     calls.hook(first.ctx.session, "claude", &started).await;
     first.opened.send(()).unwrap();
-    let waited = tokio::time::timeout(Duration::from_secs(3), calls.wait(shell(), Some(&id)))
+    let waited = timeout(Duration::from_secs(3), calls.wait(shell(), Some(&id)))
         .await
         .unwrap()
         .unwrap();
@@ -336,4 +365,115 @@ async fn a_duplicate_stop_cannot_replace_the_headless_answer() {
         calls.read(shell(), &id).await,
         Ok(Read::Answer("current".into()))
     );
+}
+
+#[tokio::test]
+async fn one_result_reaches_the_opener_in_both_orders_of_transcript_and_stop_or_exit() {
+    for (headless, error_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (calls, mut rx, reported) = setup();
+        let path = super::socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        calls
+            .register(NewAgent {
+                session: shell(),
+                token: LaunchToken::from_bytes([0xac; 16]),
+                cli: AgentCli::ClaudeCode,
+                host: HostRef::Local,
+                folder: Some(context().folder),
+            })
+            .await
+            .unwrap();
+        let mut started = hook("SessionStart", json!({"session_id":ID}));
+        started.env.insert(
+            "CLAUDE_CODE_MESSAGING_SOCKET".into(),
+            path.to_str().unwrap().into(),
+        );
+        started
+            .env
+            .insert("CLAUDE_CODE_MESSAGING_TOKEN".into(), "fixture".into());
+        calls.hook(shell(), "claude", &started).await;
+        let id = calls
+            .start(shell(), request("codex", headless))
+            .await
+            .unwrap();
+        let first = opening(&mut rx).await;
+        let session = first.ctx.session;
+        first.opened.send(()).unwrap();
+        let transcript = super::socket_path();
+        let failure = || {
+            let record = json!({"type":"event_msg","payload":{
+                "type":"task_complete","turn_id":"turn","error":{"message":"model failed"}
+            }});
+            std::fs::write(&transcript, format!("{record}\n")).unwrap();
+        };
+        calls
+            .hook(session, "codex", &super::prompt(&transcript, "turn"))
+            .await;
+        if error_first {
+            failure();
+            timeout(Duration::from_secs(3), reported.notified())
+                .await
+                .unwrap();
+        }
+        if headless {
+            calls.session_ended(session, Some(7), None);
+        } else {
+            let stop = hook(
+                "Stop",
+                json!({"turn_id":"turn","last_assistant_message":"OK"}),
+            );
+            calls.hook(session, "codex", &stop).await;
+        }
+        if !error_first {
+            failure();
+            if headless {
+                timeout(Duration::from_secs(3), reported.notified())
+                    .await
+                    .unwrap();
+            }
+        }
+        let text = inbox_message(&listener).await;
+        assert!(text.contains(&format!("[tauminus from {id}]")));
+        let expected = if error_first {
+            "error: model failed"
+        } else if headless {
+            "error: exit code 7"
+        } else {
+            "finished"
+        };
+        assert!(text.contains(expected), "{text}");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(transcript).unwrap();
+    }
+}
+
+async fn inbox_message(listener: &UnixListener) -> String {
+    use std::io::Read as _;
+    let mut stream = timeout(Duration::from_secs(3), async {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    text
 }
