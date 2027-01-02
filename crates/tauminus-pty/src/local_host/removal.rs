@@ -149,12 +149,23 @@ fn copy_after_close(file: &mut File, held: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn create_recovery(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// A whole copy, at `held` or a name after it that nothing has.
 #[cfg(target_os = "linux")]
 fn copy_beside(file: &mut File, held: &Path) -> Result<Option<PathBuf>> {
     let mut place = held.to_owned();
     let mut to = loop {
-        match File::create_new(&place) {
+        match create_recovery(&place) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 place.as_mut_os_string().push("-");
             }
@@ -550,6 +561,18 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         assert_eq!(std::fs::read(&held).unwrap(), b"other");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_is_private_before_copying() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let held = temp.path().join("held");
+        let copy = create_recovery(&held).unwrap();
+        let mode = copy.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "created with mode {mode:o}");
     }
 
     #[cfg(target_os = "linux")]
