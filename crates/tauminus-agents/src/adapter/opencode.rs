@@ -78,7 +78,9 @@ impl AgentAdapter for OpenCode {
                 return tokio::select! {
                     biased;
                     _ = closed.wait_for(|done| *done) => Err(LOST.into()),
-                    result = timeout(DEADLINE, self.terminal(ctx)) => result.map_err(|_| REQUIRED)?,
+                    result = timeout(DEADLINE, self.terminal(ctx)) => result.map_err(|_| {
+                        format!("OpenCode server startup timed out after {} seconds", DEADLINE.as_secs())
+                    })?,
                 };
             }
             let mut args = vec!["run".into()];
@@ -312,7 +314,8 @@ impl OpenCode {
             .to_owned();
         let args =
             ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"].map(str::to_owned);
-        let (input, output) = (self.start)(&args, &ctx.folder, &password).map_err(|_| REQUIRED)?;
+        let (input, output) = (self.start)(&args, &ctx.folder, &password)
+            .map_err(|_| "Could not start the OpenCode server")?;
         let endpoint = greeting(output).await?;
         let client = client()?;
         let mut api = Api {

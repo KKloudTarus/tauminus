@@ -257,11 +257,39 @@ async fn opencode_refuses_untrusted_or_missing_greetings() {
             "{error}"
         );
     }
-    let adapter = OpenCode::new(Arc::new(|_, _| panic!()), |_, _, password| {
-        Err(password.to_owned())
+    for greeting in ["", "wrong greeting\n", "{}\n"] {
+        let adapter = OpenCode::new(Arc::new(|_, _| panic!()), move |_, _, _| {
+            Ok((Box::new(tokio::io::sink()), Box::new(greeting.as_bytes())))
+        });
+        let error = adapter.launch(&context()).await.unwrap_err();
+        assert_eq!(error, "OpenCode 2.6.3 with serve --stdio is required");
+    }
+}
+
+#[tokio::test]
+async fn start_failure_omits_the_program_path_and_password() {
+    let adapter = OpenCode::new(Arc::new(|_, _| panic!()), |_, folder, password| {
+        Err(format!("cannot spawn {folder}/opencode with {password}"))
     });
     let error = adapter.launch(&context()).await.unwrap_err();
-    assert!(error.contains("2.6.3"));
+    let safe = error == "Could not start the OpenCode server";
+    assert!(safe);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_timeout_names_the_deadline_and_closes_stdin() {
+    let (child, mut stdin) = tokio::io::duplex(64);
+    let (output, _silent) = tokio::io::duplex(64);
+    let pipes = std::sync::Mutex::new(Some((child, output)));
+    let adapter = OpenCode::new(Arc::new(|_, _| panic!()), move |_, _, _| {
+        let (input, output) = pipes.lock().unwrap().take().unwrap();
+        Ok((Box::new(input), Box::new(output)))
+    });
+    let start = tokio::time::Instant::now();
+    let error = adapter.launch(&context()).await.unwrap_err();
+    assert_eq!(error, "OpenCode server startup timed out after 10 seconds");
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(stdin.read(&mut [0]).await.unwrap(), 0);
 }
 
 async fn event(stream: &mut TcpStream, kind: &str, seq: u64, data: Value) {
