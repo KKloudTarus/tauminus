@@ -1202,6 +1202,8 @@ impl fmt::Debug for TerminalStream {
 
 #[derive(Debug, Error)]
 pub enum LaunchError {
+    #[error("Could not attach to the program. It may still run.")]
+    MayStillRun,
     #[error("could not open shell folder {}: {source}", path.display())]
     FolderUnavailable {
         path: std::path::PathBuf,
@@ -1228,7 +1230,7 @@ pub trait PtyLauncher: Send + Sync + 'static {
     /// `note` back. Runs on a blocking thread of a tokio runtime.
     ///
     /// # Errors
-    /// Only when the program itself cannot start.
+    /// The program failed to start, or attaching failed and it may still run.
     fn launch_kept(
         &self,
         _id: tauminus_domain::SessionId,

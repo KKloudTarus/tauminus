@@ -122,7 +122,7 @@ impl Runtime {
     }
 
     /// Run before handing the arguments to the launcher. Keep the result
-    /// until session end. A failed launch drops it immediately.
+    /// until session end. Only a definite failure removes it immediately.
     pub(super) fn stage(
         &self,
         id: SessionId,
@@ -222,8 +222,12 @@ pub(super) struct LaunchFiles {
 
 impl LaunchFiles {
     /// A holder may still be using the files after the app goes away.
-    pub(super) fn follow(self) -> Arc<dyn StreamFollower> {
+    pub(super) fn detach(&self) {
         self.detached.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn follow(self) -> Arc<dyn StreamFollower> {
+        self.detach();
         Arc::new(self)
     }
 }

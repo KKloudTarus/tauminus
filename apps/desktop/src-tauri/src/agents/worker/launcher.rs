@@ -216,6 +216,13 @@ impl<R: tauri::Runtime> WorkerSlot for Slot<R> {
             let opened =
                 plain::open_agent(&self.app, prepared, Some(parts), TerminalSize::default())
                     .await
+                    .inspect_err(|error| {
+                        if error.code == crate::ipc::ErrorCode::Unconfirmed
+                            && let Some(files) = &files
+                        {
+                            files.detach();
+                        }
+                    })
                     .map_err(|error| error.message)?;
             let sessions = self.app.state::<Arc<SessionManager>>();
             sessions.attach_kept(

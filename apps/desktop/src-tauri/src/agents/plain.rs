@@ -53,6 +53,9 @@ fn agent_spawn_error(error: tauminus_app::SessionError) -> CommandError {
         return error.into();
     };
     let (code, message, source) = match error {
+        LaunchError::MayStillRun => {
+            return CommandError::new(ErrorCode::Unconfirmed, error.to_string());
+        }
         LaunchError::FolderUnavailable { source, .. } => (
             ErrorCode::FolderUnavailable,
             "could not open the agent folder",
