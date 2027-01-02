@@ -397,12 +397,12 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
         assert!(!args.iter().any(|s| s == "--json"));
         assert_eq!(args.last(), ctx.task.as_ref());
         assert_eq!(args.len(), at + 11);
-        let mut argv = vec!["node".to_owned(), "codex.js".to_owned()];
-        argv.extend(args);
-        argv.extend(["--color".into(), "never".into()]);
-        argv.extend(ctx.user_args);
+        let mut command_line = vec!["node".to_owned(), "codex.js".to_owned()];
+        command_line.extend(args);
+        command_line.extend(["--color".into(), "never".into()]);
+        command_line.extend(ctx.user_args);
         assert_eq!(
-            &argv[2 + at + 10..],
+            &command_line[2 + at + 10..],
             [
                 ctx.task.as_deref().unwrap(),
                 "--color",
@@ -490,3 +490,6 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
     drop(file);
     std::fs::remove_file(path).unwrap();
 }
+
+#[path = "adapters/calls.rs"]
+mod calls;
