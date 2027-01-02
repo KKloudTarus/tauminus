@@ -172,7 +172,8 @@ it("nests a worker under the observed shell session until the run disappears", a
   shell.workspace.newTab(HOME_TERMINAL);
   const tab = shell.workspace.activeTab!;
   await sessions(shell, shell.workspace.getSnapshot().tabs.length);
-  const sessionId = shell.workspace.terminal(tab.focused)!.sessionId!;
+  const terminal = shell.workspace.terminal(tab.focused)!;
+  const sessionId = terminal.sessionId!;
   const key = fakeAgents.openPlain({
     cli: "codex",
     hostId: null,
@@ -204,6 +205,9 @@ it("nests a worker under the observed shell session until the run disappears", a
   expect(worker.element().getAttribute("aria-label")).toContain(
     `Opened by ${shell.tabNames.nameOf(tab.id)}`,
   );
+  terminal.terminal.write("\u001b]0;Review notes\u0007");
+  await expect.element(observedRows()).toHaveAccessibleName(/^Review notes\./u);
+  await expect.element(worker).toHaveAccessibleName(/Opened by Review notes/u);
   expect(agents().getByRole("heading", { name: "Needs input (1)" }).query()).toBeNull();
   source.remove("shell");
   await expect.element(agents().getByRole("heading", { name: "Needs input (1)" })).toBeVisible();
