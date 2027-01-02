@@ -1477,10 +1477,18 @@ impl AgentCalls {
         let decoded = entry
             .adapter
             .headless_output(output, entry.node.conversation.as_deref());
-        if let Some(reference) = decoded.conversation {
-            drop(self.apply(book, session, AgentEvent::Started(reference)));
-        }
-        let stopped = match (code, hook, decoded.answer) {
+        let answer = match decoded {
+            Ok(decoded) => {
+                if let Some(reference) = decoded.conversation {
+                    drop(self.apply(book, session, AgentEvent::Started(reference)));
+                }
+                decoded.answer
+            }
+            Err(detail) if code == Some(0) => Err(detail),
+            // A crash can leave truncated output. Keep the process status.
+            Err(_) => Ok(None),
+        };
+        let stopped = match (code, hook, answer) {
             (Some(0), hook, Ok(output)) => {
                 let answer = hook
                     .and_then(|(_, answer)| answer)

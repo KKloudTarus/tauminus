@@ -788,6 +788,35 @@ async fn opencode_review_rejects_missing_or_conflicting_session_ids() {
 }
 
 #[tokio::test]
+async fn opencode_exit_status_wins_over_invalid_output_only_on_failure() {
+    for (code, output, expected) in [
+        (
+            Some(0),
+            None,
+            "Missing, incomplete or invalid OpenCode JSON output",
+        ),
+        (Some(1), None, "exit code 1"),
+        (
+            None,
+            Some("{".to_owned()),
+            "the process ended without an exit code",
+        ),
+    ] {
+        let (calls, id, mut rx) = start("opencode", true).await;
+        let first = opening(&mut rx).await;
+        first.opened.send(()).unwrap();
+        calls.session_ended(first.ctx.session, code, output);
+        let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+            panic!()
+        };
+        let report = status.report.unwrap();
+        assert_eq!(report.reason, "error");
+        assert_eq!(report.answer, None);
+        assert_eq!(report.detail.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn opencode_review_keeps_error_detail_on_nonzero_exit() {
     let (calls, id, mut rx) = start("opencode", true).await;
     let first = opening(&mut rx).await;

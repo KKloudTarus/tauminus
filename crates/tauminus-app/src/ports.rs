@@ -5424,17 +5424,21 @@ pub trait AgentAdapter: Send + Sync {
     /// Runs under the call-tree lock, without I/O or callbacks.
     fn close(&self) {}
 
-    /// Decode a finished run into its conversation and answer, checking the resumed ID.
+    /// Decode a finished run, checking the resumed ID. An invalid output is a
+    /// decode error. An error reported by the CLI belongs in the answer.
+    ///
+    /// # Errors
+    /// The output could not be decoded.
     /// Runs under the call-tree lock, without I/O or callbacks.
     fn headless_output(
         &self,
         output: Option<String>,
         _conversation: Option<&str>,
-    ) -> HeadlessOutput {
-        HeadlessOutput {
+    ) -> Result<HeadlessOutput, String> {
+        Ok(HeadlessOutput {
             conversation: None,
             answer: Ok(output),
-        }
+        })
     }
 
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;

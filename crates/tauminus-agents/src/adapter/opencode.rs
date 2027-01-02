@@ -158,11 +158,8 @@ impl AgentAdapter for OpenCode {
         &self,
         output: Option<String>,
         conversation: Option<&str>,
-    ) -> HeadlessOutput {
-        decode(output, conversation).unwrap_or_else(|error| HeadlessOutput {
-            conversation: None,
-            answer: Err(error),
-        })
+    ) -> Result<HeadlessOutput, String> {
+        decode(output, conversation)
     }
 
     fn close(&self) {
