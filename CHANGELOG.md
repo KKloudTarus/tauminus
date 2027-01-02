@@ -12,7 +12,8 @@ and this project adheres to
 
 - The Task worktrees dialog shows the path, branch and commit of a hidden
   checkout after interrupted cleanup, or the private branch and commit if the
-  checkout is gone
+  checkout is gone. On Linux, cleanup waits for a program that opened a
+  file during deletion to close it before restoring its last save
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - The `tauminus` command for agents. Install it on your `PATH` in **Settings →
   Agents & sessions → Command line**; every terminal on this computer is told how
