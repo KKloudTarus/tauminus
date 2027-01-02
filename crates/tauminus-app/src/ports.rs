@@ -5406,6 +5406,18 @@ pub enum Delivery {
     Hold,
 }
 
+/// A validated conversation can be resumed even when its turn failed.
+pub struct HeadlessOutput {
+    pub conversation: Option<String>,
+    pub answer: Result<Option<String>, String>,
+}
+
+impl fmt::Debug for HeadlessOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessOutput").finish_non_exhaustive()
+    }
+}
+
 /// The CLI-specific side of one launch, and the connection to it.
 pub trait AgentAdapter: Send + Sync {
     /// Release a terminal's channel when the launch ends, even if its result is retained.
@@ -5418,8 +5430,11 @@ pub trait AgentAdapter: Send + Sync {
         &self,
         output: Option<String>,
         _conversation: Option<&str>,
-    ) -> Result<(Option<String>, Option<String>), String> {
-        Ok((None, output))
+    ) -> HeadlessOutput {
+        HeadlessOutput {
+            conversation: None,
+            answer: Ok(output),
+        }
     }
 
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;

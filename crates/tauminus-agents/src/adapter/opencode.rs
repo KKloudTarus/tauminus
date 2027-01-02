@@ -12,7 +12,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use serde_json::{Value, json};
 use tauminus_app::ports::{
-    AgentAdapter, AgentEvents, BoxFuture, Delivery, Hook, HookReply, LaunchCtx, LaunchParts,
+    AgentAdapter, AgentEvents, BoxFuture, Delivery, HeadlessOutput, Hook, HookReply, LaunchCtx,
+    LaunchParts,
 };
 
 use super::ServerIo;
@@ -70,6 +71,56 @@ fn session_id(id: &str) -> bool {
         })
 }
 
+fn decode(output: Option<String>, conversation: Option<&str>) -> Result<HeadlessOutput, String> {
+    const INVALID: &str = "Missing, incomplete or invalid OpenCode JSON output";
+    let output = output.filter(|s| s.len() <= MAX_BODY).ok_or(INVALID)?;
+    let mut session = None;
+    let mut parts = Vec::new();
+    let mut error = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        if line.len() > MAX_LINE {
+            return Err(INVALID.into());
+        }
+        let event: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
+        let kind = event["type"].as_str().ok_or(INVALID)?;
+        // OpenCode 2.6.3 also stamps steps, tools, retries and errors.
+        if let Some(value) = event.get("sessionID") {
+            let id = value.as_str().ok_or(INVALID)?;
+            // reportRunError uses an empty string before a session exists.
+            if !(kind == "error" && id.is_empty())
+                && (!session_id(id)
+                    || conversation.is_some_and(|expected| expected != id)
+                    || session.get_or_insert_with(|| id.to_owned()) != id)
+            {
+                return Err(INVALID.into());
+            }
+        } else if kind == "text" {
+            return Err(INVALID.into());
+        }
+        match kind {
+            "error" if error.is_none() => {
+                let message = event["error"]["message"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(FAILED);
+                error = Some(message.chars().take(MAX_REPORT_CHARS).collect());
+            }
+            "text" => parts.push(event["part"]["text"].as_str().ok_or(INVALID)?.to_owned()),
+            _ => {}
+        }
+    }
+    let answer = if let Some(message) = error {
+        Err(message)
+    } else {
+        session.as_ref().ok_or(INVALID)?;
+        Ok((!parts.is_empty()).then(|| parts.join("\n")))
+    };
+    Ok(HeadlessOutput {
+        conversation: session,
+        answer,
+    })
+}
+
 impl AgentAdapter for OpenCode {
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>> {
         Box::pin(async move {
@@ -107,39 +158,11 @@ impl AgentAdapter for OpenCode {
         &self,
         output: Option<String>,
         conversation: Option<&str>,
-    ) -> Result<(Option<String>, Option<String>), String> {
-        const INVALID: &str = "Missing, incomplete or invalid OpenCode JSON output";
-        let output = output.filter(|s| s.len() <= MAX_BODY).ok_or(INVALID)?;
-        let mut session = None;
-        let mut parts = Vec::new();
-        for line in output.lines().filter(|line| !line.trim().is_empty()) {
-            if line.len() > MAX_LINE {
-                return Err(INVALID.into());
-            }
-            let event: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
-            match event["type"].as_str().ok_or(INVALID)? {
-                "error" => {
-                    let message = event["error"]["message"]
-                        .as_str()
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or(FAILED);
-                    return Err(message.chars().take(MAX_REPORT_CHARS).collect());
-                }
-                "text" => {}
-                _ => continue,
-            }
-            let id = event["sessionID"]
-                .as_str()
-                .filter(|id| session_id(id))
-                .ok_or(INVALID)?;
-            if conversation.is_some_and(|expected| expected != id)
-                || session.get_or_insert_with(|| id.to_owned()) != id
-            {
-                return Err(INVALID.into());
-            }
-            parts.push(event["part"]["text"].as_str().ok_or(INVALID)?.to_owned());
-        }
-        Ok((Some(session.ok_or(INVALID)?), Some(parts.join("\n"))))
+    ) -> HeadlessOutput {
+        decode(output, conversation).unwrap_or_else(|error| HeadlessOutput {
+            conversation: None,
+            answer: Err(error),
+        })
     }
 
     fn close(&self) {
@@ -178,7 +201,22 @@ struct Check {
     answered: bool,
 }
 
+#[derive(Default)]
+struct Progress {
+    generation: u64,
+    accepted: Option<String>,
+    lost: bool,
+}
+
+impl Progress {
+    fn advance(&mut self) {
+        self.generation += 1;
+        self.accepted = None;
+    }
+}
+
 struct Api {
+    progress: Mutex<Progress>,
     check: Arc<Mutex<Check>>,
     client: Client,
     base: String,
@@ -255,9 +293,18 @@ impl Api {
                 "description": format!("Message from {sender}"),
                 "delivery": "queue"
             }));
+        let generation = self.progress.lock().unwrap().generation;
         let response = Self::send(request.timeout(DEADLINE)).await?;
         if response.status() != StatusCode::OK {
             return Err("OpenCode did not accept the message".into());
+        }
+        let mut progress = self.progress.lock().unwrap();
+        if progress.lost {
+            return Err(LOST.into());
+        }
+        // A start or stop may already have crossed the HTTP response.
+        if progress.generation == generation {
+            progress.accepted = Some(id);
         }
         Ok(Delivery::Delivered)
     }
@@ -319,6 +366,7 @@ impl OpenCode {
         let endpoint = greeting(output).await?;
         let client = client()?;
         let mut api = Api {
+            progress: Mutex::default(),
             check: Arc::clone(&self.check),
             client,
             base: format!("http://{endpoint}"),
@@ -452,9 +500,22 @@ impl Api {
                 line.clear();
             }
         }
-        if let Some(turn) = execution.turn
-            && !*closed.borrow()
+        let pending = {
+            let mut progress = self.progress.lock().unwrap();
+            progress.lost = true;
+            progress.accepted.take()
+        };
+        if *closed.borrow() {
+            return;
+        }
+        // AgentCalls accepts a tagged stop only after Working with the same ID.
+        if execution.turn.is_none()
+            && let Some(inbox) = pending
         {
+            events(AgentEvent::Working, Some(&inbox));
+            execution.turn = Some(inbox);
+        }
+        if let Some(turn) = execution.turn {
             events(
                 AgentEvent::Stopped(Reason::Error(LOST.into()), None),
                 Some(&turn),
@@ -495,6 +556,7 @@ impl Api {
                         check.turn.clone_from(&run.turn);
                     }
                 }
+                self.progress.lock().unwrap().advance();
                 events(AgentEvent::Working, run.turn.as_deref());
                 return;
             }
@@ -518,6 +580,7 @@ impl Api {
                 check.answered = true;
             }
         }
+        self.progress.lock().unwrap().advance();
         events(stopped, Some(&turn));
     }
 

@@ -1477,31 +1477,30 @@ impl AgentCalls {
         let decoded = entry
             .adapter
             .headless_output(output, entry.node.conversation.as_deref());
-        if let Ok((Some(reference), _)) = &decoded {
-            drop(self.apply(book, session, AgentEvent::Started(reference.clone())));
+        if let Some(reference) = decoded.conversation {
+            drop(self.apply(book, session, AgentEvent::Started(reference)));
         }
-        let stopped = if code == Some(0) {
-            match decoded {
-                Ok((_, output)) => {
-                    let answer = hook
-                        .and_then(|(_, answer)| answer)
-                        .filter(|s| !s.is_empty());
-                    AgentEvent::Stopped(
-                        Reason::Finished,
-                        answer.or_else(|| output.filter(|s| !s.is_empty())),
-                    )
-                }
-                Err(detail) => AgentEvent::Stopped(Reason::Error(detail), None),
+        let stopped = match (code, hook, decoded.answer) {
+            (Some(0), hook, Ok(output)) => {
+                let answer = hook
+                    .and_then(|(_, answer)| answer)
+                    .filter(|s| !s.is_empty());
+                AgentEvent::Stopped(
+                    Reason::Finished,
+                    answer.or_else(|| output.filter(|s| !s.is_empty())),
+                )
             }
-        } else {
-            let detail = match hook {
-                Some((Reason::Error(detail), _)) if !detail.is_empty() => detail,
-                _ => code.map_or_else(
+            (_, Some((Reason::Error(detail), _)), _) if !detail.is_empty() => {
+                AgentEvent::Stopped(Reason::Error(detail), None)
+            }
+            (_, _, Err(detail)) => AgentEvent::Stopped(Reason::Error(detail), None),
+            _ => {
+                let detail = code.map_or_else(
                     || "the process ended without an exit code".to_owned(),
                     |code| format!("exit code {code}"),
-                ),
-            };
-            AgentEvent::Stopped(Reason::Error(detail), None)
+                );
+                AgentEvent::Stopped(Reason::Error(detail), None)
+            }
         };
         let debt = self.apply(book, session, stopped);
         let held = book

@@ -674,3 +674,68 @@ async fn an_answer_in_a_later_turn_cannot_complete_a_settings_check() {
     );
     assert_eq!(server.adapter.check(), (true, false));
 }
+
+#[tokio::test]
+async fn only_pending_acceptance_supplies_a_turn_on_disconnect() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let (id, result) = server.deliver(200).await;
+    result.unwrap();
+    stream.shutdown().await.unwrap();
+    assert_eq!(server.next().await, working(&id));
+    assert_eq!(
+        server.next().await,
+        (
+            AgentEvent::Stopped(
+                Reason::Error("OpenCode server connection lost".into()),
+                None
+            ),
+            Some(id)
+        )
+    );
+    server.lost(&mut stream).await;
+    assert!(server.reports.try_recv().is_err());
+
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    server.deliver(200).await.1.unwrap();
+    execution(&mut stream, "started", 1).await;
+    assert_eq!(server.next().await, working("evt_1"));
+    execution(&mut stream, "interrupted", 2).await;
+    assert_eq!(
+        server.next().await,
+        (AgentEvent::Stopped(Reason::Esc, None), Some("evt_1".into()))
+    );
+    assert!(server.deliver(403).await.1.is_err());
+    stream.shutdown().await.unwrap();
+    server.lost(&mut stream).await;
+    assert!(server.reports.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_late_acceptance_cannot_reopen_a_completed_execution() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let adapter = Arc::clone(&server.adapter);
+    let text = context().task.unwrap();
+    let accept = async {
+        let (socket, _) = request(
+            &server.http,
+            &format!("POST /api/session/{SESSION}/synthetic"),
+        )
+        .await;
+        execution(&mut stream, "started", 1).await;
+        execution(&mut stream, "interrupted", 2).await;
+        assert_eq!(server.next().await, working("evt_1"));
+        assert_eq!(
+            server.next().await,
+            (AgentEvent::Stopped(Reason::Esc, None), Some("evt_1".into()))
+        );
+        respond(socket, 200, "{}").await;
+    };
+    let (result, ()) = tokio::join!(adapter.deliver(&text), accept);
+    result.unwrap();
+    stream.shutdown().await.unwrap();
+    server.lost(&mut stream).await;
+    assert!(server.reports.try_recv().is_err());
+}

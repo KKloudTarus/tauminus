@@ -740,3 +740,144 @@ async fn opencode_holds_messages_and_rejects_answers_from_another_session() {
     assert_eq!(report.reason, "error");
     assert_eq!(report.answer, None);
 }
+
+#[tokio::test]
+async fn opencode_review_tool_only_run_has_a_session_but_no_answer() {
+    let (calls, id, mut rx) = start("opencode", true).await;
+    let first = opening(&mut rx).await;
+    first.opened.send(()).unwrap();
+    let output = ["step_start", "tool_use", "step_finish"]
+        .map(|kind| json!({"type":kind,"sessionID":"ses_tools"}).to_string())
+        .join("\n");
+    calls.session_ended(first.ctx.session, Some(0), Some(output));
+    let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+        panic!()
+    };
+    let report = status.report.unwrap();
+    assert_eq!(report.reason, "finished");
+    assert_eq!(report.answer, None);
+    let (result, ()) = tokio::join!(calls.send(shell(), &id, "next"), async {
+        let next = opening(&mut rx).await;
+        assert_eq!(next.ctx.resume.as_deref(), Some("ses_tools"));
+        next.opened.send(()).unwrap();
+    });
+    assert_eq!(result, Ok(Sent::Delivered));
+}
+
+#[tokio::test]
+async fn opencode_review_rejects_missing_or_conflicting_session_ids() {
+    for output in [
+        json!({"type":"tool_use"}).to_string(),
+        format!(
+            "{}\n{}",
+            json!({"type":"tool_use","sessionID":"ses_other"}),
+            json!({"type":"text","sessionID":"ses_one","part":{"text":"wrong"}})
+        ),
+    ] {
+        let (calls, id, mut rx) = start("opencode", true).await;
+        let first = opening(&mut rx).await;
+        first.opened.send(()).unwrap();
+        calls.session_ended(first.ctx.session, Some(0), Some(output));
+        let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+            panic!()
+        };
+        let report = status.report.unwrap();
+        assert_eq!(report.reason, "error");
+        assert_eq!(report.answer, None);
+    }
+}
+
+#[tokio::test]
+async fn opencode_review_keeps_error_detail_on_nonzero_exit() {
+    let (calls, id, mut rx) = start("opencode", true).await;
+    let first = opening(&mut rx).await;
+    first.opened.send(()).unwrap();
+    let text = json!({"type":"text","sessionID":"ses_one","part":{"text":"partial"}});
+    let error =
+        json!({"type":"error","sessionID":"ses_one","error":{"message":"model unavailable"}});
+    calls.session_ended(first.ctx.session, Some(7), Some(format!("{text}\n{error}")));
+    let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+        panic!()
+    };
+    let report = status.report.unwrap();
+    assert_eq!(report.reason, "error");
+    assert_eq!(report.answer, None);
+    assert_eq!(report.detail.as_deref(), Some("model unavailable"));
+}
+
+#[tokio::test]
+async fn opencode_review_resumes_after_a_json_error() {
+    let (calls, id, mut rx) = start("opencode", true).await;
+    let first = opening(&mut rx).await;
+    first.opened.send(()).unwrap();
+    let error =
+        json!({"type":"error","sessionID":"ses_one","error":{"message":"model unavailable"}});
+    calls.session_ended(first.ctx.session, Some(1), Some(error.to_string()));
+    let (result, ()) = tokio::join!(calls.send(shell(), &id, "retry"), async {
+        let next = opening(&mut rx).await;
+        assert_eq!(next.ctx.resume.as_deref(), Some("ses_one"));
+        next.opened.send(()).unwrap();
+    });
+    assert_eq!(result, Ok(Sent::Delivered));
+}
+
+#[tokio::test]
+async fn opencode_review_stream_loss_after_acceptance_wakes_wait() {
+    use super::opencode::{SESSION, handshake, respond};
+    use tauminus_domain::agent_call::CallState;
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (input, _stdin) = tokio::io::duplex(64);
+    let (calls, mut rx, _) = setup_with_server(Some((
+        format!("http://{}", http.local_addr().unwrap()),
+        input,
+    )));
+    let id = calls
+        .start(shell(), request("opencode", false))
+        .await
+        .unwrap();
+    let mut stream = handshake(
+        &http,
+        LaunchToken::from_bytes([1; 16]).as_str(),
+        None,
+        SESSION,
+    )
+    .await;
+    let first = opening(&mut rx).await;
+    first.opened.send(()).unwrap();
+    let (socket, _) =
+        super::opencode::request(&http, &format!("POST /api/session/{SESSION}/synthetic")).await;
+    respond(socket, 200, "{}").await;
+    let wait = Duration::from_secs(3);
+    super::opencode::execution(&mut stream, "started", 1).await;
+    super::opencode::execution(&mut stream, "interrupted", 2).await;
+    timeout(wait, calls.wait(shell(), Some(&id)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let accept = async {
+        let (socket, _) =
+            super::opencode::request(&http, &format!("POST /api/session/{SESSION}/synthetic"))
+                .await;
+        respond(socket, 200, "{}").await;
+    };
+    let (sent, ()) = tokio::join!(calls.send(shell(), &id, "second"), accept);
+    assert_eq!(sent, Ok(Sent::Delivered));
+    assert_eq!(
+        calls.ls(shell()).await.unwrap()[0].state,
+        CallState::Working
+    );
+    drop(stream);
+    let Waited::Changed(status) = timeout(wait, calls.wait(shell(), Some(&id)))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(status.state, CallState::Idle);
+    assert_eq!(
+        status.report.unwrap().detail.as_deref(),
+        Some("OpenCode server connection lost")
+    );
+}
