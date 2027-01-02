@@ -5,16 +5,180 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use tauminus_app::ports::BoxFuture;
+use tauminus_app::settings::MemorySettingsStore;
 use tauminus_domain::HostId;
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, ProcessReport, Stamp,
 };
+use tauminus_domain::settings::{Registry, Scope};
 
 use super::*;
 use crate::capability::{Support, matrix};
 
 const AGENT: &str = "0123456789abcdef0123456789abcdef";
 const SESSION: &str = "fedcba9876543210fedcba9876543210";
+
+async fn settings() -> SettingsBook {
+    SettingsBook::open_without_device(
+        Registry::builtin(),
+        Arc::new(MemorySettingsStore::new()),
+        "test".into(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn worker_args(
+    cli: AgentCli,
+    saved: &[&str],
+    caller: &[&str],
+) -> Result<WorkerArgs, LaunchError> {
+    let book = settings().await;
+    if !saved.is_empty() {
+        let key = format!("agents.{}Args", cli.command().unwrap());
+        book.write(
+            &Scope::App,
+            &key,
+            Value::Text(serde_json::to_string(saved).unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+    WorkerArgs::from_settings(&book, HostRef::Local, cli, request(cli, caller).args)
+}
+
+#[tokio::test]
+async fn worker_arguments_check_the_caller_even_after_a_saved_separator() {
+    let cli = AgentCli::Codex;
+    let result = worker_args(cli, &["--"], &["--yolo"]).await;
+    assert_eq!(
+        result.err(),
+        Some(LaunchError::Reserved {
+            cli,
+            flag: "--yolo".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
+    use AgentCli::{ClaudeCode, Codex};
+    for (cli, words, flag) in [
+        (ClaudeCode, &["--settings=private"][..], "--settings"),
+        (
+            ClaudeCode,
+            &["--permission-mode=bypassPermissions"],
+            "--permission-mode",
+        ),
+        (
+            ClaudeCode,
+            &["--dangerously-skip-permissions"],
+            "--dangerously-skip-permissions",
+        ),
+        (Codex, &["-a", "never"], "-a"),
+        (Codex, &["-s", "danger-full-access"], "-s"),
+        (Codex, &["--yolo"], "--yolo"),
+        (Codex, &["-c", "hooks.state=private"], "-c"),
+        (Codex, &["--config=approval_policy=never"], "--config"),
+        (ClaudeCode, &["--resume=private"], "--resume"),
+        (ClaudeCode, &["-r", "private"], "-r"),
+        (ClaudeCode, &["--continue"], "--continue"),
+        (ClaudeCode, &["-c"], "-c"),
+        (ClaudeCode, &["--print"], "--print"),
+        (ClaudeCode, &["-p"], "-p"),
+    ] {
+        for (saved, caller) in [(words, &[][..]), (&[][..], words)] {
+            assert_eq!(
+                worker_args(cli, saved, caller).await.err(),
+                Some(LaunchError::Reserved {
+                    cli,
+                    flag: flag.into()
+                }),
+                "{flag}"
+            );
+        }
+    }
+    assert_eq!(
+        worker_args(Codex, &["-c"], &["hooks.Stop=private"])
+            .await
+            .err(),
+        Some(LaunchError::Reserved {
+            cli: Codex,
+            flag: "-c".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn worker_arguments_use_the_saved_host_snapshot_and_preserve_literal_words() {
+    let book = settings().await;
+    let id = HostId::parse("test").unwrap();
+    book.write(
+        &Scope::Host(id.clone()),
+        "agents.claudeArgs",
+        Value::Text(r#"["--model","a b",""]"#.into()),
+    )
+    .await
+    .unwrap();
+    let host = HostRef::Saved(id);
+    let checked = WorkerArgs::from_settings(
+        &book,
+        host.clone(),
+        AgentCli::ClaudeCode,
+        vec![String::new(), "literal $HOME".into()],
+    )
+    .unwrap();
+    book.reset("agents.claudeArgs").await.unwrap();
+    let worker = checked.into_request("/work".into());
+    assert_eq!(worker.host, host);
+    assert_eq!(worker.cli, AgentCli::ClaudeCode);
+    assert_eq!(worker.args, ["--model", "a b", "", "", "literal $HOME"]);
+}
+
+#[tokio::test]
+async fn worker_arguments_share_limits_and_reject_nul() {
+    let cli = AgentCli::Codex;
+    assert_eq!(
+        worker_args(cli, &["x"], &[""; MAX_ARGS]).await.err(),
+        Some(LaunchError::TooManyArgs)
+    );
+    assert_eq!(
+        worker_args(cli, &["x"], &[&"x".repeat(MAX_ARG_BYTES)])
+            .await
+            .err(),
+        Some(LaunchError::ArgsTooLong)
+    );
+    assert_eq!(
+        worker_args(cli, &[], &["a\0b"]).await.err(),
+        Some(LaunchError::Nul)
+    );
+}
+
+#[test]
+fn launch_debug_hides_the_command_conversation_and_environment() {
+    let mut req = request(AgentCli::ClaudeCode, &["private-argument"]);
+    req.conversation = Some("11111111-1111-4111-8111-111111111111".into());
+    req.executable = Some("/private-program".into());
+    let mut plan = plan("/private-program", &req).unwrap();
+    plan.argv.push("private-task".into());
+    plan.env.push(("AUTH", "private-credential".into()));
+    for text in [
+        format!("{req:?}"),
+        format!("{req:#?}"),
+        format!("{plan:?}"),
+        format!("{plan:#?}"),
+    ] {
+        assert!(text.contains("ClaudeCode"));
+        for word in [
+            "private-",
+            AGENT,
+            SESSION,
+            req.conversation.as_deref().unwrap(),
+        ] {
+            assert!(!text.contains(word));
+        }
+    }
+}
 
 fn request(cli: AgentCli, args: &[&str]) -> LaunchRequest {
     LaunchRequest {
