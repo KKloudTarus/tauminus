@@ -207,6 +207,16 @@ impl AgentAdapter for Adapter {
     }
 }
 
+impl Adapters {
+    fn adapter(self: &Arc<Self>, events: AgentEvents) -> Arc<dyn AgentAdapter> {
+        lock(&self.events).push(events);
+        Arc::new(Adapter {
+            index: self.created.fetch_add(1, Ordering::SeqCst),
+            all: Arc::clone(self),
+        })
+    }
+}
+
 struct Launcher {
     terminals: Arc<Terminals>,
     adapters: Arc<Adapters>,
@@ -222,6 +232,8 @@ struct Launcher {
 }
 
 struct Slot {
+    cli: AgentCli,
+    adapters: Arc<Adapters>,
     session: SessionId,
     token: LaunchToken,
     terminals: Arc<Terminals>,
@@ -238,15 +250,14 @@ impl WorkerSlot for Slot {
         self.token.clone()
     }
 
-    fn program<'a>(
-        &'a self,
-        cli: AgentCli,
-        _host: &'a HostRef,
-        _folder: &'a str,
-    ) -> BoxFuture<'a, Result<WorkerProgram, String>> {
+    fn adapter(&self, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
+        Ok(self.adapters.adapter(events))
+    }
+
+    fn program<'a>(&'a mut self, _folder: &'a str) -> BoxFuture<'a, Result<WorkerProgram, String>> {
         Box::pin(async move {
             Ok(WorkerProgram {
-                program: format!("/bin/{}", cli.command().unwrap()),
+                program: format!("/bin/{}", self.cli.command().unwrap()),
                 helper: "/bin/tauminus".into(),
             })
         })
@@ -276,21 +287,18 @@ impl WorkerLauncher for Launcher {
         Box::pin(async move { Ok(clis) })
     }
 
-    fn adapter(
+    fn reserve(
         &self,
-        _cli: AgentCli,
-        events: AgentEvents,
-    ) -> Result<Arc<dyn AgentAdapter>, String> {
-        lock(&self.adapters.events).push(events);
-        Ok(Arc::new(Adapter {
-            index: self.adapters.created.fetch_add(1, Ordering::SeqCst),
-            all: Arc::clone(&self.adapters),
-        }))
-    }
-
-    fn reserve(&self, token: Option<&LaunchToken>) -> Result<Box<dyn WorkerSlot>, String> {
+        _: &HostRef,
+        cli: AgentCli,
+        args: &[String],
+        token: Option<&LaunchToken>,
+    ) -> Result<Box<dyn WorkerSlot>, CallError> {
+        if args.iter().any(|word| word == "--yolo") {
+            return Err(CallError::Invalid("--yolo".into()));
+        }
         if self.full.load(Ordering::SeqCst) {
-            return Err("no session can open".into());
+            return Err(CallError::Failed("no session can open".into()));
         }
         let mut reserved = lock(&self.reserved);
         let token = token.cloned().unwrap_or_else(|| {
@@ -302,6 +310,8 @@ impl WorkerLauncher for Launcher {
         let session = SessionId::new((reserved.len() as u128 + 1) << 64);
         reserved.push((token.clone(), session));
         Ok(Box::new(Slot {
+            cli,
+            adapters: Arc::clone(&self.adapters),
             session,
             token,
             terminals: Arc::clone(&self.terminals),
@@ -550,7 +560,10 @@ impl World {
             host: HostRef::Local,
             folder: Some("/src/shop".into()),
         };
-        self.calls.register(agent).await.unwrap();
+        self.calls
+            .register(agent, |events| Ok(self.adapters.adapter(events)))
+            .await
+            .unwrap();
         self.hook(
             session,
             "SessionStart",
@@ -861,6 +874,21 @@ async fn a_start_returns_an_id_at_once_and_opens_in_the_background() {
         world.links().await,
         [(world.session(&id).hex(), Some(shell.hex()), None)]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_admission_refuses_a_reserved_flag_before_a_slot_or_link() {
+    let world = world();
+    let shell = world.shell();
+    let mut start = request("codex", false, "private task");
+    start.args.push("--yolo".into());
+    assert_eq!(
+        world.calls.start(shell, start).await,
+        Err(CallError::Invalid("--yolo".into()))
+    );
+    assert!(lock(&world.launcher.reserved).is_empty());
+    assert!(world.links().await.is_empty());
+    assert!(world.calls.ls(shell).await.unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -2660,7 +2688,11 @@ async fn a_wait_for_an_agent_that_did_not_start_ends_at_once_with_the_failure() 
         host: HostRef::Local,
         folder: Some("/src/shop".into()),
     };
-    world.calls.register(agent).await.unwrap();
+    world
+        .calls
+        .register(agent, |events| Ok(world.adapters.adapter(events)))
+        .await
+        .unwrap();
     let waiting = world.waiting(shell, Some("e5e5e5e5")).await;
     world.calls.unregister(session);
     settle().await;
@@ -3154,7 +3186,11 @@ async fn an_agent_whose_link_cannot_be_saved_does_not_open() {
         host: HostRef::Local,
         folder: Some("/src/shop".into()),
     };
-    let refused = world.calls.register(agent.clone()).await.unwrap_err();
+    let refused = world
+        .calls
+        .register(agent.clone(), |events| Ok(world.adapters.adapter(events)))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), "failed");
     assert_eq!(world.ids(root).await, ["e0e0e0e0", id.as_str()]);
     // With room again both open, and are stored whole.

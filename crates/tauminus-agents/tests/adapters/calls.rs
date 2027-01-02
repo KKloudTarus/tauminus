@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use tauminus_app::agent_calls::{AgentCalls, NewAgent, Read, Sent, StartRequest, Waited};
+use tauminus_app::agent_calls::{
+    AgentCalls, CallError, NewAgent, Read, Sent, StartRequest, Waited,
+};
 use tauminus_app::ports::{
     AgentAdapter, AgentEvents, BoxFuture, CallTerminals, CallerTerminal, FsError, FsStat,
     HostAction, HostFs, LaunchCtx, LaunchParts, ProjectFs, ProjectReadHandle, ProjectStage,
@@ -39,7 +41,13 @@ struct Launcher {
     reported: Arc<tokio::sync::Notify>,
 }
 
-struct Slot(SessionId, LaunchToken, mpsc::UnboundedSender<Opening>);
+struct Slot(
+    SessionId,
+    LaunchToken,
+    mpsc::UnboundedSender<Opening>,
+    AgentCli,
+    Arc<tokio::sync::Notify>,
+);
 
 impl WorkerLauncher for Launcher {
     fn worker_clis<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>> {
@@ -54,24 +62,13 @@ impl WorkerLauncher for Launcher {
         })
     }
 
-    fn adapter(&self, cli: AgentCli, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
-        match cli {
-            AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
-            AgentCli::Codex => {
-                let reported = Arc::clone(&self.reported);
-                Ok(Arc::new(Codex::new(
-                    Arc::new(move |event, turn| {
-                        events(event, turn);
-                        reported.notify_one();
-                    }),
-                    |args, cwd| Ok(server(args, cwd, trust(args))),
-                )))
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn reserve(&self, token: Option<&LaunchToken>) -> Result<Box<dyn WorkerSlot>, String> {
+    fn reserve(
+        &self,
+        _: &HostRef,
+        cli: AgentCli,
+        _: &[String],
+        token: Option<&LaunchToken>,
+    ) -> Result<Box<dyn WorkerSlot>, CallError> {
         let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
         let token = token
             .cloned()
@@ -80,6 +77,8 @@ impl WorkerLauncher for Launcher {
             SessionId::new(session.into()),
             token,
             self.send.clone(),
+            cli,
+            Arc::clone(&self.reported),
         )))
     }
 }
@@ -91,12 +90,23 @@ impl WorkerSlot for Slot {
     fn token(&self) -> LaunchToken {
         self.1.clone()
     }
-    fn program<'a>(
-        &'a self,
-        _: AgentCli,
-        _: &'a HostRef,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<WorkerProgram, String>> {
+    fn adapter(&self, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
+        match self.3 {
+            AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
+            AgentCli::Codex => {
+                let reported = Arc::clone(&self.4);
+                Ok(Arc::new(Codex::new(
+                    Arc::new(move |event, turn| {
+                        events(event, turn);
+                        reported.notify_one();
+                    }),
+                    |args, cwd| Ok(server(args, cwd, trust(args))),
+                )))
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn program<'a>(&'a mut self, _: &'a str) -> BoxFuture<'a, Result<WorkerProgram, String>> {
         Box::pin(async {
             Ok(WorkerProgram {
                 program: context().program,
@@ -375,13 +385,16 @@ async fn one_result_reaches_the_opener_in_both_orders_of_transcript_and_stop_or_
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         calls
-            .register(NewAgent {
-                session: shell(),
-                token: LaunchToken::from_bytes([0xac; 16]),
-                cli: AgentCli::ClaudeCode,
-                host: HostRef::Local,
-                folder: Some(context().folder),
-            })
+            .register(
+                NewAgent {
+                    session: shell(),
+                    token: LaunchToken::from_bytes([0xac; 16]),
+                    cli: AgentCli::ClaudeCode,
+                    host: HostRef::Local,
+                    folder: Some(context().folder),
+                },
+                |_| Ok(Arc::new(Claude::default())),
+            )
             .await
             .unwrap();
         let mut started = hook("SessionStart", json!({"session_id":ID}));
