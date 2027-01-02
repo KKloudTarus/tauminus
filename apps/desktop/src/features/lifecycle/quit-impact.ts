@@ -56,6 +56,10 @@ export interface KeptTerminal {
 export interface QuitImpact {
   /** Local tabs with something that stops. */
   readonly localTabs: number;
+  readonly workers: number;
+  readonly headless: number;
+  readonly undelivered: number;
+  readonly keepsAgents: boolean;
   readonly kept: readonly KeptTerminal[];
   /** Open files whose text quitting or restarting may lose: unsaved, or still being written. */
   readonly unsavedFiles: readonly UnsavedFileImpact[];
@@ -66,6 +70,16 @@ export interface QuitImpact {
     | { readonly kind: "ready" }
     | { readonly kind: "error"; readonly message: string };
   readonly plainSshByHost: readonly PlainSshHostImpact[];
+}
+
+/** The same running workers and pending messages stop on quit and restart. */
+export function workerStopLines({ workers, headless, undelivered }: QuitImpact): string[] {
+  const lines = [];
+  if (workers) lines.push(`${workers} worker${workers === 1 ? "" : "s"}`);
+  if (headless) lines.push(`${headless} headless worker${headless === 1 ? "" : "s"}`);
+  if (undelivered)
+    lines.push(`${undelivered} message${undelivered === 1 ? "" : "s"} not delivered yet`);
+  return lines;
 }
 
 /** What the impact reads of a terminal whose tab was detached. */
@@ -83,6 +97,14 @@ export interface DetachedTerminal {
 interface QuitImpactInput {
   readonly tabs: readonly Tab[];
   readonly specOf: (paneId: string) => SessionSpec | undefined;
+  readonly sessionOf?: (paneId: string) => string | undefined;
+  readonly workers?: readonly {
+    session: string;
+    headless: boolean;
+    hasHeld: boolean;
+    stopped?: boolean;
+    kept?: KeptTerminal;
+  }[];
   /** Whether a pane shows nothing yet and its session, if there is one, goes on. */
   readonly unknownOf?: (paneId: string) => boolean;
   /** Says how a pane goes on without the app; `undefined` for one that stops. */
@@ -120,9 +142,38 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const hostById = new Map(input.hosts.map((h) => [h.id, h]));
   // A reopened snapshot can reuse tab IDs. Retained split panes share their original tab object.
   const localTabs = new Set<Tab>();
+  const workers = new Map(input.workers?.map((call) => [call.session, call]));
+  const counted = new Set<string>();
+  let keepsAgents = false;
+  let headless = 0;
+  let hidden = 0;
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
 
   const kept: KeptTerminal[] = [];
+  function claim(
+    session: string | undefined,
+    holder: KeptTerminal | undefined,
+    spec: SessionSpec | undefined,
+  ): boolean {
+    if (session !== undefined) {
+      if (counted.has(session)) return true;
+      counted.add(session);
+    }
+    const worker = session === undefined ? undefined : workers.get(session);
+    if (worker?.stopped || (spec?.kind === "plain-agent" && spec.worker && !worker)) return true;
+    const keptTerminal = holder ?? worker?.kept;
+    if (keptTerminal) {
+      kept.push(keptTerminal);
+      if (worker || spec?.kind === "plain-agent") keepsAgents = true;
+      return true;
+    }
+    if (worker?.headless) {
+      headless++;
+      return true;
+    }
+    return false;
+  }
+
   /** Counts an SSH session under its host; says whether it is one. */
   function countSession(spec: SessionSpec): boolean {
     // A saved-host agent on a plain PTY holds an SSH channel as a shell does.
@@ -148,38 +199,46 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   for (const tab of input.tabs) {
     const panes = paneIds(tab.root);
     const local = tab.host === null && (tab.kind === "terminal" || tab.kind === "agent");
-    let stops = false;
     for (const paneId of panes) {
       const goesOn = input.keptOf?.(paneId, tab);
-      if (goesOn) {
-        kept.push(goesOn);
-        continue;
-      }
-      if (input.unknownOf?.(paneId)) continue;
       const spec = input.specOf(paneId);
+      const session =
+        input.sessionOf?.(paneId) ??
+        goesOn?.session ??
+        (spec?.kind === "plain-agent" ? spec.worker?.session : undefined);
+      if (!goesOn && input.unknownOf?.(paneId)) continue;
+      if (claim(session, goesOn, spec)) continue;
       // What its host's line counts is not counted again as a local tab.
-      if (!spec || !countSession(spec)) stops = true;
+      if ((!spec || !countSession(spec)) && local) localTabs.add(tab);
     }
-    if (local && stops) localTabs.add(tab);
   }
   for (const { tab, terminal, paneId = tab.focused } of input.retained ?? []) {
     if (terminal.mayStillRun || terminal.seeking) continue;
-    if (terminal.outlivesApp) {
-      kept.push(
-        input.keptOf?.(paneId, tab, terminal) ?? {
+    const holder = terminal.outlivesApp
+      ? (input.keptOf?.(paneId, tab, terminal) ?? {
           paneId,
           session: terminal.sessionId,
           title: tab.name ?? "Terminal",
           fullAccess: false,
-        },
-      );
-    } else if (
+        })
+      : undefined;
+    const worker = terminal.spec.kind === "plain-agent" ? terminal.spec.worker : undefined;
+    const session = terminal.sessionId ?? holder?.session ?? worker?.session;
+    if (claim(session, holder, terminal.spec)) continue;
+    if (worker) {
+      hidden++;
+      continue;
+    }
+    if (
       terminal.spec.kind === "local" ||
       terminal.spec.kind === "serial" ||
       (terminal.spec.kind === "plain-agent" && terminal.spec.hostId === null)
     )
       localTabs.add(tab);
-    if (!terminal.outlivesApp) countSession(terminal.spec);
+    countSession(terminal.spec);
+  }
+  for (const [session, worker] of workers) {
+    if (!claim(session, worker.kept, undefined)) hidden++;
   }
 
   const plainSshByHost: PlainSshHostImpact[] = Array.from(plainSshCounts, ([hostId, entry]) => ({
@@ -209,6 +268,10 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
 
   return {
     localTabs: localTabs.size,
+    workers: hidden,
+    headless,
+    undelivered: [...workers.values()].filter((call) => call.hasHeld).length,
+    keepsAgents,
     kept,
     unsavedFiles,
     activeForwards: Math.max(0, input.activeForwards),

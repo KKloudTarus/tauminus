@@ -210,6 +210,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     agentContext,
     quitDialogOpen,
     quitTransfers,
+    workerHolders,
     hostLinks,
     windowMaximized,
     deviceViewOpen,
@@ -584,7 +585,14 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     editor?.subscribe ?? noSubscribe,
     () => editor?.getSnapshot().docs,
   );
+  const watchingImpact = quitDialogOpen || shell.windowLifecycle.watchingImpact;
+  const workerRows = useSyncExternalStore(
+    watchingImpact ? (shell.agentSessions?.subscribe ?? noSubscribe) : noSubscribe,
+    () => (watchingImpact ? shell.agentSessions?.backendRows() : undefined),
+  );
   const shutdownImpact = computeQuitImpact({
+    workers: shell.windowLifecycle.workerImpact(workerRows, workerHolders),
+    sessionOf: (paneId) => workspace.terminal(paneId)?.keptSession,
     tabs,
     retained,
     specOf: (paneId) => workspace.terminal(paneId)?.spec,

@@ -767,6 +767,53 @@ describe("opening an Agents row", () => {
       expect(end).not.toHaveBeenCalled();
     });
 
+    it("counts a hidden worker with a holder once and reports held messages on quit", async () => {
+      const { app, agents, call, row } = await worker();
+      agents.report(key, { call: { ...call, hasHeld: true } });
+      app.tabs.sessionClient.list = async () => [
+        {
+          id: AGENT,
+          kind: "local",
+          hostId: null,
+          outlives: true,
+          runsAgent: true,
+          agent: { key, cli: "claude-code", project: null, conversation: null },
+          end: null,
+          seen: false,
+        },
+      ];
+      await row.click();
+      await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+      app.windowLifecycle.openQuitDialog();
+      const quit = page.getByRole("dialog", { name: "Quit tauminus?" });
+      await waitFor(() =>
+        expect(
+          quit.getByText("Agents cannot message each other until you open tauminus again.").query(),
+        ).toBeTruthy(),
+      );
+      await expect.element(quit.getByText("1 message not delivered yet")).toBeVisible();
+      expect(app.windowLifecycle.quitImpact().kept.map((item) => item.session)).toEqual([AGENT]);
+      expect(app.windowLifecycle.quitImpact().workers).toBe(0);
+    });
+
+    it("distinguishes idle worker output from a running follow-up when quitting", async () => {
+      const { app, agents, call, row, events } = await worker(true);
+      await row.click();
+      events().onExit(0);
+      agents.report(key, { call: { ...call, state: "idle", stoppedMs: 2 } });
+      await page.getByRole("dialog").getByRole("button", { name: "Open in tab" }).click();
+      const old = app.workspace.activeTab!;
+      const stopped = app.windowLifecycle.quitImpact();
+      expect(stopped.headless).toBe(0);
+      expect(stopped.localTabs).toBe(1);
+      agents.report(key, { call: { ...call, session: SHELL } });
+      expect(app.windowLifecycle.quitImpact().headless).toBe(1);
+      expect(app.windowLifecycle.quitImpact().localTabs).toBe(1);
+      await row.click();
+      await expect.element(page.getByRole("dialog", { name: "Check results" })).toBeVisible();
+      expect(app.workspace.tab(old.id)).toBeDefined();
+    });
+
     it("toggles worker tabs without moving the selected pane, draft or focus", async () => {
       const { app, agents, row, attach, close, end, open, call } = await worker();
       const settings = fakeSettings();

@@ -105,6 +105,10 @@ describe("AppUpdateSection", () => {
 
     const impact: QuitImpact = {
       localTabs: 2,
+      workers: 0,
+      headless: 1,
+      undelivered: 1,
+      keepsAgents: false,
       kept: [{ paneId: "p1", title: "build", fullAccess: false }],
       unsavedFiles: [],
       activeForwards: 1,
@@ -124,6 +128,8 @@ describe("AppUpdateSection", () => {
     expect(watched).toHaveBeenCalledTimes(1);
     const group = screen.getByRole("group", { name: "Restart impact" });
     await expect.element(group).toBeVisible();
+    await expect.element(group.getByText("1 headless worker")).toBeVisible();
+    await expect.element(group.getByText("1 message not delivered yet")).toBeVisible();
     await expect.element(group.getByText("2 local terminal and agent tabs stop")).toBeVisible();
     await expect
       .element(group.getByText("3 running SFTP transfers stop and can be resumed"))

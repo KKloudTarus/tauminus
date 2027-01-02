@@ -183,6 +183,7 @@ export interface WindowState {
   keymap: Keymap;
   /** Whether the Quit confirmation overlay is open. */
   quitDialogOpen: boolean;
+  workerHolders?: ReadonlySet<string> | undefined;
   /** Whether the OS window is maximized. */
   windowMaximized: boolean;
   /** System tray availability reported by the backend. */

@@ -6,6 +6,7 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Power, TerminalMark, WarningCircle } from "@/design/icons.tsx";
 
 import { type QuitImpact, unsavedText } from "./quit-impact.ts";
+import { workerStopLines } from "./quit-impact.ts";
 
 function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
@@ -36,6 +37,9 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
   const stops =
     !keeps ||
     impact.localTabs > 0 ||
+    impact.workers > 0 ||
+    impact.headless > 0 ||
+    impact.undelivered > 0 ||
     impact.unsavedFiles.length > 0 ||
     impact.activeForwards > 0 ||
     impact.transfersStatus.kind !== "ready" ||
@@ -94,6 +98,9 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
                 </li>
               ))}
             </ul>
+            {impact.keepsAgents && (
+              <p>Agents cannot message each other until you open tauminus again.</p>
+            )}
           </section>
         )}
         {stops && (
@@ -114,6 +121,9 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
                   <span>{plural(impact.localTabs, "local terminal and agent tab")}</span>
                 </li>
               )}
+              {workerStopLines(impact).map((line) => (
+                <li key={line}>{line}</li>
+              ))}
               {impact.activeForwards > 0 && (
                 <li className="flex items-center gap-2">
                   <WarningCircle className="shrink-0 text-danger" />
