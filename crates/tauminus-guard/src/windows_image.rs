@@ -85,6 +85,19 @@ pub struct PinnedFolder {
 }
 
 impl PinnedFolder {
+    /// Creates or verifies a folder with the holder's inheritable owner-only ACL.
+    ///
+    /// # Errors
+    /// Returns an error on a link, a non-local path or an unexpected ACL.
+    pub fn private(path: &Path) -> io::Result<Self> {
+        let _parents = Self::pin(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        crate::sys::create_private_dir(path)?;
+        let folder = Self::pin(path)?;
+        crate::sys::check_folder(path, crate::sys::euid())
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        Ok(folder)
+    }
+
     /// # Errors
     /// Returns an error for a folder not on a local drive, or one that a
     /// link leads to or through.

@@ -27,6 +27,8 @@ mod wire;
 
 #[cfg(unix)]
 use unix as system;
+#[cfg(unix)]
+pub use unix::launch_folder;
 #[cfg(windows)]
 use windows as system;
 

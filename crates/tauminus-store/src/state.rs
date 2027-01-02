@@ -94,6 +94,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
+pub use files::create_new_private;
 use files::{ActiveFiles, Cause, Health, Phase, Record, state_error};
 
 /// Jobs the writer's queue holds before a call fails with `Busy`.
@@ -552,7 +553,7 @@ fn create_dir_private(dir: &Path) -> Result<(), StateError> {
 fn lock(dir: &Path) -> Result<File, StateError> {
     let path = dir.join(files::LOCK);
     let file =
-        match files::create_new_private(&path) {
+        match create_new_private(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 files::check_regular(dir)?;
@@ -1129,7 +1130,7 @@ fn connect(path: &Path) -> Result<Connection, Failure> {
 fn connect_with(path: &Path, steps: &[&str]) -> Result<Connection, Failure> {
     // Create the file private before SQLite does: its WAL and shm files
     // take the main file's permissions.
-    match files::create_new_private(path) {
+    match create_new_private(path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => {

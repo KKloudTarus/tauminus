@@ -38,6 +38,16 @@ fn key(data: &Path) -> String {
     format!("{:08x}", digest.unwrap_or_default())
 }
 
+/// Private launch files live beside the endpoint, separate for each app profile.
+///
+/// # Errors
+/// Returns an error if the runtime path cannot be made private to this user.
+pub fn launch_folder(home: &Path, data: &Path) -> io::Result<PathBuf> {
+    let folder = run_folder(home)?.join(format!("{}.launch", key(data)));
+    own_folder(&folder, 0o077)?;
+    Ok(folder)
+}
+
 fn run_folder(home: &Path) -> io::Result<PathBuf> {
     let mut folder = home.join(".tauminus");
     // Others may see what is in it, and may not put anything there.

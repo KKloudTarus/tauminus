@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use super::program::{self, Program};
 
+mod files;
 #[cfg(test)]
 mod tests;
 
