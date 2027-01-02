@@ -5424,8 +5424,9 @@ pub trait AgentAdapter: Send + Sync {
     }
 }
 
-/// Takes an event an adapter read from its own channel.
-pub type AgentEvents = Arc<dyn Fn(tauminus_domain::agent_call::AgentEvent) + Send + Sync>;
+/// Takes an event from the adapter's own channel and its turn ID, if the CLI provides one.
+pub type AgentEvents =
+    Arc<dyn Fn(tauminus_domain::agent_call::AgentEvent, Option<&str>) + Send + Sync>;
 
 /// A CLI that can be opened as a worker, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

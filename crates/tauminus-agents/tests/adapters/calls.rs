@@ -60,8 +60,8 @@ impl WorkerLauncher for Launcher {
             AgentCli::Codex => {
                 let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
-                    Arc::new(move |event| {
-                        events(event);
+                    Arc::new(move |event, turn| {
+                        events(event, turn);
                         reported.notify_one();
                     }),
                     |args, cwd| Ok(server(args, cwd, trust(args))),

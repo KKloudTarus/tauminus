@@ -1133,8 +1133,22 @@ impl AgentCalls {
 
     /// What a session's CLI said outside a hook, as OSC 7501 does.
     pub fn report(&self, session: SessionId, event: AgentEvent) {
+        self.report_for_turn(session, event, None);
+    }
+
+    fn report_for_turn(&self, session: SessionId, event: AgentEvent, turn: Option<&str>) {
         let debt = {
             let mut book = self.lock();
+            // A follower can already be waiting for this lock when the next prompt aborts it.
+            if let Some(turn) = turn
+                && book
+                    .agents
+                    .get(&session)
+                    .and_then(|entry| entry.active_turn.as_deref())
+                    != Some(turn)
+            {
+                return;
+            }
             self.observe(&mut book, session, event)
         };
         drop(debt);
@@ -1239,9 +1253,9 @@ impl AgentCalls {
     ) -> Result<Arc<dyn AgentAdapter>, CallError> {
         let shared = Arc::downgrade(&self.shared);
         // By session: what an earlier run says late finds no node.
-        let events: AgentEvents = Arc::new(move |event| {
+        let events: AgentEvents = Arc::new(move |event, turn| {
             if let Some(shared) = shared.upgrade() {
-                AgentCalls { shared }.report(session, event);
+                AgentCalls { shared }.report_for_turn(session, event, turn);
             }
         });
         self.shared

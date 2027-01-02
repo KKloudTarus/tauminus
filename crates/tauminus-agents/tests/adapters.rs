@@ -394,7 +394,7 @@ fn trust(args: &[String]) -> Value {
 
 #[tokio::test]
 async fn codex_trusts_only_added_hooks_for_this_folder() {
-    let codex = Codex::new(Arc::new(|_| {}), |args, cwd| {
+    let codex = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
         Ok(server(args, cwd, trust(args)))
     });
     let ctx = context();
@@ -414,14 +414,14 @@ async fn codex_trusts_only_added_hooks_for_this_folder() {
         );
     }
     assert_eq!(parts.args.last(), ctx.task.as_ref());
-    let missing = Codex::new(Arc::new(|_| {}), |args, cwd| {
+    let missing = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
         let mut result = trust(args);
         result["data"][1]["hooks"][0]["currentHash"] = Value::Null;
         Ok(server(args, cwd, result))
     });
     assert!(missing.launch(&ctx).await.unwrap_err().contains("hash"));
     for (field, value) in [("eventName", "stop"), ("handlerType", "prompt")] {
-        let wrong = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+        let wrong = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
             let mut result = trust(args);
             result["data"][1]["hooks"][0][field] = json!(value);
             Ok(server(args, cwd, result))
@@ -433,7 +433,7 @@ async fn codex_trusts_only_added_hooks_for_this_folder() {
 #[tokio::test]
 async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    let codex = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+    let codex = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
         let result = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
             0 => trust(args),
             1 | 2 => json!({"queuedSubmission":{"id":"queued"}}),
@@ -472,7 +472,7 @@ async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
 #[tokio::test]
 async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
     for resume in [None, Some(ID.to_owned())] {
-        let adapter = Codex::new(Arc::new(|_| {}), |args, cwd| {
+        let adapter = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
             Ok(server(args, cwd, trust(args)))
         });
         let mut ctx = context();
@@ -523,7 +523,7 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
     use std::io::Write;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, turn| tx.send((event, turn.map(str::to_owned))).unwrap()),
         |_, _| unreachable!(),
     );
     let path = socket_path();
@@ -543,7 +543,12 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
         assert_eq!(r.turn.as_deref(), Some("fast"));
         assert_eq!(r.event, Some(AgentEvent::Working));
     }
-    let failure = |id: &str| Some(AgentEvent::Stopped(Reason::Error(id.into()), None));
+    let failure = |id: &str| {
+        Some((
+            AgentEvent::Stopped(Reason::Error(id.into()), None),
+            Some(id.to_owned()),
+        ))
+    };
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -596,7 +601,7 @@ async fn codex_resumes_at_a_complete_line_and_resets_on_truncation_or_path_chang
     use std::io::Write;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, _| tx.send(event).unwrap()),
         |_, _| unreachable!(),
     );
     let path = socket_path();
@@ -679,7 +684,7 @@ async fn a_transcript_fifo_never_holds_a_blocking_worker() {
             .unwrap()
             .success()
     );
-    let adapter = Codex::new(Arc::new(|_| panic!()), |_, _| unreachable!());
+    let adapter = Codex::new(Arc::new(|_, _| panic!()), |_, _| unreachable!());
     adapter.hook(&prompt(&path, "fifo"), "", &[]).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     // A writer unblocks an erroneous blocking open before the test exits.
@@ -697,7 +702,7 @@ async fn codex_idle_polling_backs_off_and_resets_on_partial_data() {
     use tokio::time::{Instant, sleep, timeout};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let adapter = Codex::new(
-        Arc::new(move |event| tx.send(event).unwrap()),
+        Arc::new(move |event, _| tx.send(event).unwrap()),
         |_, _| unreachable!(),
     );
     for partial in [false, true] {
