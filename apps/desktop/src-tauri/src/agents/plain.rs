@@ -47,6 +47,31 @@ fn launch_error(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::LaunchFailed, error.to_string())
 }
 
+fn agent_spawn_error(error: tauminus_app::SessionError) -> CommandError {
+    use tauminus_app::ports::LaunchError;
+    let tauminus_app::SessionError::Launch(error) = error else {
+        return error.into();
+    };
+    let (code, message, source) = match error {
+        LaunchError::FolderUnavailable { source, .. } => (
+            ErrorCode::FolderUnavailable,
+            "could not open the agent folder",
+            source,
+        ),
+        LaunchError::Spawn { source, .. } | LaunchError::Io(source) => {
+            (ErrorCode::LaunchFailed, "failed to start agent", source)
+        }
+    };
+    // The PTY can wrap an OS error as text alongside a private path or PATH.
+    let number = source.raw_os_error().or_else(|| {
+        let text = source.to_string();
+        let (_, number) = text.strip_suffix(')')?.rsplit_once("(os error ")?;
+        number.parse().ok()
+    });
+    let cause = number.map_or_else(|| source.kind().into(), std::io::Error::from_raw_os_error);
+    CommandError::new(code, format!("{message}: {cause}"))
+}
+
 fn posix_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -215,7 +240,7 @@ impl Start {
                     };
                     let stream = local
                         .launch_agent(id, &process, size, &note)
-                        .map_err(CommandError::from)?;
+                        .map_err(agent_spawn_error)?;
                     #[cfg(windows)]
                     let mut stream = if let Some((_guards, receipt, pin)) = admission {
                         // The wrapper answers once it has started the program.
@@ -664,6 +689,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_start_errors_keep_the_cause_without_private_paths() {
+        use tauminus_app::ports::LaunchError;
+        let folder = agent_spawn_error(tauminus_app::SessionError::Launch(
+            LaunchError::FolderUnavailable {
+                path: "/private-folder".into(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "private-path"),
+            },
+        ));
+        assert_eq!(folder.code, ErrorCode::FolderUnavailable);
+        assert!(!folder.message.contains("private-"));
+        let wrapped = std::io::Error::other("private-task (os error 2)");
+        let error = agent_spawn_error(tauminus_app::SessionError::Launch(wrapped.into()));
+        assert_eq!(error.code, ErrorCode::LaunchFailed);
+        assert!(error.message.contains("os error 2"));
+        assert!(!error.message.contains("private-"));
+    }
+
     #[cfg(unix)]
     async fn install_claude(app: &tauri::App<tauri::test::MockRuntime>) {
         use tauminus_app::preflight::InventoryStore;
@@ -718,7 +761,10 @@ mod tests {
                 note: &HeldNote,
             ) -> Result<TerminalStream, LaunchError> {
                 self.0.send((id, shell.clone(), note.clone())).unwrap();
-                Err(std::io::Error::other("test spawn failure").into())
+                Err(LaunchError::Spawn {
+                    program: "/private-program".into(),
+                    source: std::io::Error::from_raw_os_error(2),
+                })
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -773,7 +819,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(!error.message.contains("private-task"));
+            assert_eq!(error.code, ErrorCode::LaunchFailed);
+            assert!(!error.message.contains("private-"));
+            assert!(error.message.contains("os error 2"));
+            assert_eq!(app.state::<AgentsState>().sessions.rows(), []);
+            assert_eq!(app.state::<Arc<SessionManager>>().list(), []);
             let (actual, shell, note) = rx.try_recv().unwrap();
             assert_eq!(id, actual);
             assert_eq!(note.agent.unwrap().token, token.as_str());
