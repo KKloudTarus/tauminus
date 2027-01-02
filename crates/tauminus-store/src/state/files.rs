@@ -2792,7 +2792,10 @@ pub(super) fn short_name(path: &Path) -> String {
 /// Creates a file that must not exist yet, mode 0600 on Unix. `create_new`
 /// is `O_CREAT | O_EXCL`, which fails on a symbolic link at the name instead
 /// of following it.
-pub(super) fn create_new_private(path: &Path) -> std::io::Result<fs::File> {
+///
+/// # Errors
+/// Returns an error if the name is taken or the file cannot be created.
+pub fn create_new_private(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
