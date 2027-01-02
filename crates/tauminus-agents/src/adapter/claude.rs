@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fmt;
+#[cfg(windows)]
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,6 +13,8 @@ use tauminus_app::ports::{
 };
 use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tauminus_domain::agent_launch::AgentCli;
+#[cfg(unix)]
+use tokio::{io::AsyncWriteExt, net::UnixStream};
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
@@ -21,6 +22,7 @@ use crate::runtime::plain_conversation;
 
 const SOCKET: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
+const INBOX_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One Claude Code launch.
 #[derive(Default)]
@@ -154,15 +156,29 @@ impl AgentAdapter for Claude {
             let content = inbox_content(sender, text);
             let auth = json!({"type":"auth","token":token});
             let message = json!({"type":"user","message":{"role":"user","content":content}});
-            tokio::task::spawn_blocking(move || {
-                let mut socket = UnixStream::connect(path)?;
-                socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-                write!(socket, "{auth}\n{message}\n")
-            })
-            .await
-            .map_err(|_| "Claude Code inbox worker stopped")?
-            .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
+            let payload = format!("{auth}\n{message}\n");
+            tokio::time::timeout(INBOX_TIMEOUT, send(path, payload))
+                .await
+                .map_err(|_| "Claude Code inbox timed out")?
+                .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
             Ok(Delivery::Delivered)
         })
     }
+}
+
+#[cfg(unix)]
+async fn send(path: String, payload: String) -> std::io::Result<()> {
+    let mut socket = UnixStream::connect(path).await?;
+    socket.write_all(payload.as_bytes()).await
+}
+
+#[cfg(windows)]
+async fn send(path: String, payload: String) -> std::io::Result<()> {
+    // The caller's deadline frees the session, but a thread blocked in connect may remain.
+    tokio::task::spawn_blocking(move || {
+        let mut socket = UnixStream::connect(path)?;
+        socket.set_write_timeout(Some(INBOX_TIMEOUT))?;
+        socket.write_all(payload.as_bytes())
+    })
+    .await?
 }
