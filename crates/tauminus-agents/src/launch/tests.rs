@@ -111,6 +111,7 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
         ),
         (Codex, &["--config", "permissions.foo=private"], "--config"),
         (Codex, &["--last"], "--last"),
+        (Codex, &["--skip-git-repo-check"], "--skip-git-repo-check"),
         (Codex, &["--ephemeral"], "--ephemeral"),
         (Codex, &["--cd=private"], "--cd"),
         (Codex, &["-Cprivate"], "-C"),

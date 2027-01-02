@@ -304,9 +304,14 @@ async fn receive(lines: &mut tokio::io::Lines<BufReader<DuplexStream>>) -> Value
 }
 
 fn server(args: &[String], cwd: &str, result: Value) -> ServerIo {
-    static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     assert_eq!(cwd, "/work dir");
+    server_in(args, cwd, result)
+}
+
+fn server_in(args: &[String], cwd: &str, result: Value) -> ServerIo {
+    static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     assert_eq!(args[0], "app-server");
+    let folder = cwd.to_owned();
     let (writer, reader) = tokio::io::duplex(4096);
     let (mut reply, output) = tokio::io::duplex(4096);
     tokio::spawn(async move {
@@ -324,7 +329,7 @@ fn server(args: &[String], cwd: &str, result: Value) -> ServerIo {
         if request["method"] == "hooks/list" {
             assert_eq!(
                 request,
-                json!({"id":2,"method":"hooks/list","params":{"cwds":["/work dir"]}})
+                json!({"id":2,"method":"hooks/list","params":{"cwds":[folder]}})
             );
         } else {
             assert_eq!(request["method"], "thread/queue/add");
@@ -471,11 +476,19 @@ async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
 
 #[tokio::test]
 async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
+    let outside = std::env::temp_dir().join(format!("tauminus-{}", rand::random::<u64>()));
+    std::fs::create_dir(&outside).unwrap();
+    assert!(!outside.ancestors().any(|path| path.join(".git").exists()));
     for resume in [None, Some(ID.to_owned())] {
-        let adapter = Codex::new(Arc::new(|_, _| {}), |args, cwd| {
-            Ok(server(args, cwd, trust(args)))
+        let expected = outside.clone();
+        let adapter = Codex::new(Arc::new(|_, _| {}), move |args, cwd| {
+            assert_eq!(std::path::Path::new(cwd), expected);
+            let mut hooks = trust(args);
+            hooks["data"][1]["cwd"] = json!(cwd);
+            Ok(server_in(args, cwd, hooks))
         });
         let mut ctx = context();
+        ctx.folder = outside.to_str().unwrap().into();
         ctx.headless = true;
         ctx.resume = resume;
         let parts = adapter.launch(&ctx).await.unwrap();
@@ -488,6 +501,8 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
         } else {
             1
         };
+        assert_eq!(args[at], "--skip-git-repo-check");
+        let at = at + 1;
         commands(&args[at..at + 8]);
         assert!(args[at + 9].starts_with("hooks.state="));
         assert!(!args.iter().any(|s| s == "--json"));
@@ -509,6 +524,7 @@ async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
             ]
         );
     }
+    std::fs::remove_dir(outside).unwrap();
 }
 
 fn prompt(path: &std::path::Path, id: &str) -> Hook {

@@ -256,6 +256,9 @@ impl AgentAdapter for Codex {
                 }
                 args.extend(["resume".into(), id.clone()]);
             }
+            if ctx.headless {
+                args.push("--skip-git-repo-check".into());
+            }
             let commands = EVENTS.map(|event| command(&ctx.helper, event));
             let mut server = vec!["app-server".into()];
             for (event, cmd) in EVENTS.iter().zip(&commands) {

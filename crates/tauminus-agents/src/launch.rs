@@ -494,6 +494,7 @@ fn worker_flags(cli: AgentCli) -> Flags {
                 "--trust",
                 "--ignore-rules",
                 "--ignore-user-config",
+                "--skip-git-repo-check",
                 "--last",
                 "--ephemeral",
                 "--cd",
