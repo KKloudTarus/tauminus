@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use specta::Type;
+use tauminus_agents::launch::WorkerArgs;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
 use tauminus_app::held_host::{HostAgent, HostShells};
-use tauminus_app::ports::{HeldAgent, HeldNote};
-use tauminus_app::{KeptAgent, LocalShells, PlainStaging, SessionManager};
+use tauminus_app::ports::{HeldAgent, HeldNote, LaunchParts, TerminalStream};
+use tauminus_app::{KeptAgent, LocalShells, PlainStaging, SessionManager, SessionSlot};
 use tauminus_domain::agent_launch::AgentMode;
 use tauminus_domain::{
-    HostRef, LocalShell, OsFamily, SessionId, SessionKind, SessionMeta, TerminalSize,
+    AgentRef, HostRef, LocalShell, OsFamily, SessionId, SessionKey, SessionKind, SessionMeta,
+    TerminalSize,
 };
 use tauri::ipc::Channel;
 use tauri::{Manager as _, State};
@@ -43,6 +45,31 @@ enum Start {
 
 fn launch_error(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::LaunchFailed, error.to_string())
+}
+
+fn agent_spawn_error(error: tauminus_app::SessionError) -> CommandError {
+    use tauminus_app::ports::LaunchError;
+    let tauminus_app::SessionError::Launch(error) = error else {
+        return error.into();
+    };
+    let (code, message, source) = match error {
+        LaunchError::FolderUnavailable { source, .. } => (
+            ErrorCode::FolderUnavailable,
+            "could not open the agent folder",
+            source,
+        ),
+        LaunchError::Spawn { source, .. } | LaunchError::Io(source) => {
+            (ErrorCode::LaunchFailed, "failed to start agent", source)
+        }
+    };
+    // The PTY can wrap an OS error as text alongside a private path or PATH.
+    let number = source.raw_os_error().or_else(|| {
+        let text = source.to_string();
+        let (_, number) = text.strip_suffix(')')?.rsplit_once("(os error ")?;
+        number.parse().ok()
+    });
+    let cause = number.map_or_else(|| source.kind().into(), std::io::Error::from_raw_os_error);
+    CommandError::new(code, format!("{message}: {cause}"))
 }
 
 fn posix_literal(value: &str) -> String {
@@ -104,6 +131,7 @@ fn start_of(
     env.push(("SSH_AGENT_PID".into(), String::new()));
     let mut stop = None;
     let mut argv = if family == OsFamily::Windows && direct {
+        windows::check_direct(&plan.argv)?;
         // As the script sets it: cmd.exe, when the agent runs it, does not
         // look for a program in the project folder first.
         env.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
@@ -174,7 +202,7 @@ impl Start {
         yolo: Option<super::policy::Pinned>,
         size: TerminalSize,
         (id, note): (SessionId, HeldNote),
-    ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
+    ) -> Result<(TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
         }
@@ -212,7 +240,7 @@ impl Start {
                     };
                     let stream = local
                         .launch_agent(id, &process, size, &note)
-                        .map_err(CommandError::from)?;
+                        .map_err(agent_spawn_error)?;
                     #[cfg(windows)]
                     let mut stream = if let Some((_guards, receipt, pin)) = admission {
                         // The wrapper answers once it has started the program.
@@ -270,34 +298,97 @@ impl Start {
     }
 }
 
-/// Opens a foreground agent on its own PTY. Its process belongs to this
-/// stream; no detached terminal or persistent runtime identity is created.
-#[tauri::command]
-#[specta::specta]
+fn launch_request(
+    request: &StartRequest,
+    token: &tauminus_domain::agent_launch::LaunchToken,
+    slot: &SessionSlot,
+    family: OsFamily,
+    conversation: Option<String>,
+) -> LaunchRequest {
+    LaunchRequest {
+        cli: request.cli,
+        mode: request.mode,
+        args: request.args.clone(),
+        agent: token.clone(),
+        session: Some(tauminus_domain::agent_launch::LaunchToken::from_bytes(
+            slot.id().get().to_be_bytes(),
+        )),
+        family,
+        executable: request.executable.clone(),
+        conversation,
+    }
+}
+
+fn add_parts(plan: &mut LaunchPlan, prefix: usize, parts: LaunchParts) {
+    plan.argv.splice(prefix..prefix, parts.args);
+    plan.env.extend(parts.env);
+}
+
+pub(crate) enum AgentLaunch {
+    Foreground(AgentStartView),
+    #[allow(
+        dead_code,
+        reason = "the worker registry supplies this reservation in #1187"
+    )]
+    Worker {
+        args: WorkerArgs,
+        folder: String,
+        token: tauminus_domain::agent_launch::LaunchToken,
+        slot: SessionSlot,
+        parts: LaunchParts,
+    },
+}
+
+/// The caller attaches this stream to its slot with or without a foreground view.
+pub(crate) struct OpenedAgent {
+    pub(crate) request: StartRequest,
+    pub(crate) token: tauminus_domain::agent_launch::LaunchToken,
+    pub(crate) key: SessionKey,
+    pub(crate) conversation: Option<AgentRef>,
+    pub(crate) launch_mode: Option<AgentMode>,
+    pub(crate) session_slot: SessionSlot,
+    pub(crate) stream: TerminalStream,
+    pub(crate) meta: SessionMeta,
+}
+
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Tauri injects separate services and terminal channels, and the open checks each before the launch"
+    reason = "keep verification and the guarded spawn together"
 )]
-pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    agents: State<'_, AgentsState>,
-    sessions: State<'_, Arc<SessionManager>>,
-    preflight: State<'_, crate::preflight::PreflightState>,
-    hosts: State<'_, crate::hosts::Hosts>,
-    links: State<'_, Arc<crate::host_links::SavedLinks>>,
-    request: AgentStartView,
-    size: GridSize,
-    on_output: Channel<TerminalFrame>,
-    on_exit: Channel<SessionExit>,
-) -> Result<PlainAgentOpened, CommandError> {
-    let page = sessions.page();
+pub(crate) async fn open_agent<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    launch: AgentLaunch,
+    size: TerminalSize,
+) -> Result<OpenedAgent, CommandError> {
+    let agents = app.state::<AgentsState>();
+    let preflight = app.state::<crate::preflight::PreflightState>();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let links = app.state::<Arc<crate::host_links::SavedLinks>>();
     let shells = app.state::<LocalShells>();
-    let selection = request.task_checkout.clone();
-    let mut request: StartRequest = request.try_into()?;
+    let (mut request, selection, token, session_slot, parts) = match launch {
+        AgentLaunch::Foreground(mut view) => {
+            let selection = view.task_checkout.take();
+            let request: StartRequest = view.try_into()?;
+            let token =
+                tauminus_agents::runtime::plain_launch_token().map_err(AgentError::Runtime)?;
+            (
+                request,
+                selection,
+                token,
+                shells.sessions().reserve()?,
+                None,
+            )
+        }
+        AgentLaunch::Worker {
+            args,
+            folder,
+            token,
+            slot,
+            parts,
+        } => (args.into_request(folder), None, token, slot, Some(parts)),
+    };
     let host = request.host.clone();
     let mut link = super::launch_link(&hosts, &links, &host).await?;
-    let size = TerminalSize::try_from(size)?;
     request.mode = super::policy::interactive_mode(agents.state_store.as_ref(), &request).await;
     let (preflight_book, folders) = preflight
         .0
@@ -307,10 +398,14 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     if let Some(folder) = &request.folder {
         tauminus_domain::HostPath::parse(family, folder).map_err(launch_error)?;
     }
-    let token = tauminus_agents::runtime::plain_launch_token().map_err(AgentError::Runtime)?;
     let key = agents.sessions.reserve_plain(&host, &token);
-    let conversation = tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
-        .map_err(launch_error)?;
+    let conversation = if parts.is_some() {
+        // The adapter supplies the conversation switch, including on resume.
+        tauminus_agents::runtime::LaunchConversation::Unknown
+    } else {
+        tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
+            .map_err(launch_error)?
+    };
     let mut plan = Launcher::new(Arc::new(PreflightInventory(
         Arc::clone(preflight_book),
         agents.state_store.clone(),
@@ -321,16 +416,13 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
             HostRef::Saved(id) => id.as_str(),
             HostRef::Local => "This computer",
         },
-        &LaunchRequest {
-            cli: request.cli,
-            mode: request.mode,
-            args: request.args.clone(),
-            agent: token.clone(),
-            session: None,
+        &launch_request(
+            &request,
+            &token,
+            &session_slot,
             family,
-            executable: request.executable.clone(),
-            conversation: conversation.new_id(),
-        },
+            conversation.new_id(),
+        ),
     )
     .await
     .map_err(|error| match error {
@@ -356,6 +448,10 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     } else {
         None
     };
+    if let Some(parts) = parts {
+        let prefix = yolo.as_ref().map_or(1, |pin| pin.program().argv.len());
+        add_parts(&mut plan, prefix, parts);
+    }
     let launch_mode = plan.mode;
     let selected = if let Some(selection) = selection {
         Some(
@@ -388,7 +484,6 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     {
         set_path(shell, &path);
     }
-    let session_slot = sessions.reserve()?;
     let conversation = conversation.reference();
     let note = HeldNote {
         reports_only: false,
@@ -417,10 +512,47 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         .await?;
     drop(selected);
     meta.agent = true;
+    Ok(OpenedAgent {
+        request,
+        token,
+        key,
+        conversation,
+        launch_mode,
+        session_slot: session_slot.with_size(size),
+        stream,
+        meta,
+    })
+}
+
+/// Opens a foreground agent on its own PTY. Its process belongs to this
+/// stream; no detached terminal or persistent runtime identity is created.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    agents: State<'_, AgentsState>,
+    sessions: State<'_, Arc<SessionManager>>,
+    request: AgentStartView,
+    size: GridSize,
+    on_output: Channel<TerminalFrame>,
+    on_exit: Channel<SessionExit>,
+) -> Result<PlainAgentOpened, CommandError> {
+    let page = sessions.page();
+    let size = TerminalSize::try_from(size)?;
+    let OpenedAgent {
+        request,
+        token,
+        key,
+        conversation,
+        launch_mode,
+        session_slot,
+        stream,
+        meta,
+    } = open_agent(&app, AgentLaunch::Foreground(request), size).await?;
     let (sink, handle) = agents
         .sessions
         .sink(ChannelSink::new(on_output, on_exit, page));
-    let session = sessions.attach(session_slot.with_size(size), stream, sink, meta);
+    let session = sessions.attach(session_slot, stream, sink, meta);
     handle.set(session).expect("new stream handle");
     let opened = PlainAgentOpened {
         session: session.into(),
@@ -460,6 +592,253 @@ mod tests {
     use tauminus_domain::agent_status::Source;
 
     use tauminus_domain::agent_launch::{AgentCli, AgentMode};
+
+    #[test]
+    fn the_reserved_session_and_launch_token_reach_the_plan() {
+        let sessions = SessionManager::new(tauminus_app::SessionConfig::default());
+        let slot = sessions.reserve().unwrap();
+        let token = tauminus_domain::agent_launch::LaunchToken::from_bytes([3; 16]);
+        let request = StartRequest {
+            host: HostRef::Local,
+            cli: AgentCli::Codex,
+            mode: AgentMode::Normal,
+            args: vec![],
+            project: None,
+            folder: None,
+            executable: None,
+        };
+        let launch = launch_request(&request, &token, &slot, OsFamily::Posix, None);
+        let plan = tauminus_agents::launch::plan("codex", &launch).unwrap();
+        assert_eq!(
+            plan.env,
+            [
+                ("TAUMINUS_AGENT", token.to_string()),
+                ("TAUMINUS_SESSION", slot.id().hex())
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_parts_follow_the_whole_program_and_precede_all_user_words() {
+        use tauminus_domain::agent_status::Source as StatusSource;
+        let mut plan = LaunchPlan {
+            cli: AgentCli::Codex,
+            mode: Some(AgentMode::Yolo),
+            argv: [
+                "node",
+                "codex.js",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--model",
+                "saved",
+                "literal $HOME",
+                "",
+            ]
+            .map(String::from)
+            .into(),
+            env: vec![("TAUMINUS_AGENT", "agent".into())],
+            status: StatusSource::Osc7501,
+        };
+        let parts = LaunchParts {
+            args: [
+                "exec",
+                "resume",
+                "thread",
+                "-c",
+                "hooks.state={}",
+                "first task",
+            ]
+            .map(String::from)
+            .into(),
+            env: vec![("CODEX_HOME", "/home/tool".into())],
+            task_in_args: true,
+            ..LaunchParts::default()
+        };
+        add_parts(&mut plan, 2, parts);
+        let Start::Local(shell, _) =
+            start_of(plan, &HostRef::Local, OsFamily::Posix, None, true).unwrap()
+        else {
+            panic!("expected local worker");
+        };
+        assert_eq!(shell.program.as_deref(), Some("node"));
+        assert_eq!(
+            shell.args,
+            [
+                "codex.js",
+                "exec",
+                "resume",
+                "thread",
+                "-c",
+                "hooks.state={}",
+                "first task",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--model",
+                "saved",
+                "literal $HOME",
+                ""
+            ]
+        );
+        assert!(
+            shell
+                .env
+                .contains(&("CODEX_HOME".into(), "/home/tool".into()))
+        );
+        assert!(
+            shell
+                .env
+                .contains(&("TAUMINUS_AGENT".into(), "agent".into()))
+        );
+    }
+
+    #[test]
+    fn agent_start_errors_keep_the_cause_without_private_paths() {
+        use tauminus_app::ports::LaunchError;
+        let folder = agent_spawn_error(tauminus_app::SessionError::Launch(
+            LaunchError::FolderUnavailable {
+                path: "/private-folder".into(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "private-path"),
+            },
+        ));
+        assert_eq!(folder.code, ErrorCode::FolderUnavailable);
+        assert!(!folder.message.contains("private-"));
+        let wrapped = std::io::Error::other("private-task (os error 2)");
+        let error = agent_spawn_error(tauminus_app::SessionError::Launch(wrapped.into()));
+        assert_eq!(error.code, ErrorCode::LaunchFailed);
+        assert!(error.message.contains("os error 2"));
+        assert!(!error.message.contains("private-"));
+    }
+
+    #[cfg(unix)]
+    async fn install_claude(app: &tauri::App<tauri::test::MockRuntime>) {
+        use tauminus_app::preflight::InventoryStore;
+        use tauminus_domain::preflight::{
+            CheckStatus, Discovery, HostInventory, ProbeResult, SignIn,
+        };
+        let db = app.state::<crate::settings::StateDb>();
+        let inventory = tauminus_store::preflight::StateInventory::new(db.store.clone().unwrap());
+        let facts = HostInventory {
+            probes: vec![ProbeResult {
+                group: "claude".into(),
+                status: CheckStatus::Found,
+                reason: None,
+                checked_ms: 1,
+                observed_ms: Some(1),
+                data: vec![Discovery {
+                    name: "claude".into(),
+                    path: "/bin/claude".into(),
+                    version: None,
+                    distro_id: None,
+                    signed_in: SignIn::Unknown,
+                    login: false,
+                    args: vec![],
+                    observed_ms: Some(1),
+                }],
+            }],
+            ..HostInventory::default()
+        };
+        inventory.put(&HostRef::Local, &facts, 1).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_open_uses_reserved_ids_and_only_the_adapters_resume() {
+        use tauminus_app::ports::{LaunchError, PtyLauncher};
+        use tauminus_domain::settings::{Scope, Value};
+
+        struct Capture(std::sync::mpsc::Sender<(SessionId, LocalShell, HeldNote)>);
+        impl PtyLauncher for Capture {
+            fn launch(
+                &self,
+                _: &LocalShell,
+                _: TerminalSize,
+            ) -> Result<TerminalStream, LaunchError> {
+                unreachable!()
+            }
+            fn launch_kept(
+                &self,
+                id: SessionId,
+                shell: &LocalShell,
+                _: TerminalSize,
+                note: &HeldNote,
+            ) -> Result<TerminalStream, LaunchError> {
+                self.0.send((id, shell.clone(), note.clone())).unwrap();
+                Err(LaunchError::Spawn {
+                    program: "/private-program".into(),
+                    source: std::io::Error::from_raw_os_error(2),
+                })
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let builder =
+            tauri::test::mock_builder().manage(Arc::new(Capture(tx)) as Arc<dyn PtyLauncher>);
+        let (app, _scratch) = crate::ipc_tests::app_with_builder("worker-open", |_| {}, builder);
+        tauri::async_runtime::block_on(async {
+            install_claude(&app).await;
+            let settings = app.state::<crate::settings::Settings>();
+            let book = settings.book().unwrap();
+            book.write(
+                &Scope::App,
+                "agents.claudeArgs",
+                Value::Text(r#"["--model","saved"]"#.into()),
+            )
+            .await
+            .unwrap();
+            let args = WorkerArgs::from_settings(
+                book,
+                HostRef::Local,
+                AgentCli::ClaudeCode,
+                vec![String::new()],
+            )
+            .unwrap();
+            let slot = app.state::<Arc<SessionManager>>().reserve().unwrap();
+            let id = slot.id();
+            let token = tauminus_agents::runtime::plain_launch_token().unwrap();
+            let adapter = [
+                "-p",
+                "--resume",
+                "thread",
+                "--settings",
+                "hooks",
+                "private-task",
+            ];
+            let parts = LaunchParts {
+                args: adapter.map(String::from).into(),
+                task_in_args: true,
+                ..LaunchParts::default()
+            };
+            let error = open_agent(
+                app.handle(),
+                AgentLaunch::Worker {
+                    args,
+                    folder: "/work".into(),
+                    token: token.clone(),
+                    slot,
+                    parts,
+                },
+                TerminalSize::new(80, 24).unwrap(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.code, ErrorCode::LaunchFailed);
+            assert!(!error.message.contains("private-"));
+            assert!(error.message.contains("os error 2"));
+            assert_eq!(app.state::<AgentsState>().sessions.rows(), []);
+            assert_eq!(app.state::<Arc<SessionManager>>().list(), []);
+            let (actual, shell, note) = rx.try_recv().unwrap();
+            assert_eq!(id, actual);
+            assert_eq!(note.agent.unwrap().token, token.as_str());
+            assert!(!note.full_access);
+            assert_eq!(&shell.args[..adapter.len()], &adapter);
+            assert_eq!(&shell.args[adapter.len()..], &["--model", "saved", ""]);
+            assert!(
+                shell
+                    .env
+                    .contains(&("TAUMINUS_AGENT".into(), token.to_string()))
+            );
+            assert!(shell.env.contains(&("TAUMINUS_SESSION".into(), id.hex())));
+        });
+    }
+
     #[test]
     fn normal_local_codex_resumes_without_approval_flags() {
         let request = LaunchRequest {

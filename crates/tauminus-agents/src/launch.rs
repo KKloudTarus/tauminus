@@ -33,9 +33,13 @@
 
 use std::sync::Arc;
 
+use tauminus_app::agents::StartRequest;
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
+use tauminus_app::settings::SettingsBook;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, custom_executable};
+use tauminus_domain::agent_product::{AgentProduct, Key};
 use tauminus_domain::agent_status::Source;
+use tauminus_domain::settings::Value;
 use tauminus_domain::{HostRef, OsFamily};
 use thiserror::Error;
 
@@ -57,6 +61,8 @@ pub enum LaunchError {
     ArgsTooLong,
     #[error("an argument cannot hold a NUL character")]
     Nul,
+    #[error("Check the agent's launch arguments in Settings.")]
+    SavedArguments,
     #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
     Reserved { cli: AgentCli, flag: String },
     #[error("YOLO is available only for agents on this computer.")]
@@ -78,7 +84,7 @@ pub enum LaunchError {
 }
 
 /// What to launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub cli: AgentCli,
     /// Approval mode for this launch (spec 27-R1, 27-R2, ADR 0038).
@@ -100,6 +106,16 @@ pub struct LaunchRequest {
     pub conversation: Option<String>,
 }
 
+impl std::fmt::Debug for LaunchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchRequest")
+            .field("cli", &self.cli)
+            .field("mode", &self.mode)
+            .field("family", &self.family)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Whether `text` is a UUID in lower-case hex, `8-4-4-4-12`: the shape of a
 /// Claude Code conversation id, and the only shape the launch passes to it.
 #[must_use]
@@ -112,7 +128,7 @@ pub fn is_conversation_uuid(text: &str) -> bool {
 }
 
 /// The argv and environment of one launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub cli: AgentCli,
     /// Mode enforced by the arguments in this plan, when the CLI has such flags.
@@ -122,6 +138,16 @@ pub struct LaunchPlan {
     pub env: Vec<(&'static str, String)>,
     /// The strongest status source this launch has.
     pub status: Source,
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("cli", &self.cli)
+            .field("mode", &self.mode)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Approval arguments this adapter supplies at launch in YOLO mode
@@ -224,7 +250,7 @@ fn build_plan(
     request: &LaunchRequest,
     mode_args: &[&str],
 ) -> Result<LaunchPlan, LaunchError> {
-    check_args(request.cli, &request.args)?;
+    check_args(request.cli, &request.args, false)?;
     if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args) {
         return Err(LaunchError::UnsupportedYoloArguments);
     }
@@ -287,14 +313,81 @@ fn interactive_yolo_args(cli: AgentCli, args: &[String]) -> bool {
     }
 }
 
-fn check_args(cli: AgentCli, args: &[String]) -> Result<(), LaunchError> {
+/// User arguments admitted for a particular worker CLI.
+pub struct WorkerArgs {
+    host: HostRef,
+    cli: AgentCli,
+    args: Vec<String>,
+}
+
+impl std::fmt::Debug for WorkerArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerArgs")
+            .field("cli", &self.cli)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerArgs {
+    /// Check the host's saved arguments and the caller's literal words before accepting a start.
+    ///
+    /// # Errors
+    /// Unreadable settings, invalid arguments or a switch owned by the launcher.
+    pub fn from_settings(
+        book: &SettingsBook,
+        host: HostRef,
+        cli: AgentCli,
+        caller: Vec<String>,
+    ) -> Result<Self, LaunchError> {
+        let group = AgentProduct::for_cli(cli)
+            .and_then(|product| product.key(Key::ProbeGroup))
+            .ok_or(LaunchError::SavedArguments)?;
+        let id = match &host {
+            HostRef::Local => None,
+            HostRef::Saved(id) => Some(id),
+        };
+        let Ok((Value::Text(raw), _)) = book.get(&format!("agents.{group}Args"), id) else {
+            return Err(LaunchError::SavedArguments);
+        };
+        let mut saved: Vec<String> = if raw.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&raw).map_err(|_| LaunchError::SavedArguments)?
+        };
+        // A separator in Settings cannot hide a switch supplied by the caller.
+        check_args(cli, &caller, true)?;
+        saved.extend(caller);
+        check_args(cli, &saved, true)?;
+        Ok(Self {
+            host,
+            cli,
+            args: saved,
+        })
+    }
+
+    /// The same CLI and arguments that were admitted, before local policy is applied.
+    #[must_use]
+    pub fn into_request(self, folder: String) -> StartRequest {
+        StartRequest {
+            host: self.host,
+            cli: self.cli,
+            args: self.args,
+            mode: AgentMode::Normal,
+            folder: Some(folder),
+            executable: None,
+            project: None,
+        }
+    }
+}
+
+fn check_args(cli: AgentCli, args: &[String], worker: bool) -> Result<(), LaunchError> {
     use tauminus_domain::agent_launch::{ArgumentError, validate_arg_list};
     validate_arg_list(args).map_err(|why| match why {
         ArgumentError::Count => LaunchError::TooManyArgs,
         ArgumentError::Bytes => LaunchError::ArgsTooLong,
         ArgumentError::Nul => LaunchError::Nul,
     })?;
-    match reserved(cli, args) {
+    match reserved(cli, args, worker) {
         Some(flag) => Err(LaunchError::Reserved { cli, flag }),
         None => Ok(()),
     }
@@ -363,9 +456,62 @@ fn flags(cli: AgentCli) -> Flags {
     }
 }
 
+/// Workers keep the adapter's conversation, working directory and permission policy.
+fn worker_flags(cli: AgentCli) -> Flags {
+    match cli {
+        AgentCli::ClaudeCode => Flags {
+            long: &[
+                "--print",
+                "--resume",
+                "--continue",
+                "--fork-session",
+                "--no-session-persistence",
+                "--from-pr",
+                "--bg",
+                "--background",
+                "--cloud",
+                "--environment",
+                "--teleport",
+                "--desktop",
+                "--tmux",
+                "--worktree",
+                "--add-dir",
+                "--permission-prompt-tool",
+                "--permission-prompts",
+            ],
+            short: &['p', 'r', 'c', 'w'],
+            ..NONE
+        },
+        AgentCli::Codex => Flags {
+            long: &[
+                "--approve-for-me",
+                "--not-so-yolo",
+                "--approvals-reviewer",
+                "--cloud",
+                "--env",
+                "--remote",
+                "--remote-auth-token-env",
+                "--trust",
+                "--ignore-rules",
+                "--ignore-user-config",
+                "--last",
+                "--ephemeral",
+                "--cd",
+                "--worktree",
+                "--add-dir",
+            ],
+            short: &['C'],
+            config: &["approvals_reviewer", "default_permissions", "permissions"],
+            ..NONE
+        },
+        AgentCli::GeminiCli | AgentCli::OpenCode | AgentCli::Custom => NONE,
+    }
+}
+
 /// The first reserved flag among the arguments, as the user wrote it.
-fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
+fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
     let flags = flags(cli);
+    let extra = if worker { worker_flags(cli) } else { NONE };
     let mut words = args.iter();
     while let Some(word) = words.next() {
         if word == "--" {
@@ -377,19 +523,19 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
                 None => (long, None),
             };
             let name = format!("--{name}");
-            if flags.long.contains(&name.as_str()) {
+            if flags.long.contains(&name.as_str()) || extra.long.contains(&name.as_str()) {
                 return Some(name);
             }
             if name == "--config" && !flags.config.is_empty() {
                 let value = value.or_else(|| words.clone().next().map(String::as_str));
-                if config_reserved(&flags, value) {
+                if config_reserved(&flags, &extra, value) {
                     // The name only: the value can hold a secret.
                     return Some(name);
                 }
             }
         } else if let Some(cluster) = word.strip_prefix('-') {
             for (at, letter) in cluster.char_indices() {
-                if flags.short.contains(&letter) {
+                if flags.short.contains(&letter) || extra.short.contains(&letter) {
                     return Some(format!("-{letter}"));
                 }
                 if letter == 'c' && !flags.config.is_empty() {
@@ -399,7 +545,7 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
                     } else {
                         Some(rest.strip_prefix('=').unwrap_or(rest))
                     };
-                    if config_reserved(&flags, value) {
+                    if config_reserved(&flags, &extra, value) {
                         return Some("-c".to_owned());
                     }
                 }
@@ -414,7 +560,7 @@ fn reserved(cli: AgentCli, args: &[String]) -> Option<String> {
 
 /// Whether a `key=value` override sets a reserved key. A missing value
 /// is left to the CLI, which refuses it.
-fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
+fn config_reserved(flags: &Flags, extra: &Flags, value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let key = value.split_once('=').map_or(value, |(key, _)| key);
         // TOML lets a key be quoted or spaced around its dots.
@@ -422,7 +568,11 @@ fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
             .chars()
             .filter(|c| !matches!(c, '"' | '\'') && !c.is_whitespace())
             .collect();
-        flags.config.iter().any(|prefix| key.starts_with(*prefix))
+        flags
+            .config
+            .iter()
+            .chain(extra.config)
+            .any(|prefix| key.starts_with(*prefix))
     })
 }
 
