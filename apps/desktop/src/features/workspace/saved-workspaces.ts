@@ -9,7 +9,7 @@ import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspac
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
 import { dismissFloating, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
-import { agentKeyId } from "@/ipc/agents.ts";
+import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
   AgentKeyView,
@@ -941,6 +941,9 @@ export class SavedWorkspaces {
 
   /** Takes the sessions that panes of this page have out of `live`. */
   #forgetShown(live: LiveSessions): void {
+    // Workers have their own row even before a pane claims the session.
+    for (const row of this.#app.agentSessions?.backendRows() ?? [])
+      if (row.call) live.forget(row.call.session);
     for (const { keptSessions } of this.#terminals())
       for (const id of keptSessions) live.forget(id);
   }
@@ -1339,6 +1342,59 @@ export class SavedWorkspaces {
     for (const tab of loaded.workspace.tabs)
       if (tab.kind !== "diff" && tab.kind !== "preview") visit(tab.tree);
     return reuse;
+  }
+
+  /** A worker has a session before its first pane. Its key can span several output sessions. */
+  showWorker(row: AgentRowView, mode: "window" | "tab" | "behind"): void {
+    const { workspace } = this.#app;
+    const call = row.call;
+    if (!call) return;
+    const held = this.#app.agentActivity.agentPane(row.key);
+    if (held) {
+      if (mode !== "behind") this.showAgentPane(held.tab.id, held.pane, () => true);
+      return;
+    }
+    const previous = workspace
+      .getRetainedTerminals()
+      .find(
+        ({ terminal }) =>
+          terminal.spec.kind === "plain-agent" && terminal.spec.worker?.session === call.session,
+      );
+    const project = row.projectId ?? HOME_PROJECT;
+    const placement = { host: row.key.hostId, project, kind: "agent" } as const;
+    const spec: PlainAgentSpec = {
+      ...this.#liveAgent(
+        {
+          hostId: row.key.hostId,
+          agent: { key: row.key, cli: row.cli, project: row.projectId, conversation: null },
+        },
+        placement,
+      ),
+      worker: { session: call.session, headless: call.headless },
+    };
+    if (mode === "window") {
+      const pane = previous?.paneId ?? workspace.openDetached(placement, spec, call.session);
+      this.#app.setState({ ...this.#app.getState(), workerWindow: pane });
+      return;
+    }
+    const behind = mode === "behind";
+    if (previous) {
+      if (this.#app.getState().workerWindow === previous.paneId)
+        this.#app.setState({ ...this.#app.getState(), workerWindow: undefined });
+      workspace.returnRetained(previous.paneId, behind);
+    } else {
+      const opened = workspace.openTemplate(
+        { kind: "pane", spec, session: call.session },
+        placement,
+        { behind },
+      );
+      if (!opened.ok) {
+        this.#app.toast(`Could not open ${spec.label}: ${opened.reason}`, { kind: "error" });
+        return;
+      }
+    }
+    const tab = workspace.activeTab;
+    if (!behind && tab) this.showAgentPane(tab.id, tab.focused, () => true);
   }
 
   /** Shows the tab of the pane that holds the agent `key`. False when no tab has it. O(P). */

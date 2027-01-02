@@ -17,7 +17,7 @@ import type {
   WorkspacesClient,
 } from "@/ipc/index.ts";
 
-import type { LayoutNode, PaneId, Template } from "./layout.ts";
+import { closePane, paneIds, type LayoutNode, type PaneId, type Template } from "./layout.ts";
 import type { NamedSplits } from "./pane-ratios.ts";
 import { HOME_PROJECT, type WorkspaceSnapshot } from "./workspace.ts";
 
@@ -108,8 +108,21 @@ export function workspaceSpecOf(
   named?: NamedSplits,
   sessionOf: (pane: PaneId) => string | undefined = () => undefined,
 ): WorkspaceSpec {
-  const tabs = snapshot.tabs;
-  const active = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+  // Only the Agents stream knows which live sessions are read-only.
+  const tabs = snapshot.tabs.flatMap((tab) => {
+    let root: LayoutNode | null = tab.root;
+    for (const id of paneIds(tab.root)) {
+      const spec = specOf(id);
+      if (root && spec?.kind === "plain-agent" && spec.worker) root = closePane(root, id);
+    }
+    if (!root) return [];
+    if (root === tab.root) return [tab];
+    const remaining = paneIds(root);
+    return [
+      { ...tab, root, focused: remaining.includes(tab.focused) ? tab.focused : remaining[0]! },
+    ];
+  });
+  const active = tabs.find((tab) => tab.id === snapshot.activeTabId);
   const activeTab = active?.id;
   return {
     tabs: tabs.map((tab) => {

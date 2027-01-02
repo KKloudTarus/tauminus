@@ -82,6 +82,7 @@ export class AgentSleep {
     app.workspace.forEachTerminal((terminal, pane) => {
       live.add(terminal);
       const spec = terminal.spec;
+      if (spec.kind === "plain-agent" && spec.worker) return;
       if (spec.kind === "plain-agent" && !this.#watched.has(terminal)) {
         this.#watched.set(
           terminal,

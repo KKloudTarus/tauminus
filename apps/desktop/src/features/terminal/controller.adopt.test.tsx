@@ -160,6 +160,32 @@ function adopt(sessions: LiveSession, options: Options = {}): TerminalController
   return controller;
 }
 
+it("keeps headless worker output readable without sending input or ending the worker", async () => {
+  const sessions = new LiveSession("last answer");
+  sessions.extra = { agentKey: { hostId: null, runtimeId: "worker", instance: "output" } };
+  const controller = adopt(sessions, {
+    spec: {
+      kind: "plain-agent",
+      label: "Codex",
+      hostId: null,
+      hostLabel: "This computer",
+      worker: { session: ID, headless: true },
+    },
+  });
+  await render(<TerminalView controller={controller} />);
+  await vi.waitFor(() => expect(screen(controller)).toContain("last answer"));
+  controller.terminal.input("key", true);
+  controller.terminal.paste("paste");
+  await frames();
+  expect(written(sessions)).toBe("");
+  expect(controller.inputLocked).toBe(true);
+  controller.dispose();
+  await controller.closed;
+  expect(sessions.session.close).not.toHaveBeenCalled();
+  expect(sessions.ended).toEqual([]);
+  expect(sessions.opened).toEqual([]);
+});
+
 function lostSession(
   size = SIZE,
   delayedExit = false,

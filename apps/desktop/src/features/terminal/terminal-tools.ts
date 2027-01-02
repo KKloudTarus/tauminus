@@ -698,8 +698,7 @@ export class TerminalTools {
     }
   }
 
-  pasteClipboard(): void {
-    const controller = this.#app.activeController();
+  pasteClipboard(controller = this.#app.activeController()): void {
     this.#clipboard
       ?.readText()
       // `paste` applies bracketed paste mode, so a shell does not run pasted lines.

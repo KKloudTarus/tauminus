@@ -100,6 +100,8 @@ export interface WindowState {
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   needsInputOpen: boolean;
   notificationTarget?: AgentKeyView;
+  workerWindow?: PaneId | undefined;
+  closingWorker?: { session: string; name: string; lines: readonly string[] } | undefined;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;

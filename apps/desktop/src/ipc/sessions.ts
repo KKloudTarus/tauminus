@@ -102,6 +102,8 @@ export type SessionSpec =
       project?: string;
       folder?: string;
       taskCheckout?: NonNullable<AgentStartView["taskCheckout"]>;
+      /** A view of an existing worker, never a launch request. */
+      worker?: { session: string; headless: boolean };
       hasRequest?: () => boolean;
       takeRequest?: () => AgentStartView | undefined;
       key?: AgentKeyView;
