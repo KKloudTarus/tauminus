@@ -10,7 +10,7 @@
 //! come from.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use tauminus_domain::HostRef;
 
@@ -138,12 +138,15 @@ impl RuleBook {
     ///
     /// If a built-in set is invalid, which a test rules out.
     pub fn built_in() -> Self {
-        let mut book = Self::default();
-        for src in BUILT_IN {
-            let set = RuleSet::parse(src).expect("built-in rule sets are valid");
-            book.base.insert(set.agent.clone(), Arc::new(set));
-        }
-        book
+        static BOOK: LazyLock<RuleBook> = LazyLock::new(|| {
+            let mut book = RuleBook::default();
+            for src in BUILT_IN {
+                let set = RuleSet::parse(src).expect("built-in rule sets are valid");
+                book.base.insert(set.agent.clone(), Arc::new(set));
+            }
+            book
+        });
+        BOOK.clone()
     }
 
     /// Replaces an agent's base set with a newer version, or adds one for
