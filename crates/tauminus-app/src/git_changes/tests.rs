@@ -3302,23 +3302,22 @@ async fn ignored_asks_check_ignore_and_treats_none_ignored_as_an_answer() {
         git.ignored(&id, &scope, &asked).await.unwrap(),
         ["node_modules", "dist"]
     );
-    let argv = exec
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|request| command(request).1 == "check-ignore")
-        .unwrap()
-        .argv
-        .clone();
-    assert!(argv.ends_with(&[
-        "check-ignore".to_owned(),
-        "-z".to_owned(),
-        "--".to_owned(),
-        "dist".to_owned(),
-        "node_modules".to_owned(),
-        "src".to_owned(),
-    ]));
+    {
+        let calls = exec.calls.lock().unwrap();
+        let request = calls
+            .iter()
+            .find(|request| command(request).1 == "check-ignore")
+            .unwrap();
+        assert!(
+            request
+                .argv
+                .ends_with(&["check-ignore".into(), "-z".into(), "--stdin".into()])
+        );
+        assert_eq!(
+            request.stdin.as_deref(),
+            Some(b"dist\0node_modules\0src\0".as_slice())
+        );
+    }
     // Exit 1: nothing among the paths is ignored.
     let (_, git, id, scope) = setup([("check-ignore", output(1, b"", b""))]);
     assert_eq!(

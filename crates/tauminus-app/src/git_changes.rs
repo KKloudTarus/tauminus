@@ -1113,7 +1113,7 @@ fn parse_ignored(stdout: &[u8]) -> Vec<String> {
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
         .filter_map(|path| std::str::from_utf8(path).ok())
-        .map(str::to_owned)
+        .map(|path| path.strip_prefix("./").unwrap_or(path).to_owned())
         .collect()
 }
 
@@ -3618,9 +3618,32 @@ impl<'a> GitHost<'a> {
     /// The paths among `paths` that Git ignores, in its order. `check-ignore`
     /// exits 1 when none is ignored, which is an answer, not a failure.
     async fn ignored(&self, paths: &[String]) -> Result<Vec<String>, GitError> {
-        let mut args = vec!["check-ignore", "-z", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let out = check(self.runner.read(&args, MAX_STATUS_BYTES).await?, true)?;
+        // check-ignore rejects literal pathspec mode. Protect a leading colon
+        // from Git's pathspec parser with a repository-relative prefix.
+        let mut input = Vec::new();
+        for path in paths {
+            if path.starts_with(':') {
+                input.extend_from_slice(b"./");
+            }
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let mut request = self.runner.request(
+            &["check-ignore", "-z", "--stdin"],
+            MAX_STATUS_BYTES,
+            true,
+            false,
+        );
+        request
+            .env
+            .retain(|(key, _)| key != "GIT_LITERAL_PATHSPECS");
+        request
+            .env
+            .push(("GIT_LITERAL_PATHSPECS".into(), "0".into()));
+        let out = check(
+            self.runner.read_request(request.with_stdin(input)).await?,
+            true,
+        )?;
         Ok(parse_ignored(&out.stdout))
     }
 

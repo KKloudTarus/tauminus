@@ -3807,6 +3807,28 @@ mod cancellation_tests {
         assert_ne!(repo.git(&["diff", "--cached"]).await, b"");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_git_ignore_treats_pathspec_prefixes_as_filenames() {
+        use tauminus_app::GitChanges;
+        use tauminus_domain::ProjectId;
+
+        let repo = GitTestRepo::new("ignore-literal").await;
+        std::fs::write(repo.0.join(".gitignore"), ":hidden\ncache/\n").unwrap();
+        std::fs::write(repo.0.join(":hidden"), "file").unwrap();
+        std::fs::create_dir(repo.0.join("cache")).unwrap();
+        let git = GitChanges::new(Arc::new(LocalHost::new()));
+        let ignored = git
+            .ignored(
+                &ProjectId::home(),
+                &repo.scope(),
+                &[":hidden".into(), "cache".into(), "visible".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ignored, [":hidden", "cache"]);
+    }
+
     #[tokio::test]
     async fn round6_unstage_accepts_a_missing_unborn_index() {
         use tauminus_app::GitChanges;
