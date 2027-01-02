@@ -213,6 +213,10 @@ export class AgentsStore {
    */
   readonly backendRows = (): readonly AgentRowView[] => this.#rawRows;
 
+  row(key: AgentKeyView): AgentRowView | undefined {
+    return this.#rows.get(agentKeyId(key));
+  }
+
   /** The chrome listeners: the divider share and the collapsed flag. */
   readonly subscribeChrome = (listener: () => void): (() => void) => {
     this.#chromeListeners.add(listener);

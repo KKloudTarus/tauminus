@@ -26,6 +26,7 @@ import {
   AgentMark,
   AsksInput,
   Check,
+  Close,
   Layers,
   Server,
   Info,
@@ -202,6 +203,18 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
     ) => {
       if (accept && !accept()) return;
       const { agentActivity, savedWorkspaces } = shell;
+      const worker = shell.agentSessions?.row(key);
+      if (worker?.call) {
+        if (noneNewer()) {
+          savedWorkspaces.supersede();
+          agentActivity.opens(key, () =>
+            savedWorkspaces.showWorker(worker, shell.settings.workerTabs ? "tab" : "window"),
+          );
+          if (!shell.getState().workerWindow) dismiss(noneNewer);
+        }
+        agentActivity.lookedFor(key, true);
+        return;
+      }
       const saved = agentActivity.agentPane(key) ? "no" : savedWorkspaces.holdsAgent(key);
       if (saved !== "no") {
         const { restore, decline } = agentActivity.offerRestore(key);
@@ -407,9 +420,21 @@ const AgentRow = memo(function AgentRow({
               ? "Checking notification setting?"
               : "Notification setting unavailable",
         };
-  const entries = headless
-    ? [openItem, notifications, read]
-    : [openItem, notifications, read, info, "sep" as const, cancel];
+  const entries = [
+    openItem,
+    notifications,
+    read,
+    ...(headless ? [] : [info, "sep" as const, cancel]),
+    ...(row.call
+      ? [
+          {
+            label: "Close",
+            icon: <Close />,
+            run: () => shell.tabs.requestCloseWorker(row, session),
+          },
+        ]
+      : []),
+  ];
 
   const content = (
     <button

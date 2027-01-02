@@ -137,6 +137,14 @@ export const CATALOG: readonly Entry[] = [
     description: "Full path to the executable on this host.",
   },
   {
+    id: "agents.workerTabs",
+    group: "agents",
+    label: "Show worker tabs",
+    description:
+      "Give each worker a tab in the workspace. When off, workers stay in the Agents list and open in a window.",
+    keywords: "worker tabs window",
+  },
+  {
     id: "agents.sleepAfter",
     group: "agents",
     label: "Agent sleep",

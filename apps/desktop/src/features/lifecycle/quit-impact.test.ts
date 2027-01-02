@@ -51,6 +51,34 @@ const quit = (tabs: Tab[], retained: { tab: Tab; terminal: { spec: SessionSpec }
     transfers: [],
   });
 
+it("counts each worker session once across panes, cards, retained views and holders", () => {
+  const here = agentTab("a", null);
+  const result = computeQuitImpact({
+    tabs: [here, agentTab("b", null), agentTab("c", null)],
+    sessionOf: (id) => (id === "a-pane" ? "a" : id === "b-pane" ? "b" : "c"),
+    specOf: () => agent(null),
+    retained: [{ tab: here, terminal: { spec: agent(null), sessionId: "a" } }],
+    keptOf: (id) =>
+      id === "c-pane" ? { paneId: id, session: "c", title: "Codex", fullAccess: false } : undefined,
+    workers: [
+      { session: "a", headless: false, hasHeld: true },
+      { session: "b", headless: true, hasHeld: false },
+      { session: "c", headless: false, hasHeld: false },
+      { session: "d", headless: true, hasHeld: false },
+      { session: "e", headless: false, hasHeld: false },
+    ],
+    hosts: [],
+    activeForwards: 0,
+    transfers: [],
+  });
+  expect(result.kept).toHaveLength(1);
+  expect(result.keepsAgents).toBe(true);
+  expect(result.localTabs).toBe(1);
+  expect(result.workers).toBe(1);
+  expect(result.headless).toBe(2);
+  expect(result.undelivered).toBe(1);
+});
+
 it("counts no tab whose session may still run, since quitting stops nothing there", () => {
   const input = {
     tabs: [agentTab("a", null), agentTab("remote", "gpu")],
@@ -80,6 +108,7 @@ it("counts no tab whose session may still run, since quitting stops nothing ther
   };
   const beside = { ...input, tabs: [split], unknownOf: (paneId: string) => paneId === "a-pane" };
   expect(computeQuitImpact(beside).localTabs).toBe(1);
+  expect(computeQuitImpact({ ...input, tabs: [split], sessionOf: (id) => id }).localTabs).toBe(1);
 });
 
 it("counts a terminal on a host once, though its tab stands among the local ones", () => {

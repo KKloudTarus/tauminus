@@ -7,6 +7,7 @@ import { phoneLayout } from "@/app/phone-layout.ts";
 import { Button } from "@/design/Button.tsx";
 import { CheckCircle, Download, Offline, Refresh, WarningCircle } from "@/design/icons.tsx";
 import { type QuitImpact, unsavedText } from "@/features/lifecycle/quit-impact.ts";
+import { workerStopLines } from "@/features/lifecycle/quit-impact.ts";
 
 import type { UpdatesStore } from "./updates-store.ts";
 
@@ -26,6 +27,10 @@ interface AppUpdateSectionProps {
 
 const EMPTY_IMPACT: QuitImpact = {
   localTabs: 0,
+  workers: 0,
+  headless: 0,
+  undelivered: 0,
+  keepsAgents: false,
   kept: [],
   unsavedFiles: [],
   activeForwards: 0,
@@ -77,6 +82,9 @@ export function AppUpdateSection({
   const hasLocalImpact =
     impact.unsavedFiles.length > 0 ||
     impact.localTabs > 0 ||
+    impact.workers > 0 ||
+    impact.headless > 0 ||
+    impact.undelivered > 0 ||
     impact.kept.length > 0 ||
     impact.activeForwards > 0 ||
     impact.plainSshByHost.length > 0 ||
@@ -206,6 +214,9 @@ export function AppUpdateSection({
                     {impact.localTabs > 0 && (
                       <li>{plural(impact.localTabs, "local terminal and agent tab")} stop</li>
                     )}
+                    {workerStopLines(impact).map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
                     {impact.kept.length > 0 && (
                       <li>{plural(impact.kept.length, "terminal")} go on and come back</li>
                     )}

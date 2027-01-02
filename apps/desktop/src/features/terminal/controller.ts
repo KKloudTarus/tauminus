@@ -1783,6 +1783,7 @@ export class TerminalController {
 
   get #screenLocked(): boolean {
     return (
+      (this.#spec.kind === "plain-agent" && this.#spec.worker?.headless === true) ||
       (this.#screenGap && !this.#adding && !this.#unshown) ||
       this.#desktopControl?.local === false ||
       // What is typed for a new shell on this computer waits for it.
@@ -1820,6 +1821,10 @@ export class TerminalController {
   /** Bytes of this session's output the terminal has parsed. */
   get outputSeen(): number {
     return this.#parsedBytes;
+  }
+
+  get hasSessionOutput(): boolean {
+    return this.#receivedEnd > 0;
   }
 
   /** Raises {@link inputEpoch} and tells the backend. O(1). */
@@ -4650,6 +4655,13 @@ export class TerminalController {
     session: Pick<TerminalSession, "id" | "close">,
     preserveRecovery = false,
   ): Promise<void> {
+    // An output tab owns only its view, including when attach finishes late.
+    if (
+      this.#spec.kind === "plain-agent" &&
+      this.#spec.worker &&
+      (this.#preserveRecovery || this.#spec.worker.headless)
+    )
+      return Promise.resolve();
     const previous = this.#closingSessions.get(session.id);
     if (previous) return previous.attempt;
     let release!: () => void;
@@ -4968,7 +4980,10 @@ export class TerminalController {
                 this.#parsedBytes += at - this.#receivedEnd;
               this.#receivedEnd = at;
             }
+            const first = this.#receivedEnd === 0;
             this.#receivedEnd += data.byteLength;
+            if (first && this.#spec.kind === "plain-agent" && this.#spec.worker?.headless)
+              this.#notify();
             if (import.meta.env.VITE_TAUMINUS_BENCH === "1" && data.byteLength)
               this.benchmarkOutput?.received(data, messageIndex);
             this.#write(data);
@@ -5080,6 +5095,7 @@ export class TerminalController {
             hostId,
             hostLabel,
             ...(opened.agentKey ? { key: opened.agentKey } : {}),
+            ...(agent.worker && { worker: agent.worker }),
             ...(taskCheckout ? { taskCheckout } : {}),
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),

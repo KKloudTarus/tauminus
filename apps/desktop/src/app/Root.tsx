@@ -75,6 +75,7 @@ import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { NamedWorkspaceDialog } from "@/features/workspace/NamedWorkspaceDialog.tsx";
+import { WorkerDialog } from "@/features/agents/WorkerDialog.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { ShareStatus } from "@/features/workspace/ShareDialog.tsx";
 import { SendNotesDialog } from "@/features/inspector/SendNotesDialog.tsx";
@@ -209,6 +210,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     agentContext,
     quitDialogOpen,
     quitTransfers,
+    workerHolders,
     hostLinks,
     windowMaximized,
     deviceViewOpen,
@@ -583,7 +585,14 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     editor?.subscribe ?? noSubscribe,
     () => editor?.getSnapshot().docs,
   );
+  const watchingImpact = quitDialogOpen || shell.windowLifecycle.watchingImpact;
+  const workerRows = useSyncExternalStore(
+    watchingImpact ? (shell.agentSessions?.subscribe ?? noSubscribe) : noSubscribe,
+    () => (watchingImpact ? shell.agentSessions?.backendRows() : undefined),
+  );
   const shutdownImpact = computeQuitImpact({
+    workers: shell.windowLifecycle.workerImpact(workerRows, workerHolders),
+    sessionOf: (paneId) => workspace.terminal(paneId)?.keptSession,
     tabs,
     retained,
     specOf: (paneId) => workspace.terminal(paneId)?.spec,
@@ -1046,6 +1055,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
       {workspaceAction && (
         <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
       )}
+      <WorkerDialog shell={shell} />
       <TabDialogs shell={shell} />
       {agentContext?.upload && agentContext.targets[0] ? (
         <AgentUploadDialog

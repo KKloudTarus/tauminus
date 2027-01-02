@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionSpec } from "@/ipc/index.ts";
 
-import { closeImpact, isLive } from "./close-tab.ts";
+import { closeImpact, isLive, workerImpact } from "./close-tab.ts";
 
 const local: SessionSpec = { kind: "local", project: "home" };
 const mosh: SessionSpec = { kind: "mosh", hostId: "h", label: "web" };
@@ -22,6 +22,25 @@ const serial: SessionSpec = {
 };
 
 describe("closeImpact", () => {
+  it("distinguishes a worker card from its output tab and names the worktree", () => {
+    const spec: SessionSpec = {
+      kind: "plain-agent",
+      hostId: null,
+      hostLabel: "This computer",
+      label: "Codex",
+      worker: { headless: true, session: "a" },
+    };
+    expect(closeImpact([{ spec, live: true }]).ask).toBe(false);
+    expect(workerImpact({ headless: true, branch: "task/check" }, 1)).toEqual([
+      "This is a headless worker. Closing it ends the worker.",
+      "1 worker it opened keeps running.",
+      "Tauminus removes the worktree and branch task/check only if nothing changed.",
+    ]);
+    expect(workerImpact({ headless: false, branch: null }, 2)).toEqual([
+      "This is an agent in a local terminal. Closing it ends its process.",
+      "2 workers it opened keep running.",
+    ]);
+  });
   it("asks before ending a live local shell", () => {
     expect(closeImpact([{ spec: local, live: true }])).toEqual({
       ask: true,

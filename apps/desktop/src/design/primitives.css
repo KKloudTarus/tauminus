@@ -952,6 +952,10 @@
     --tm-dlg-w: 900px;
     height: min(720px, calc(100cqh - 40px));
   }
+  .tm-terminal-dialog .tm-dialog-body {
+    padding: 0;
+    overflow: hidden;
+  }
   .tm-form-dialog {
     --tm-dlg-w: 588px;
     --tm-validation-height: 36px;

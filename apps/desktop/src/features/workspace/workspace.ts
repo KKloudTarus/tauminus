@@ -894,6 +894,28 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     for (const [paneId, { terminal }] of this.#terminals) visit(terminal, paneId);
   }
 
+  /** A terminal for a window can later join a tab without a second attachment. */
+  openDetached(placement: Placement, spec: S, session: string): PaneId {
+    const id = this.#newPane(spec, undefined, session);
+    this.#retain(id, { ...placement, id: crypto.randomUUID(), root: pane(id), focused: id }, true);
+    this.#refreshRetained();
+    this.#update(this.#snapshot);
+    return id;
+  }
+
+  hidePane(id: PaneId): void {
+    const tab = this.#tabOf(id);
+    if (!tab) return;
+    this.#retain(id, tab, true);
+    this.#refreshRetained();
+    this.closePane(id);
+  }
+
+  releaseRetained(id: PaneId): void {
+    this.#releaseBackground(id);
+    this.#update(this.#snapshot);
+  }
+
   /** Unmounts the old layout. Retained processes keep their original placement and controller. */
   leaveLayout(keep: (terminal: T) => boolean): void {
     for (const [id, entry] of this.#terminals) {
@@ -902,40 +924,46 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         this.#disposePane(id, true);
         continue;
       }
-      this.#terminals.delete(id);
-      entry.unsubscribe();
-      const terminal = entry.terminal;
-      const unsubscribe = terminal.subscribe(() => {
-        const kind = terminal.getStatus().kind;
-        if (terminal.unreadRecovery) return;
-        if (
-          (kind === "exited" && !terminal.getStatus().lost) ||
-          (kind === "failed" && !terminal.mayStillRun)
-        ) {
-          this.#releaseBackground(id);
-          this.#update(this.#snapshot);
-        }
-      });
-      this.#background.set(id, {
-        paneId: id,
-        tab,
-        folder: tab.folder,
-        spec: entry.spec,
-        terminal,
-        unsubscribe,
-      });
+      this.#retain(id, tab);
     }
     this.#refreshRetained();
     this.#update({ tabs: [], activeTabId: undefined });
   }
 
+  #retain(id: PaneId, tab: Tab, inWindow = false): void {
+    const entry = this.#terminals.get(id)!;
+    this.#terminals.delete(id);
+    entry.unsubscribe();
+    const terminal = entry.terminal;
+    const unsubscribe = terminal.subscribe(() => {
+      const kind = terminal.getStatus().kind;
+      if (inWindow || terminal.unreadRecovery) return;
+      if (
+        (kind === "exited" && !terminal.getStatus().lost) ||
+        (kind === "failed" && !terminal.mayStillRun)
+      ) {
+        this.#releaseBackground(id);
+        this.#update(this.#snapshot);
+      }
+    });
+    this.#background.set(id, {
+      paneId: id,
+      tab,
+      folder: tab.folder,
+      spec: entry.spec,
+      terminal,
+      unsubscribe,
+    });
+  }
+
   /** Returns the running controller to a tab, where ordinary close and split actions work. */
-  returnRetained(paneId: PaneId): void {
+  returnRetained(paneId: PaneId, behind = false): void {
     const entry = this.#background.get(paneId);
     if (!entry) return;
     this.#resumePane(paneId);
     this.#add(entry.tab, pane(paneId), paneId, {
       name: entry.tab.name,
+      behind,
       ...(entry.folder !== undefined ? { folder: entry.folder } : {}),
     });
   }

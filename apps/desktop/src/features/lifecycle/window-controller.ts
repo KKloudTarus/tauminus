@@ -3,6 +3,7 @@
 
 import { layerOpen } from "@/design/focus.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import { cliName } from "@/features/agents/agents-list.ts";
 import type { LifecycleStatus } from "@/ipc/index.ts";
 import {
   effectiveCloseBehavior,
@@ -136,8 +137,21 @@ export class WindowLifecycle {
     const quitTransfers: QuitTransfersState = this.#app.files
       ? { kind: "loading" }
       : { kind: "ready", transfers: [] };
-    this.#app.setState({ ...this.#state, quitDialogOpen, quitTransfers });
+    this.#app.setState({ ...this.#state, quitDialogOpen, quitTransfers, workerHolders: undefined });
     this.#syncHostLinks();
+    const epoch = this.#quitDialogEpoch;
+    if (this.#app.agentSessions?.backendRows().some((row) => row.call)) {
+      void this.#app.tabs.sessionClient
+        .list?.()
+        .then((sessions) => {
+          if (epoch !== this.#quitDialogEpoch) return;
+          const workerHolders = new Set(
+            sessions.filter((item) => item.outlives && !item.end).map((item) => item.id),
+          );
+          this.#app.setState({ ...this.#state, workerHolders });
+        })
+        .catch((error: unknown) => this.#app.toast(messageOf(error), { kind: "error" }));
+    }
     const refresh = () => {
       void this.#app.forwards?.refresh();
       this.#refreshQuitTransfers();
@@ -277,6 +291,32 @@ export class WindowLifecycle {
     }
   }
 
+  workerImpact(rows = this.#app.agentSessions?.backendRows(), holders = this.#state.workerHolders) {
+    return (
+      rows?.flatMap((row) => {
+        const call = row.call;
+        if (!call) return [];
+        const session = call.session;
+        return [
+          {
+            session,
+            headless: call.headless,
+            hasHeld: call.hasHeld,
+            stopped: call.headless && call.state === "idle",
+            ...(holders?.has(session) && {
+              kept: {
+                paneId: session,
+                session,
+                title: cliName(row.cli),
+                fullAccess: row.launchMode === "yolo",
+              },
+            }),
+          },
+        ];
+      }) ?? []
+    );
+  }
+
   /** Whether nobody can say yet what runs for a pane. */
   unknownOf(paneId: string): boolean {
     const terminal = this.#app.workspace.terminal(paneId);
@@ -309,6 +349,8 @@ export class WindowLifecycle {
     }
     return computeQuitImpact({
       tabs: this.#app.workspace.getSnapshot().tabs,
+      workers: this.workerImpact(),
+      sessionOf: (paneId) => this.#app.workspace.terminal(paneId)?.keptSession,
       retained: this.#app.workspace.getRetainedTerminals(),
       specOf: (paneId) => this.#app.workspace.terminal(paneId)?.spec,
       unknownOf: (paneId) => this.unknownOf(paneId),

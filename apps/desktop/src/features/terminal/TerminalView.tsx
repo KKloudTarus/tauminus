@@ -85,6 +85,21 @@ export function TerminalView({
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
   const receive = useSyncExternalStore(controller.subscribe, controller.getZmodem);
   const remote = isRemote(controller.spec);
+  const worker = controller.spec.kind === "plain-agent" && controller.spec.worker;
+  const hasOutput = useSyncExternalStore(controller.subscribe, () => controller.hasSessionOutput);
+  const workerMessage =
+    worker &&
+    (status.kind === "starting"
+      ? "Opening…"
+      : status.kind === "failed"
+        ? `Could not open ${controller.defaultTitle}: ${status.message}`
+        : status.kind === "exited" && !worker.headless
+          ? "This agent's terminal is closed."
+          : status.kind === "exited" && status.lost
+            ? "Output is no longer available."
+            : worker.headless && !hasOutput
+              ? "No output yet."
+              : undefined);
 
   // Handle application zoom over the terminal before the webview can also
   // zoom. Scrolling elsewhere never waits on this non-passive listener.
@@ -182,7 +197,12 @@ export function TerminalView({
       )}
       <BlockLayer controller={controller} area={rootRef} />
       <FindBar controller={controller} />
-      {conversation && controller.resumeConversation && (
+      {workerMessage && (
+        <output className="pointer-events-none absolute top-2 left-3 bg-terminal text-sm text-muted">
+          {workerMessage}
+        </output>
+      )}
+      {!worker && conversation && controller.resumeConversation && (
         <button
           type="button"
           className="tm-btn tm-btn-primary mx-2 my-1 self-start"
@@ -191,7 +211,7 @@ export function TerminalView({
           Resume conversation
         </button>
       )}
-      {status.kind === "starting" && remote && !prompt && (
+      {!worker && status.kind === "starting" && remote && !prompt && (
         <output
           data-connecting
           data-block-obstacle
@@ -205,10 +225,10 @@ export function TerminalView({
       {(status.kind === "cached" || status.kind === "away") && (
         <CachedPane status={status} controller={controller} />
       )}
-      {status.kind === "exited" && controller.offersNewShell && (
+      {!worker && status.kind === "exited" && controller.offersNewShell && (
         <LostSession text="This session was lost." controller={controller} />
       )}
-      {status.kind === "exited" && !controller.offersNewShell && (
+      {!worker && status.kind === "exited" && !controller.offersNewShell && (
         <output className="block border-t border-line px-3 py-1.5 text-xs text-muted">
           {remote ? "Connection closed" : status.lost ? "This session was lost" : "Process exited"}
           {status.code === null ? "" : ` with code ${status.code}`}
@@ -227,7 +247,8 @@ export function TerminalView({
           </p>
         </div>
       )}
-      {status.kind === "failed" &&
+      {!worker &&
+        status.kind === "failed" &&
         !refusal &&
         (controller.mayStillRun && !status.projectFolder ? (
           <LostSession

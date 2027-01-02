@@ -170,7 +170,7 @@ export function createWorkspace(
           : {}),
         ...(spec ? { spec } : {}),
         ...(savedHostId(spec) ? { prod: app.hosts.prodMarkFor(savedHostId(spec) ?? "") } : {}),
-        ...(app.terminalTools.historyClient
+        ...(app.terminalTools.historyClient && !(spec?.kind === "plain-agent" && spec.worker)
           ? { beginRecord: () => app.terminalTools.recorderFor(paneId, spec) }
           : {}),
         ...(app.terminalTools.outputsClient
@@ -232,7 +232,12 @@ export function createWorkspace(
           : {}),
       });
       created = controller;
-      controller.setKeyHandler((event) => app.handleKey(event));
+      controller.setKeyHandler((event) => {
+        // Shortcuts in a terminal dialog must never reach the tab behind it.
+        if (event.target instanceof Element && event.target.closest(".tm-terminal-dialog"))
+          return false;
+        return app.handleKey(event);
+      });
       app.terminalInput.bindPane(paneId, controller);
       // A secret typed into a session that went away ends with it: the next
       // session starts at its own prompt.

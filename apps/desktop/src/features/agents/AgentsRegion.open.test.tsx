@@ -26,6 +26,7 @@ import { EditorStore } from "@/features/editor/editor-store.ts";
 import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import {
   type LiveSessionView,
@@ -660,6 +661,372 @@ describe("opening an Agents row", () => {
 
     const AGENT = "a".repeat(32);
     const SHELL = "b".repeat(32);
+
+    async function worker(headless = false) {
+      const write = vi.fn<TerminalSession["write"]>(async () => {});
+      const close = vi.fn<TerminalSession["close"]>(async () => {});
+      const end = vi.fn<NonNullable<SessionClient["end"]>>(async () => {});
+      let events!: SessionEvents;
+      const attach = vi.fn<NonNullable<SessionClient["attach"]>>(async (id, next) => {
+        events = next;
+        const size = { cols: 80, rows: 24 };
+        events.onGrid?.(size);
+        events.onScreenSnapshot?.(size, "", [], 0);
+        return { ...session(id), write, close };
+      });
+      const open = vi.fn<SessionClient["open"]>((...args) => fakeSessions.open(...args));
+      const made = await setup({ sessions: { open, attach, end } });
+      const { app, agents } = made;
+      agents.restore(key, "claude-code");
+      const call = {
+        session: AGENT,
+        openedBy: null,
+        headless,
+        state: "working" as const,
+        firstLine: headless ? "Check results" : null,
+        branch: "task/check",
+        startedMs: 1,
+        stoppedMs: null,
+        hasHeld: false,
+        error: null,
+      };
+      agents.report(key, { call, activity: "working" });
+      await show(app);
+      const row = rowButton(headless ? /^Check results/u : /^Claude Code/u);
+      await expect.element(row).toBeVisible();
+      open.mockClear();
+      return { ...made, row, call, attach, open, close, end, write, events: () => events };
+    }
+
+    it.each([true, false])(
+      "closes only the idle worker through its row menu, headless %s",
+      async (headless) => {
+        const { app, agents, call, attach, end } = await worker(headless);
+        agents.report(key, { call: { ...call, state: "idle" }, activity: "idle" });
+        const name = headless ? "Check results" : "Claude Code";
+        await page.getByRole("button", { name: "Actions for " + name }).click();
+        const menu = page.getByRole("menu");
+        await waitFor(() => expect(menu.getByText("Close", { exact: true }).query()).toBeTruthy());
+        await menu.getByText("Close", { exact: true }).click();
+        const dialog = page.getByRole("dialog", { name: `Close ${name}?` });
+        await expect
+          .element(
+            dialog.getByText(
+              headless
+                ? "This is a headless worker. Closing it ends the worker."
+                : "This is an agent in a local terminal. Closing it ends its process.",
+            ),
+          )
+          .toBeVisible();
+        expect(end).not.toHaveBeenCalled();
+        await dialog.getByRole("button", { name: "End worker" }).click();
+        expect(end.mock.calls).toEqual([[AGENT]]);
+        expect(attach).not.toHaveBeenCalled();
+        expect(app.agentSessions?.backendRows()).toHaveLength(1);
+      },
+    );
+
+    it("keeps unclaimed worker output out of workspace restore", async () => {
+      fakeAgents.restore(key, "claude-code");
+      fakeAgents.report(key, {
+        call: {
+          session: AGENT,
+          openedBy: null,
+          headless: true,
+          state: "idle",
+          firstLine: "Check results",
+          branch: null,
+          startedMs: 1,
+          stoppedMs: 2,
+          hasHeld: false,
+          error: null,
+        },
+      });
+      const attach = vi.fn<NonNullable<SessionClient["attach"]>>(async (id) => session(id));
+      const end = vi.fn<NonNullable<SessionClient["end"]>>(async () => {});
+      const live: LiveSessionView = {
+        id: AGENT,
+        kind: "local",
+        hostId: null,
+        outlives: false,
+        runsAgent: true,
+        agent: { key, cli: "claude-code", project: null, conversation: null },
+        end: null,
+        seen: false,
+      };
+      const { app } = await setup({
+        sessions: {
+          open: (...args) => fakeSessions.open(...args),
+          attach,
+          end,
+          list: async () => [live],
+        },
+      });
+      expect(attach).not.toHaveBeenCalled();
+      expect(app.agentActivity.agentPane(key)).toBeUndefined();
+      expect(end).not.toHaveBeenCalled();
+    });
+
+    it("counts a hidden worker with a holder once and reports held messages on quit", async () => {
+      const { app, agents, call, row } = await worker();
+      agents.report(key, { call: { ...call, hasHeld: true } });
+      app.tabs.sessionClient.list = async () => [
+        {
+          id: AGENT,
+          kind: "local",
+          hostId: null,
+          outlives: true,
+          runsAgent: true,
+          agent: { key, cli: "claude-code", project: null, conversation: null },
+          end: null,
+          seen: false,
+        },
+      ];
+      await row.click();
+      await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+      app.windowLifecycle.openQuitDialog();
+      const quit = page.getByRole("dialog", { name: "Quit tauminus?" });
+      await waitFor(() =>
+        expect(
+          quit.getByText("Agents cannot message each other until you open tauminus again.").query(),
+        ).toBeTruthy(),
+      );
+      await expect.element(quit.getByText("1 message not delivered yet")).toBeVisible();
+      expect(app.windowLifecycle.quitImpact().kept.map((item) => item.session)).toEqual([AGENT]);
+      expect(app.windowLifecycle.quitImpact().workers).toBe(0);
+    });
+
+    it("distinguishes idle worker output from a running follow-up when quitting", async () => {
+      const { app, agents, call, row, events } = await worker(true);
+      await row.click();
+      events().onExit(0);
+      agents.report(key, { call: { ...call, state: "idle", stoppedMs: 2 } });
+      await page.getByRole("dialog").getByRole("button", { name: "Open in tab" }).click();
+      const old = app.workspace.activeTab!;
+      const stopped = app.windowLifecycle.quitImpact();
+      expect(stopped.headless).toBe(0);
+      expect(stopped.localTabs).toBe(1);
+      agents.report(key, { call: { ...call, session: SHELL } });
+      expect(app.windowLifecycle.quitImpact().headless).toBe(1);
+      expect(app.windowLifecycle.quitImpact().localTabs).toBe(1);
+      await row.click();
+      await expect.element(page.getByRole("dialog", { name: "Check results" })).toBeVisible();
+      expect(app.workspace.tab(old.id)).toBeDefined();
+    });
+
+    it("toggles worker tabs without moving the selected pane, draft or focus", async () => {
+      const { app, agents, row, attach, close, end, open, call } = await worker();
+      const settings = fakeSettings();
+      const selected = app.workspace.activeTab;
+      expect(app.settings.workerTabs).toBe(false);
+      const draft = document.createElement("input");
+      document.body.append(draft);
+      onTestFinished(() => draft.remove());
+      draft.value = "draft";
+      draft.focus();
+      app.settings.take(await settings.set("agents.workerTabs", true));
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      const other = agents.openPlain({ ...startRequest, cli: "codex" });
+      agents.report(other, { call: { ...call, headless: true, session: SHELL } });
+      expect(app.workspace.getSnapshot().tabs).toHaveLength(2);
+      expect(app.workspace.activeTab?.id).toBe(selected?.id);
+      expect(draft).toHaveFocus();
+      expect(draft.value).toBe("draft");
+      await row.click();
+      expect(app.workspace.activeTab?.kind).toBe("agent");
+      app.settings.take(await settings.set("agents.workerTabs", false));
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeUndefined());
+      await row.click();
+      await expect.element(page.getByRole("dialog", { name: "Claude Code" })).toBeVisible();
+      expect(attach.mock.calls.map(([id]) => id)).toEqual([AGENT]);
+      expect(close).not.toHaveBeenCalled();
+      expect(end).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it("opens headless worker output after nonzero exit and follows the next session", async () => {
+      const { app, agents, row, events, call, attach, open, close, end } = await worker(true);
+      await row.click();
+      const dialog = page.getByRole("dialog", { name: "Check results" });
+      await expect.element(dialog.getByText("Read-only output")).toBeVisible();
+      await waitFor(() => expect(dialog.getByText("No output yet.").query()).toBeTruthy());
+      events().onOutput(new TextEncoder().encode("output"));
+      events().onExit(2);
+      agents.report(key, {
+        call: { ...call, state: "idle" },
+        activity: "idle",
+        result: "completed",
+        unseen: true,
+      });
+      await waitFor(() => expect(dialog.getByText("No output yet.").query()).toBeNull());
+      await waitFor(() => expect(agents.seenCalls).toContainEqual(key));
+      await dialog.getByRole("button", { name: "Open in tab" }).click();
+      const tab = app.workspace.activeTab!;
+      const controller = app.workspace.terminal(tab.focused)!;
+      expect(controller.getStatus()).toMatchObject({ kind: "exited", code: 2 });
+      expect(controller.inputLocked).toBe(true);
+      expect(
+        JSON.stringify(
+          workspaceSpecOf(app.workspace.getSnapshot(), (id) => app.workspace.specOf(id)),
+        ),
+      ).not.toContain("Check results");
+      expect(
+        workspaceSpecOf(app.workspace.getSnapshot(), (id) => app.workspace.specOf(id)).tabs.some(
+          (item) => item.id === tab.id,
+        ),
+      ).toBe(false);
+      app.tabs.requestCloseTab(tab.id);
+      expect(app.getState().closing).toBeUndefined();
+      expect(app.workspace.tab(tab.id)).toBeUndefined();
+      agents.report(key, { call: { ...call, session: SHELL }, activity: "working" });
+      await row.click();
+      await waitFor(() => expect(attach.mock.calls.map(([id]) => id)).toEqual([AGENT, SHELL]));
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      await expect.element(row).toHaveFocus();
+      expect(open).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+      expect(end).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
+      "shows loss of worker session without restarting, headless %s",
+      async (headless) => {
+        const { row, attach, open } = await worker(headless);
+        attach.mockRejectedValueOnce(
+          new SessionCommandError({ code: "not_found", message: "Gone" }),
+        );
+        await row.click();
+        await waitFor(() =>
+          expect(
+            page
+              .getByText(
+                headless ? "Output is no longer available." : "This agent's terminal is closed.",
+              )
+              .query(),
+          ).toBeTruthy(),
+        );
+        expect(open).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps shortcuts in the worker window away from the selected tab and closes from its header", async () => {
+      const { app, row, close, end } = await worker();
+      await row.click();
+      const dialog = page.getByRole("dialog", { name: "Claude Code" });
+      await expect.element(dialog).toBeVisible();
+      const keys = vi.spyOn(app, "handleKey");
+      await userEvent.keyboard("{Control>}{Shift>}v{/Shift}{/Control}");
+      expect(keys.mock.calls.some(([event]) => event.key.toLowerCase() === "v")).toBe(false);
+      await userEvent.keyboard("{F6}{Escape}");
+      await expect.element(row).toHaveFocus();
+      expect(dialog.query()).toBeNull();
+      await row.click();
+      await expect.element(dialog).toBeVisible();
+      dialog
+        .element()
+        .parentElement!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await expect.element(row).toHaveFocus();
+      expect(close).not.toHaveBeenCalled();
+      expect(end).not.toHaveBeenCalled();
+    });
+
+    it("closes one interactive worker in a split without ending its neighbor", async () => {
+      const { app, row, close, end } = await worker();
+      await row.click();
+      await page.getByRole("button", { name: "Open in tab" }).click();
+      const pane = app.workspace.activeTab!.focused;
+      const neighbor = shellBeside(app);
+      await page.getByRole("button", { name: /Actions for Claude Code/u }).click();
+      await page.getByRole("menu").getByText("Close", { exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      await expect
+        .element(
+          dialog.getByText(
+            "Tauminus removes the worktree and branch task/check only if nothing changed.",
+          ),
+        )
+        .toBeVisible();
+      await dialog.getByRole("button", { name: "End process" }).click();
+      expect(app.workspace.terminal(pane)).toBeUndefined();
+      expect(app.workspace.terminal(neighbor)).toBeDefined();
+      expect(close).toHaveBeenCalledOnce();
+      expect(end).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("routes the worker paste shortcut, headless %s", async (headless) => {
+      const { app, row } = await worker(headless);
+      const paste = vi.spyOn(app.terminalTools, "pasteClipboard").mockImplementation(() => {});
+      await row.click();
+      await expect.element(page.getByRole("dialog")).toBeVisible();
+      await userEvent.keyboard("{Control>}{Shift>}v{/Shift}{/Control}");
+      const target = app.workspace.getRetainedTerminals()[0]!.terminal;
+      expect(paste.mock.calls).toEqual(headless ? [] : [[target]]);
+    });
+
+    it("shows a worker attach failure at the point of action without starting a process", async () => {
+      const { row, attach, open } = await worker();
+      attach.mockRejectedValueOnce(new Error("connection refused"));
+      await row.click();
+      await expect
+        .element(page.getByText("Could not open Claude Code: connection refused"))
+        .toBeVisible();
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it("uses Back and the full viewport for a compact worker window", async () => {
+      const { row, close, end } = await worker();
+      await row.click();
+      const dialog = page.getByRole("dialog", { name: "Claude Code" });
+      await expect.element(dialog).toBeVisible();
+      onTestFinished(async () => {
+        await page.viewport(1280, 900);
+      });
+      await page.viewport(390, 700);
+      const back = dialog.getByRole("button", { name: "Back", exact: true });
+      await waitFor(() => expect(back.query()).toBeTruthy());
+      await Promise.all(
+        dialog
+          .element()
+          .getAnimations()
+          .map((animation) => animation.finished),
+      );
+      expect(dialog.element().getBoundingClientRect().width).toBe(window.innerWidth);
+      expect(dialog.element().getBoundingClientRect().height).toBe(window.innerHeight);
+      await back.click();
+      expect(close).not.toHaveBeenCalled();
+      expect(end).not.toHaveBeenCalled();
+    });
+
+    it("opens the existing worker in one window, sends Escape and moves focus with F6", async () => {
+      const { app, row, attach, open, close, end, write, lifecycle } = await worker();
+      const before = app.workspace.activeTab;
+      await row.click();
+      const dialog = page.getByRole("dialog", { name: "Claude Code" });
+      await expect.element(dialog).toBeVisible();
+      await expect.element(dialog.getByText(/task\/check/u)).toBeVisible();
+      await waitFor(() => expect(document.activeElement?.tagName).toBe("TEXTAREA"));
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(write).toHaveBeenCalledWith("\u001b"));
+      await userEvent.keyboard("{F6}");
+      const move = dialog.getByRole("button", { name: "Open in tab" });
+      await expect.element(move).toHaveFocus();
+      await userEvent.keyboard("{F6}");
+      await waitFor(() => expect(document.activeElement?.tagName).toBe("TEXTAREA"));
+      await userEvent.keyboard("{Control>}{Shift>}w{/Shift}{/Control}");
+      await expect.element(row).toHaveFocus();
+      expect(dialog.query()).toBeNull();
+      expect(app.workspace.activeTab).toBe(before);
+      lifecycle.openAgentNotice(key);
+      await expect.element(dialog).toBeVisible();
+      await move.click();
+      await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      expect(dialog.query()).toBeNull();
+      expect(app.workspace.terminal(app.workspace.activeTab!.focused)?.keptSession).toBe(AGENT);
+      expect(attach.mock.calls.map(([id]) => id)).toEqual([AGENT]);
+      expect(open).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+      expect(end).not.toHaveBeenCalled();
+    });
 
     /** What was typed in the agent's terminal since `recordAgent`. */
     const written: string[] = [];

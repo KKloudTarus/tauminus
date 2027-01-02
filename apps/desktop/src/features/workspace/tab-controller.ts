@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
+import { messageOf } from "@/features/hosts/hosts-store.ts";
 import type { TaskWorktreeView } from "@/ipc/projects.ts";
 import type {
   AgentStartView,
@@ -15,6 +17,7 @@ import {
   type ClosingPane,
   type CloseImpact,
   closeImpact,
+  workerImpact,
   isLive,
 } from "@/features/workspace/close-tab.ts";
 import {
@@ -312,6 +315,61 @@ export class TabController {
     return where ? `${host}: ${where}` : host;
   }
 
+  #children(key: AgentRowView["key"] | undefined, session?: string): number {
+    return (
+      this.#app.agentSessions?.backendRows().filter((row) => {
+        const opener = row.call?.openedBy;
+        return typeof opener === "string"
+          ? opener === session
+          : opener && key && agentKeyId(opener) === agentKeyId(key);
+      }).length ?? 0
+    );
+  }
+
+  requestCloseWorker(row: AgentRowView, name: string): void {
+    const call = row.call;
+    if (!call) return;
+    const held = this.#app.agentActivity.agentPane(row.key);
+    if (held && !call.headless) {
+      if (held.tab.root.kind === "pane") this.requestCloseTab(held.tab.id);
+      else
+        this.#app.setState({
+          ...this.#state,
+          closing: {
+            tabId: held.tab.id,
+            paneId: held.pane,
+            impact: closeImpact([this.closingPane(held.pane)], "pane"),
+          },
+        });
+      return;
+    }
+    this.#app.setState({
+      ...this.#state,
+      closingWorker: {
+        session: call.session,
+        name,
+        lines: workerImpact(call, this.#children(row.key, call.session)),
+      },
+    });
+  }
+
+  answerCloseWorker(choice: CloseChoice): void {
+    const closing = this.#state.closingWorker;
+    this.#app.setState({ ...this.#state, closingWorker: undefined });
+    if (!closing || choice !== "close") return;
+    if (
+      !this.#app.agentSessions?.backendRows().some((row) => row.call?.session === closing.session)
+    )
+      return;
+    if (!this.sessionClient.end) {
+      this.#app.toast("Closing this worker is unavailable.", { kind: "error" });
+      return;
+    }
+    void this.sessionClient
+      .end(closing.session)
+      .catch((error: unknown) => this.#app.toast(messageOf(error), { kind: "error" }));
+  }
+
   /**
    * Closes a tab, first asking when that ends what runs in it.
    * A tab whose sessions all ended or never opened closes at once. O(p).
@@ -425,8 +483,13 @@ export class TabController {
   closingPane(paneId: PaneId): ClosingPane {
     const terminal = this.#app.workspace.terminal(paneId);
     const status = terminal?.getStatus();
+    const spec = terminal?.spec;
+    const key = spec?.kind === "plain-agent" ? spec.key : undefined;
+    const row = key && this.#app.agentSessions?.row(key);
     return {
-      spec: terminal?.spec,
+      spec,
+      branch: row?.call?.branch ?? null,
+      workers: this.#children(key, terminal?.keptSession),
       live: isLive(status?.kind),
       running: terminal?.sessionId !== undefined,
       seeking: terminal?.seeking === true,

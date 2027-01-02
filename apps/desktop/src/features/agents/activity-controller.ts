@@ -240,6 +240,7 @@ export class AgentActivityController {
     const click = this.#clickFor(key);
     if (!click) return;
     if (found) {
+      if (this.#state.workerWindow) return this.#endClick();
       const { activeTab } = this.#app.workspace;
       // The keyboard may have moved by itself since, as when the page starts.
       const inFront = activeTab && this.agentPane(key)?.tab.id === activeTab.id;
@@ -551,9 +552,18 @@ export class AgentActivityController {
    */
   agentPane(key: AgentKeyView): { tab: Tab; pane: PaneId } | undefined {
     const id = agentKeyId(key);
+    const call = this.#app.agentSessions?.row(key)?.call;
     for (const tab of this.#app.workspace.getSnapshot().tabs) {
       for (const pane of paneIds(tab.root)) {
-        const spec = this.#app.workspace.terminal(pane)?.spec;
+        const terminal = this.#app.workspace.terminal(pane);
+        const spec = terminal?.spec;
+        if (
+          call &&
+          spec?.kind === "plain-agent" &&
+          spec.worker?.session !== call.session &&
+          terminal?.keptSession !== call.session
+        )
+          continue;
         if (spec?.kind === "plain-agent" && spec.key && agentKeyId(spec.key) === id)
           return { tab, pane };
       }
@@ -588,10 +598,27 @@ export class AgentActivityController {
 
   /** The live agent `pane` runs, else the run found in its running terminal. */
   #agentIn(pane: PaneId): OnShow | undefined {
+    const terminal = this.#app.workspace.terminal(pane);
+    if (terminal?.spec.kind === "plain-agent" && terminal.spec.worker)
+      return this.#shownWorker(terminal);
     const key = this.#livePlainAgentKey(pane);
     if (key) return { key };
     const run = this.#app.observedRuns.getSnapshot().byPane.get(pane);
     return run?.live ? { run } : undefined;
+  }
+
+  #shownWorker(terminal: TerminalController): OnShow | undefined {
+    if (
+      terminal.status.kind !== "running" &&
+      !(terminal.status.kind === "exited" && !terminal.status.lost)
+    )
+      return undefined;
+    const session =
+      terminal.spec.kind === "plain-agent" ? terminal.spec.worker?.session : undefined;
+    const row = this.#app.agentSessions
+      ?.backendRows()
+      .find((r) => r.call && r.call.session === session);
+    return row && { key: row.key };
   }
 
   #markShownSeen(shown: OnShow): void {
@@ -663,10 +690,11 @@ export class AgentActivityController {
      * while it is shown, so a status or attach change on a pane runs `check`.
      * Releases the ones no longer shown and adds the new ones.
      */
-    const followTerminals = () => {
+    const followTerminals = (worker: TerminalController | undefined) => {
       const tab = this.#app.workspace.activeTab;
       const wanted = new Set<TerminalController>();
-      if (tab) {
+      if (worker) wanted.add(worker);
+      else if (tab) {
         for (const pane of paneIds(tab.root)) {
           const terminal = this.#app.workspace.terminal(pane);
           if (terminal) wanted.add(terminal);
@@ -688,16 +716,24 @@ export class AgentActivityController {
       if (checking) return;
       checking = true;
       try {
-        followTerminals();
+        const worker = this.#app.workspace
+          .getRetainedTerminals()
+          .find((item) => item.paneId === this.#state.workerWindow);
+        followTerminals(worker?.terminal);
         const visible =
-          this.#phoneTerminalVisible &&
-          !this.#app.workAreaCovered() &&
-          !this.#app.start.getSnapshot().open &&
+          (worker ||
+            (this.#phoneTerminalVisible &&
+              !this.#app.workAreaCovered() &&
+              !this.#app.start.getSnapshot().open)) &&
           !(typeof document !== "undefined" && document.hidden);
-        const focused = visible ? onShow(true) : undefined;
+        const focused = visible
+          ? worker
+            ? this.#shownWorker(worker.terminal)
+            : onShow(true)
+          : undefined;
         const selected = focused && "key" in focused ? focused.key : undefined;
         // Without an agent of its own, the session: a run found in it is on show.
-        const tab = visible && !selected ? this.#app.workspace.activeTab : undefined;
+        const tab = visible && !worker && !selected ? this.#app.workspace.activeTab : undefined;
         const session = tab && this.#app.workspace.terminal(tab.focused)?.sessionId;
         const selectedId = selected ? agentKeyId(selected) : session;
         if (selectedId !== noticePane) {
@@ -713,7 +749,7 @@ export class AgentActivityController {
             );
         }
         const looking = visible && (typeof document === "undefined" || document.hasFocus());
-        const shown = looking ? (focused ?? onShow()) : undefined;
+        const shown = looking ? (focused ?? (worker ? undefined : onShow())) : undefined;
         const text = shown && showId(shown);
         // A different session became the shown one: retry blocked results, and
         // drop the memory-only unread override for the session now shown.
@@ -766,9 +802,47 @@ export class AgentActivityController {
     check();
   }
 
+  #stopWorkerTabs: (() => void) | undefined;
+
   watchSessions(): void {
+    const { settings, workspace, agentSessions, savedWorkspaces } = this.#app;
+    let tabs = settings.workerTabs;
+    let sessions = new Set<string>();
+    const sync = () => {
+      if (!agentSessions) return;
+      const rows = agentSessions.backendRows();
+      const active = new Set(rows.flatMap((row) => (row.call ? [row.call.session] : [])));
+      const enabled = settings.workerTabs;
+      if (tabs && !enabled) {
+        workspace.forEachTerminal((terminal, pane) => {
+          const spec = terminal.spec;
+          if (spec.kind === "plain-agent" && spec.worker) workspace.hidePane(pane);
+        });
+      }
+      for (const { paneId, terminal } of workspace.getRetainedTerminals()) {
+        const spec = terminal.spec;
+        if (spec.kind !== "plain-agent" || !spec.worker || active.has(spec.worker.session))
+          continue;
+        if (paneId === this.#state.workerWindow)
+          this.#app.setState({ ...this.#state, workerWindow: undefined });
+        workspace.releaseRetained(paneId);
+      }
+      const previous = sessions;
+      sessions = active;
+      const enableAll = !tabs && enabled;
+      tabs = enabled;
+      if (enabled) {
+        for (const row of rows) {
+          if (row.call && !row.call.headless && (enableAll || !previous.has(row.call.session)))
+            savedWorkspaces.showWorker(row, "behind");
+        }
+      }
+    };
+    this.#stopWorkerTabs = settings.subscribeApp(sync);
+    sync();
     this.#startSeenWatch();
     this.#stopConversations = this.#app.agentSessions?.subscribe(() => {
+      sync();
       this.#app.workspace.forEachTerminal((terminal, pane) =>
         rememberPaneConversation(this.#app, pane, terminal),
       );
@@ -777,6 +851,7 @@ export class AgentActivityController {
 
   dispose(): void {
     this.#cancelObserved?.();
+    this.#stopWorkerTabs?.();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
     // The next page needs it again.

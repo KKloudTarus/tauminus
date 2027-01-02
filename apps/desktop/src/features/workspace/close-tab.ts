@@ -21,6 +21,8 @@ export interface ClosingPane {
   readonly kept?: boolean;
   /** Its host is out of reach: a kept process ends once that is back. */
   readonly away?: boolean;
+  readonly workers?: number;
+  readonly branch?: string | null;
 }
 
 /** What the question closes: a whole tab, or one pane of it. */
@@ -54,6 +56,31 @@ export interface CloseImpact {
   readonly lines: readonly string[];
 }
 
+function consequences(workers: number, branch?: string | null): string[] {
+  const lines = [];
+  if (workers)
+    lines.push(
+      workers === 1
+        ? "1 worker it opened keeps running."
+        : `${workers} workers it opened keep running.`,
+    );
+  if (branch)
+    lines.push(`Tauminus removes the worktree and branch ${branch} only if nothing changed.`);
+  return lines;
+}
+
+export function workerImpact(
+  call: { headless: boolean; branch: string | null },
+  workers: number,
+): string[] {
+  return [
+    call.headless
+      ? "This is a headless worker. Closing it ends the worker."
+      : "This is an agent in a local terminal. Closing it ends its process.",
+    ...consequences(workers, call.branch),
+  ];
+}
+
 interface PaneEffect {
   readonly line: string;
   readonly ends: boolean;
@@ -65,6 +92,7 @@ const UNVERIFIED = "Closing ends the connection; the remote process is unverifie
 
 /** What closing does to one live pane, and whether its process ends. O(1). */
 function effectOf(pane: ClosingPane, what: Closing): PaneEffect | undefined {
+  if (pane.spec?.kind === "plain-agent" && pane.spec.worker?.headless) return undefined;
   if (pane.cached) {
     return { line: `Closing this ${what} discards its cached terminal screen.`, ends: false };
   }
@@ -141,6 +169,7 @@ export function closeImpact(panes: readonly ClosingPane[], what: Closing = "tab"
     session ||= effect.endsSession === true;
     port ||= effect.closesPort === true;
     lines.add(effect.line);
+    for (const line of consequences(pane.workers ?? 0, pane.branch)) lines.add(line);
   }
   return {
     ask: lines.size > 0,
