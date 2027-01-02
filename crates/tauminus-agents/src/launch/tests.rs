@@ -78,6 +78,24 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
         (Codex, &["-a", "never"], "-a"),
         (Codex, &["-s", "danger-full-access"], "-s"),
         (Codex, &["--yolo"], "--yolo"),
+        (Codex, &["--approve-for-me"], "--approve-for-me"),
+        (Codex, &["--not-so-yolo"], "--not-so-yolo"),
+        (Codex, &["-c", "approvals_reviewer=auto_review"], "-c"),
+        (
+            Codex,
+            &["-cdefault_permissions=':danger-full-access'"],
+            "-c",
+        ),
+        (Codex, &["--config", "permissions.foo=private"], "--config"),
+        (Codex, &["--last"], "--last"),
+        (Codex, &["--ephemeral"], "--ephemeral"),
+        (Codex, &["--cd=private"], "--cd"),
+        (Codex, &["-Cprivate"], "-C"),
+        (Codex, &["--worktree"], "--worktree"),
+        (Codex, &["--add-dir=private"], "--add-dir"),
+        (Codex, &["--trust"], "--trust"),
+        (Codex, &["--ignore-rules"], "--ignore-rules"),
+        (Codex, &["--ignore-user-config"], "--ignore-user-config"),
         (Codex, &["-c", "hooks.state=private"], "-c"),
         (Codex, &["--config=approval_policy=never"], "--config"),
         (ClaudeCode, &["--resume=private"], "--resume"),
@@ -86,6 +104,26 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
         (ClaudeCode, &["-c"], "-c"),
         (ClaudeCode, &["--print"], "--print"),
         (ClaudeCode, &["-p"], "-p"),
+        (ClaudeCode, &["--fork-session"], "--fork-session"),
+        (
+            ClaudeCode,
+            &["--no-session-persistence"],
+            "--no-session-persistence",
+        ),
+        (ClaudeCode, &["--worktree=private"], "--worktree"),
+        (ClaudeCode, &["-w"], "-w"),
+        (ClaudeCode, &["--from-pr=1"], "--from-pr"),
+        (ClaudeCode, &["--add-dir=private"], "--add-dir"),
+        (
+            ClaudeCode,
+            &["--permission-prompt-tool=private"],
+            "--permission-prompt-tool",
+        ),
+        (
+            ClaudeCode,
+            &["--permission-prompts=none"],
+            "--permission-prompts",
+        ),
     ] {
         for (saved, caller) in [(words, &[][..]), (&[][..], words)] {
             assert_eq!(
@@ -98,6 +136,7 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
             );
         }
     }
+    assert!(worker_args(Codex, &["-c"], &["model=o3"]).await.is_ok());
     assert_eq!(
         worker_args(Codex, &["-c"], &["hooks.Stop=private"])
             .await

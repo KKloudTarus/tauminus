@@ -456,11 +456,50 @@ fn flags(cli: AgentCli) -> Flags {
     }
 }
 
+/// Workers keep the adapter's conversation, working directory and permission policy.
+fn worker_flags(cli: AgentCli) -> Flags {
+    match cli {
+        AgentCli::ClaudeCode => Flags {
+            long: &[
+                "--print",
+                "--resume",
+                "--continue",
+                "--fork-session",
+                "--no-session-persistence",
+                "--from-pr",
+                "--worktree",
+                "--add-dir",
+                "--permission-prompt-tool",
+                "--permission-prompts",
+            ],
+            short: &['p', 'r', 'c', 'w'],
+            ..NONE
+        },
+        AgentCli::Codex => Flags {
+            long: &[
+                "--approve-for-me",
+                "--not-so-yolo",
+                "--trust",
+                "--ignore-rules",
+                "--ignore-user-config",
+                "--last",
+                "--ephemeral",
+                "--cd",
+                "--worktree",
+                "--add-dir",
+            ],
+            short: &['C'],
+            config: &["approvals_reviewer", "default_permissions", "permissions"],
+            ..NONE
+        },
+        AgentCli::GeminiCli | AgentCli::OpenCode | AgentCli::Custom => NONE,
+    }
+}
+
 /// The first reserved flag among the arguments, as the user wrote it.
 fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
     let flags = flags(cli);
-    // The worker adapter owns Claude's turn and conversation selection.
-    let claude_worker = worker && cli == AgentCli::ClaudeCode;
+    let extra = if worker { worker_flags(cli) } else { NONE };
     let mut words = args.iter();
     while let Some(word) = words.next() {
         if word == "--" {
@@ -472,23 +511,19 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                 None => (long, None),
             };
             let name = format!("--{name}");
-            if flags.long.contains(&name.as_str())
-                || (claude_worker && matches!(name.as_str(), "--print" | "--resume" | "--continue"))
-            {
+            if flags.long.contains(&name.as_str()) || extra.long.contains(&name.as_str()) {
                 return Some(name);
             }
             if name == "--config" && !flags.config.is_empty() {
                 let value = value.or_else(|| words.clone().next().map(String::as_str));
-                if config_reserved(&flags, value) {
+                if config_reserved(&flags, &extra, value) {
                     // The name only: the value can hold a secret.
                     return Some(name);
                 }
             }
         } else if let Some(cluster) = word.strip_prefix('-') {
             for (at, letter) in cluster.char_indices() {
-                if flags.short.contains(&letter)
-                    || (claude_worker && matches!(letter, 'p' | 'r' | 'c'))
-                {
+                if flags.short.contains(&letter) || extra.short.contains(&letter) {
                     return Some(format!("-{letter}"));
                 }
                 if letter == 'c' && !flags.config.is_empty() {
@@ -498,7 +533,7 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                     } else {
                         Some(rest.strip_prefix('=').unwrap_or(rest))
                     };
-                    if config_reserved(&flags, value) {
+                    if config_reserved(&flags, &extra, value) {
                         return Some("-c".to_owned());
                     }
                 }
@@ -513,7 +548,7 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
 
 /// Whether a `key=value` override sets a reserved key. A missing value
 /// is left to the CLI, which refuses it.
-fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
+fn config_reserved(flags: &Flags, extra: &Flags, value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let key = value.split_once('=').map_or(value, |(key, _)| key);
         // TOML lets a key be quoted or spaced around its dots.
@@ -521,7 +556,11 @@ fn config_reserved(flags: &Flags, value: Option<&str>) -> bool {
             .chars()
             .filter(|c| !matches!(c, '"' | '\'') && !c.is_whitespace())
             .collect();
-        flags.config.iter().any(|prefix| key.starts_with(*prefix))
+        flags
+            .config
+            .iter()
+            .chain(extra.config)
+            .any(|prefix| key.starts_with(*prefix))
     })
 }
 
