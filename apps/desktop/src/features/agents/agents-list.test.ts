@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { AGENT_PRODUCTS } from "@/ipc/agent-products-fixture.ts";
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import type { AgentRowView } from "@/ipc/agents.ts";
+import { attentionCount } from "./live-runs.ts";
 
 import {
   AGENT_GROUPS,
@@ -208,6 +209,39 @@ describe("inputKindText", () => {
 });
 
 describe("groupRows", () => {
+  it("keeps asking workers in launch order under one idle root in both modes", () => {
+    const opener = row("parent");
+    const worker = (id: string, order: number) =>
+      row(id, {
+        activity: "needsInput",
+        unseen: order === 2,
+        startOrder: fakeStartOrder(order),
+        call: {
+          session: id,
+          openedBy: opener.key,
+          state: "asking",
+          headless: false,
+          firstLine: null,
+          startedMs: null,
+          stoppedMs: null,
+          branch: null,
+          hasHeld: false,
+          error: null,
+        },
+      });
+    const first = worker("first", 1);
+    const second = worker("second", 2);
+    const rows = [second, opener, first];
+    expect(groupRows(rows).map((group) => group.id)).toEqual(["idle"]);
+    for (const groups of [groupRows(rows), groupByHost(rows, () => "Local")]) {
+      expect(groups).toHaveLength(1);
+      expect(ids(groups[0]!.rows)).toEqual(["parent"]);
+      expect(groups[0]!.rows[0]!.workers).toEqual([first, second]);
+    }
+    expect(attentionCount(rows, [])).toBe(2);
+    expect(groupRows([first])[0]!.rows).toEqual([first]);
+  });
+
   it("regroups 15 sessions without changing identity or acknowledging unseen results", () => {
     const rows = [null, "web", "db"].flatMap((hostId) =>
       (["needsInput", "working", "idle", "idle", "unknown"] as const).map((activity, i) =>

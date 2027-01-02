@@ -65,9 +65,13 @@ function AgentSummary({
   observed: readonly ObservedRun[] | undefined;
 }) {
   const rows = groups.flatMap((group) => group.rows);
+  // The group headings count roots. The phone chips count every session.
+  for (const row of rows) {
+    if (row.workers) rows.push(...row.workers);
+  }
   const attention = attentionCount(rows, observed);
   const running =
-    (groups.find((group) => group.id === "working")?.rows.length ?? 0) +
+    rows.filter((row) => displayStatus(row).group === "working").length +
     observed.filter((run) => displayStatus(run.row).group === "working").length;
   return (
     <>

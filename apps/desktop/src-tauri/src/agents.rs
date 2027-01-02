@@ -18,6 +18,7 @@ use tauminus_app::ports::{
     ScreenModel,
 };
 use tauminus_app::preflight::Preflight;
+use tauminus_domain::agent_call::{AgentNode, CallState, Reason};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
@@ -162,6 +163,7 @@ pub(crate) fn agent_capabilities(family: Option<HostFamilyView>) -> Vec<AgentCap
 /// The agent sessions of every host, and the subscriptions to their list.
 pub(crate) struct AgentsState {
     pub(crate) sessions: Arc<AgentSessions>,
+    pub(crate) call_rows: std::sync::OnceLock<AgentCallRows>,
     /// Native confirmations for launch privileges.
     pub(crate) consent: Arc<dyn AgentConsent>,
     /// Per-device `state.db` store for reading host default launch modes.
@@ -305,6 +307,7 @@ impl AgentsState {
     ) -> Self {
         Self {
             sessions,
+            call_rows: std::sync::OnceLock::new(),
             consent: Arc::new(DenyAgentConsent),
             state_store: None,
             screens,
@@ -576,10 +579,88 @@ pub(crate) struct AgentAnswersView {
     keys: Vec<(char, String)>,
 }
 
+/// The launcher sets this lookup on `AgentsState` before list subscriptions start.
+/// Only workers have a card. Their token survives a change of terminal between turns.
+pub(crate) type AgentCallRows = Arc<dyn Fn(&LaunchToken) -> Option<AgentCallView> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(untagged)]
+enum AgentOpenerView {
+    Agent(AgentKeyView),
+    Shell(SessionHandle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+enum CallStateView {
+    Opening,
+    Working,
+    Asking,
+    Idle,
+    Ended,
+}
+
+#[derive(Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentCallView {
+    session: SessionHandle,
+    opened_by: Option<AgentOpenerView>,
+    headless: bool,
+    state: CallStateView,
+    first_line: Option<String>,
+    #[specta(type = Option<f64>)]
+    started_ms: Option<u64>,
+    #[specta(type = Option<f64>)]
+    stopped_ms: Option<u64>,
+    branch: Option<String>,
+    has_held: bool,
+    error: Option<String>,
+}
+
+impl std::fmt::Debug for AgentCallView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentCallView")
+            .field("headless", &self.headless)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<(&AgentNode, Option<&SessionKey>)> for AgentCallView {
+    fn from((node, opener): (&AgentNode, Option<&SessionKey>)) -> Self {
+        Self {
+            session: node.session.into(),
+            opened_by: node.parent.map(|parent| match opener {
+                Some(key) => AgentOpenerView::Agent(key.into()),
+                None => AgentOpenerView::Shell(parent.into()),
+            }),
+            headless: node.headless,
+            state: match node.state {
+                CallState::Opening => CallStateView::Opening,
+                CallState::Working => CallStateView::Working,
+                CallState::Asking => CallStateView::Asking,
+                CallState::Idle => CallStateView::Idle,
+                CallState::Ended => CallStateView::Ended,
+            },
+            first_line: node.first_line.clone(),
+            started_ms: node.started_ms,
+            stopped_ms: node.stopped_ms,
+            branch: node.worktree.as_ref().map(|tree| tree.branch.clone()),
+            has_held: !node.held.is_empty(),
+            error: node.last_stop.as_ref().and_then(|stop| match &stop.reason {
+                Reason::Error(_) => stop.detail.clone(),
+                _ => None,
+            }),
+        }
+    }
+}
+
 /// One agent session of the Agents list.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentRowView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call: Option<AgentCallView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,6 +720,7 @@ impl From<&AgentRow> for AgentRowView {
             row.question.as_ref().map(|(at, _)| at.0 as f64),
         );
         Self {
+            call: None,
             launch_mode: row.launch_mode.map(Into::into),
             agent: row.agent.as_ref().map(|token| token.as_str().to_owned()),
             key: (&row.key).into(),
@@ -728,8 +810,11 @@ pub(crate) enum AgentListEventView {
 }
 
 impl AgentListEventView {
-    fn for_list(event: ListEvent) -> Self {
-        let view = AgentRowView::from;
+    fn for_list(event: ListEvent, calls: Option<&AgentCallRows>) -> Self {
+        let view = |row: &AgentRow| AgentRowView {
+            call: row.agent.as_ref().and_then(|token| calls?(token)),
+            ..AgentRowView::from(row)
+        };
         match event {
             ListEvent::Rows(rows) => Self::Rows {
                 rows: rows.iter().map(view).collect(),
@@ -824,9 +909,13 @@ pub(crate) fn agent_list(
         ));
     }
     let mut list = agents.sessions.subscribe();
+    let calls = agents.call_rows.get().cloned();
     streams.push(tauri::async_runtime::spawn(async move {
         while let Some(event) = list.next().await {
-            if on_event.send(AgentListEventView::for_list(event)).is_err() {
+            if on_event
+                .send(AgentListEventView::for_list(event, calls.as_ref()))
+                .is_err()
+            {
                 break;
             }
         }

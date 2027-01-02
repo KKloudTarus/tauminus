@@ -295,8 +295,18 @@ impl Watcher {
                 notices.lock().gate.remove(&NoticeKey::Managed(key));
             }
             ListEvent::Change(AgentChange::Row(row, kind)) => {
-                let kind = kind.filter(|notice| {
-                    !matches!(notice, Notice::Completed | Notice::Failed) || row.unseen
+                let kind = kind.filter(|notice| match notice {
+                    Notice::Completed => {
+                        row.unseen
+                            && !row.agent.as_ref().is_some_and(|token| {
+                                app.state::<AgentsState>()
+                                    .call_rows
+                                    .get()
+                                    .is_some_and(|lookup| lookup(token).is_some())
+                            })
+                    }
+                    Notice::Failed => row.unseen,
+                    Notice::NeedsInput => true,
                 });
                 let current = Observation::from(row.as_ref());
                 if current.stale {
@@ -1448,6 +1458,55 @@ pub(crate) mod tests {
             None,
             Quiet,
         )
+    }
+
+    #[test]
+    fn worker_done_is_silent_but_input_and_failure_still_notify() {
+        use tauminus_domain::agent_call::AgentNode;
+        let (mut desk, runtime) = desk("worker-notices");
+        let worker = quiet_agent(&desk);
+        let agents = desk.app.state::<AgentsState>();
+        let token = agents.sessions.row(&worker.key).unwrap().agent.unwrap();
+        let node = AgentNode::new(
+            worker.session,
+            Some(SessionId::new(1)),
+            token,
+            AgentCli::ClaudeCode,
+            HostRef::Local,
+            None,
+            false,
+        );
+        assert!(
+            agents
+                .call_rows
+                .set(Arc::new(move |token| {
+                    (token == &node.token)
+                        .then(|| crate::agents::AgentCallView::from((&node, None)))
+                }))
+                .is_ok()
+        );
+        runtime.block_on(async {
+            desk.say(&worker, 1, StatusState::Working);
+            desk.say(&worker, 2, StatusState::Done);
+            assert_eq!(desk.after(2_000).await, []);
+            desk.say(&worker, 3, StatusState::Working);
+            desk.say(
+                &worker,
+                4,
+                StatusState::Blocked(Some(InputKind::Permission)),
+            );
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&worker), Notice::NeedsInput)]
+            );
+            desk.say(&worker, 5, StatusState::Working);
+            desk.after(6_000).await;
+            desk.say(&worker, 6, StatusState::Error);
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&worker), Notice::Failed)]
+            );
+        });
     }
 
     /// Completed and Unconfirmed are a Done after the hold; Failed and

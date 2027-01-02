@@ -10,6 +10,7 @@ import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
+import type { AgentRowView } from "@/ipc/agents.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
@@ -17,7 +18,14 @@ import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 
-import { AGENTS_MAX, AGENTS_MIN, AgentsRegion, clampShare, keyShare } from "./AgentsRegion.tsx";
+import {
+  AGENTS_MAX,
+  AGENTS_MIN,
+  AgentsList,
+  AgentsRegion,
+  clampShare,
+  keyShare,
+} from "./AgentsRegion.tsx";
 import { AgentsStore } from "./agents-store.ts";
 
 const shells: Workbench[] = [];
@@ -90,6 +98,148 @@ class PendingAgents extends FakeAgents {
 }
 
 describe("AgentsRegion", () => {
+  it("shows the headless task, turn time and output actions without a tab", async () => {
+    const { app, agents } = await setup();
+    const request = {
+      hostId: null,
+      cli: "codex",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    };
+    const root = agents.openPlain({ ...request, cli: "claude-code" });
+    const key = agents.openPlain(request);
+    const call = {
+      session: "s",
+      openedBy: root,
+      headless: true,
+      state: "idle" as const,
+      firstLine: "Check results",
+      startedMs: 1000,
+      stoppedMs: 13000,
+      branch: "task/check",
+      hasHeld: true,
+      error: null,
+    };
+    agents.report(key, { activity: "idle", result: "completed", call });
+    const open = vi.fn<(row: AgentRowView) => void>();
+    const view = await render(<AgentsList store={app.agentSessions!} shell={app} open={open} />);
+    const card = view.getByRole("button", {
+      name: /^Check results.*Codex.*Headless.*Done.*Opened by Claude Code/u,
+    });
+    await expect.element(card).toBeVisible();
+    expect(card.element().textContent).toContain("Headless");
+    expect(card.element().textContent).toContain("12 s");
+    await view.getByRole("button", { name: "Actions for Check results" }).click();
+    const menu = page.getByRole("menu");
+    await expect.element(menu).toBeVisible();
+    expect(menu.getByText("Cancel task").query()).toBeNull();
+    expect(menu.getByText("Session info").query()).toBeNull();
+    await menu.getByText("Open output").click();
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ key }));
+    agents.report(key, {
+      activity: "working",
+      result: null,
+      call: {
+        ...call,
+        session: "next",
+        startedMs: null,
+        stoppedMs: null,
+        firstLine: null,
+        state: "opening",
+      },
+    });
+    const next = view.getByRole("button", { name: /^Codex.*Headless.*Working/u });
+    await expect.element(next).toBeVisible();
+    expect(next.element().textContent).not.toContain("12 s");
+    expect(next.element().textContent).not.toContain("now");
+    expect(next.element().querySelector('[data-tip="Starting"]')).not.toBeNull();
+  });
+
+  it.each([false, true])(
+    "keeps two asking workers under one idle root, phone %s",
+    async (phone) => {
+      const { app, agents } = await setup();
+      const start = (cli: string) =>
+        agents.openPlain({
+          hostId: null,
+          cli,
+          args: [],
+          projectId: null,
+          folder: null,
+          executable: null,
+        });
+      const root = start("claude-code");
+      const first = start("codex");
+      const second = start("opencode");
+      const call = {
+        session: "first",
+        openedBy: root,
+        headless: false,
+        state: "asking" as const,
+        firstLine: null,
+        startedMs: null,
+        stoppedMs: null,
+        branch: null,
+        hasHeld: false,
+        error: null,
+      };
+      agents.report(root, { activity: "idle" });
+      agents.report(second, { activity: "needsInput", call: { ...call, session: "second" } });
+      agents.report(first, { activity: "needsInput", call });
+      const store = app.agentSessions!;
+      if (phone) store.setDevice("phone");
+      const open = vi.fn<(row: AgentRowView) => void>();
+      const list = (byHost: boolean) => (
+        <div className={phone ? "dark" : "light"} style={{ width: phone ? 320 : 260 }}>
+          <AgentsList store={store} shell={app} open={open} phone={phone} byHost={byHost} />
+        </div>
+      );
+      const view = await render(list(false));
+      const expected = ["Claude Code", "Codex", "OpenCode"];
+      expect(visibleGroups(document.body)).toEqual([{ heading: "Idle (1)", rows: expected }]);
+      const worker = view.getByRole("button", {
+        name: /^Codex.*Needs input.*Opened by Claude Code/u,
+      });
+      await expect.element(worker).toBeVisible();
+      const siblings = document.querySelectorAll<HTMLElement>("[data-flyout-row]");
+      const bounds = Array.from(siblings, (button) => button.getBoundingClientRect());
+      expect(bounds[1]!.height).toBeLessThan(bounds[0]!.height);
+      expect(bounds[1]!.height).toBeGreaterThanOrEqual(phone ? 44 : 32);
+      expect(bounds[1]!.bottom).toBeCloseTo(bounds[2]!.top, 0);
+      const browser = cdp();
+      try {
+        await browser.send("Emulation.setTouchEmulationEnabled", {
+          enabled: true,
+          maxTouchPoints: 1,
+        });
+        const button = worker.element().getBoundingClientRect();
+        const actions = view
+          .getByRole("button", { name: "Actions for Codex" })
+          .element()
+          .getBoundingClientRect();
+        expect(button.height).toBeGreaterThanOrEqual(phone ? 44 : 40);
+        expect(actions.bottom).toBeLessThanOrEqual(siblings[2]!.getBoundingClientRect().top);
+        expect(button.right).toBeLessThanOrEqual(actions.left);
+      } finally {
+        await browser.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+      }
+      worker.element().focus();
+      await userEvent.keyboard("{Enter}");
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ key: first }));
+      await userEvent.keyboard("{Tab}");
+      await expect.element(view.getByRole("button", { name: "Actions for Codex" })).toHaveFocus();
+      await view.rerender(list(true));
+      expect(visibleGroups(document.body)).toEqual([
+        { heading: "This computer (1)", rows: expected },
+      ]);
+      agents.remove(root);
+      await expect.element(view.getByRole("heading", { name: "This computer (2)" })).toBeVisible();
+      expect(view.getByRole("button", { name: /Opened by/u }).elements()).toHaveLength(0);
+    },
+  );
+
   it("keeps the monospace header above an independently scrolling list", async () => {
     const { app, agents } = await setup();
     agents.openPlain({

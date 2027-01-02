@@ -1212,6 +1212,19 @@ export type AgentAnswersView = {
 
 export type AgentAttentionView = "needsInput" | "failed" | "completed";
 
+export type AgentCallView = {
+	session: SessionHandle,
+	openedBy: AgentOpenerView | null,
+	headless: boolean,
+	state: CallStateView,
+	firstLine: string | null,
+	startedMs: number | null,
+	stoppedMs: number | null,
+	branch: string | null,
+	hasHeld: boolean,
+	error: string | null,
+};
+
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
 	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
@@ -1324,6 +1337,8 @@ export type AgentListEventView_Deserialize = ({ kind: "rows"; rows: AgentRowView
  */
 export type AgentListEventView_Serialize = ({ kind: "rows"; rows: AgentRowView_Serialize[] }) & { attention?: never; key?: never; row?: never } | ({ kind: "row"; row: AgentRowView_Serialize; attention?: AgentAttentionView | null }) & { key?: never; rows?: never } | ({ kind: "removed"; key: AgentKeyView }) & { attention?: never; row?: never; rows?: never };
 
+export type AgentOpenerView = AgentKeyView | SessionHandle;
+
 /**
  *  One catalog product and what Tauminus can tell and do about it on a host
  *  (#1059). Keyed by the catalog's stable id; `launchId` is the launch
@@ -1362,6 +1377,7 @@ export type AgentRowView = AgentRowView_Serialize | AgentRowView_Deserialize;
 
 /**  One agent session of the Agents list. */
 export type AgentRowView_Deserialize = {
+	call?: AgentCallView | null,
 	agent?: string | null,
 	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
@@ -1407,6 +1423,7 @@ export type AgentRowView_Deserialize = {
 
 /**  One agent session of the Agents list. */
 export type AgentRowView_Serialize = {
+	call?: AgentCallView | null,
 	agent?: string | null,
 	launchMode?: LaunchModeView | null,
 	key: AgentKeyView,
@@ -1610,6 +1627,8 @@ export type BrowseView = {
 	/**  Links that were not followed, so they are not shown. */
 	linksSkipped: number,
 };
+
+export type CallStateView = "opening" | "working" | "asking" | "idle" | "ended";
 
 export type ChallengeFieldSpec = {
 	text: string,

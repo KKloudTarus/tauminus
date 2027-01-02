@@ -182,6 +182,70 @@ mod sessions {
     }
 
     #[test]
+    fn worker_call_details_reach_snapshots_and_updates_without_a_pane() {
+        use tauminus_domain::SessionId;
+        use tauminus_domain::agent_call::{AgentNode, CallState, Reason, StopReport, TaskTree};
+        let (agents, _agent) = opened(&HostRef::Local, AgentCli::ClaudeCode);
+        let mut row = agents.rows().pop().unwrap();
+        row.attached = None;
+        let parent = SessionId::new(9);
+        let mut node = AgentNode::new(
+            SessionId::new(10),
+            Some(parent),
+            row.agent.clone().unwrap(),
+            AgentCli::ClaudeCode,
+            HostRef::Local,
+            None,
+            true,
+        );
+        node.accept_task("private first line\nprivate second line", 100);
+        node.state = CallState::Idle;
+        node.stopped_ms = Some(400);
+        node.last_stop = Some(StopReport::new(
+            Reason::Error("failed".into()),
+            Some("private answer"),
+        ));
+        node.held.push("private message".into());
+        node.worktree = Some(TaskTree {
+            path: "/work".into(),
+            branch: "task/test".into(),
+            base: "base".into(),
+        });
+        let opener = agents.reserve_plain(&HostRef::Local, &LaunchToken::from_bytes([2; 16]));
+        let call = AgentCallView::from((&node, Some(&opener)));
+        let worker = node.token.clone();
+        let lookup: AgentCallRows = Arc::new(move |token| (token == &worker).then(|| call.clone()));
+        let snapshot =
+            AgentListEventView::for_list(ListEvent::Rows(vec![row.clone()]), Some(&lookup));
+        let update = AgentListEventView::for_list(
+            ListEvent::Change(AgentChange::Row(Box::new(row), None)),
+            Some(&lookup),
+        );
+        assert!(!format!("{snapshot:?} {update:#?}").contains("private"));
+        let expected = serde_json::json!({
+            "session": SessionId::new(10).hex(), "openedBy": AgentKeyView::from(&opener),
+            "headless": true, "state": "idle", "firstLine": "private first line",
+            "startedMs": 100, "stoppedMs": 400, "branch": "task/test", "hasHeld": true, "error": "failed"
+        });
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["rows"][0]["call"],
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(update).unwrap()["row"]["call"],
+            expected
+        );
+        let shell = AgentCallView::from((&node, None));
+        assert_eq!(
+            serde_json::to_value(shell).unwrap()["openedBy"],
+            parent.hex()
+        );
+        node.parent = None;
+        let root = AgentCallView::from((&node, None));
+        assert!(serde_json::to_value(root).unwrap()["openedBy"].is_null());
+    }
+
+    #[test]
     fn a_row_serialises_with_its_status_its_staleness_and_what_is_tracked() {
         let web = HostRef::Saved(HostId::parse("web").unwrap());
         let (agents, agent) = opened(&web, AgentCli::ClaudeCode);
@@ -203,9 +267,11 @@ mod sessions {
             .unwrap();
         agents.pane(stream, &PaneSignal::Gap).unwrap();
 
-        let json =
-            serde_json::to_value(AgentListEventView::for_list(ListEvent::Rows(agents.rows())))
-                .unwrap();
+        let json = serde_json::to_value(AgentListEventView::for_list(
+            ListEvent::Rows(agents.rows()),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             json,
             serde_json::json!({

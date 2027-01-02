@@ -11,6 +11,7 @@
 
 import {
   memo,
+  type ReactElement,
   useId,
   useMemo,
   useCallback,
@@ -44,6 +45,7 @@ import { useFrame } from "@/app/Frame.tsx";
 import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { HostsState } from "@/features/hosts/hosts-store.ts";
+import { durationText } from "@/features/files/transfer-text.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import type { ProjectsSnapshot } from "@/features/hosts/projects-store.ts";
 
@@ -52,6 +54,7 @@ import {
   attentionCountLabel,
   cliName,
   compareRunOrder,
+  compareWorkers,
   displayStatus,
   groupByHost,
   inputKindText,
@@ -61,7 +64,7 @@ import {
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import { type ObservedRun, type RunTarget, attentionCount } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
-import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
+import { ObservedAgentRow, observedRunName } from "./ObservedAgentRow.tsx";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
 import { cancelAgentAction, cancelReason } from "./cancel-action.tsx";
 import { AGENTS_DEFAULT, type AgentsStore } from "./agents-store.ts";
@@ -141,7 +144,15 @@ export function agentSessionName(
   row: AgentRowView,
   plainNames: ReadonlyMap<string, string>,
 ): string {
+  if (row.call?.headless) return row.call.firstLine || cliName(row.cli);
   return plainNames.get(agentKeyId(row.key)) ?? cliName(row.cli);
+}
+
+function rowTime(row: ListedAgent, now: number): string {
+  const call = row.call;
+  if (!call?.headless) return relativeTime(row.confirmedMs, now);
+  if (call.startedMs === null) return "";
+  return durationText(((call.stoppedMs ?? now) - call.startedMs) / 1000);
 }
 
 interface Labels {
@@ -238,6 +249,8 @@ export function useOpenRun(shell: Workbench, dismiss: () => void) {
 /** One agent session: its mark, session, place, time and status. */
 const AgentRow = memo(function AgentRow({
   row,
+  depth,
+  opener,
   rowId,
   labels,
   when,
@@ -248,6 +261,8 @@ const AgentRow = memo(function AgentRow({
   phone,
 }: {
   row: ListedAgent;
+  depth: number;
+  opener: ListedAgent | ObservedRun | undefined;
   rowId: string;
   labels: Labels;
   when: string;
@@ -291,8 +306,14 @@ const AgentRow = memo(function AgentRow({
   const host = labels.host(row.key.hostId);
   const project = labels.project(row);
   const place = project === undefined ? host : `${project} on ${host}`;
-  const subtitle = project && labels.sharedProject(project) ? place : (project ?? host);
   const cli = cliName(row.cli);
+  const headless = row.call?.headless;
+  const where = project && labels.sharedProject(project) ? place : (project ?? host);
+  const subtitle = headless
+    ? `Headless · ${cli}`
+    : row.call?.branch
+      ? `${where} · ${row.call.branch}`
+      : where;
   const detail = `${cli} \u00b7 ${host}`;
   const kind = displayStatus(row).word === "Needs input" ? inputKindText(row.inputKind) : null;
 
@@ -315,7 +336,26 @@ const AgentRow = memo(function AgentRow({
   );
   const plainNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
   const session = agentSessionName(row, plainNames);
-  const nameParts = [session, `${cli}, ${place}`, statusLabel(row)];
+  const nameParts = [session, `${cli}, ${place}`];
+  if (headless) nameParts.push("Headless");
+  nameParts.push(statusLabel(row));
+  if (headless && when) nameParts.push(when);
+  const subscribeOpener = useCallback(
+    (listener: () => void) => {
+      const offTabs = subscribeTabs(listener);
+      const offNames = shell.tabNames.subscribe(listener);
+      return () => {
+        offTabs();
+        offNames();
+      };
+    },
+    [shell, subscribeTabs],
+  );
+  const openedBy = useSyncExternalStore(subscribeOpener, () => {
+    if (!opener) return undefined;
+    return "pane" in opener ? observedRunName(shell, opener) : agentSessionName(opener, plainNames);
+  });
+  if (openedBy) nameParts.push(`Opened by ${openedBy}`);
   if (row.unseen) nameParts.push("Not opened yet");
   if (row.stale) nameParts.push("Last known");
   const accessible = nameParts.join(". ");
@@ -342,7 +382,7 @@ const AgentRow = memo(function AgentRow({
       : { label: "Session info", icon: <Info />, reason: "Open the session first" };
   const cancel = cancelAgentAction(shell, row, "Cancel task", session, unavailable);
   const openItem: MenuItem = {
-    label: "Open",
+    label: headless ? "Open output" : "Open",
     icon: <TerminalMark />,
     run: () => open(row),
   };
@@ -367,12 +407,16 @@ const AgentRow = memo(function AgentRow({
               ? "Checking notification setting?"
               : "Notification setting unavailable",
         };
-  const entries = [openItem, notifications, read, info, "sep", cancel] as const;
+  const entries = headless
+    ? [openItem, notifications, read]
+    : [openItem, notifications, read, info, "sep" as const, cancel];
 
   const content = (
     <button
       type="button"
       data-flyout-row
+      data-worker={depth || undefined}
+      style={depth ? { paddingInlineStart: phone ? 10 + depth * 10 : 12 + depth * 14 } : undefined}
       data-tip-side={phone ? undefined : "right"}
       onClick={openItem.run}
       aria-label={accessible}
@@ -389,10 +433,24 @@ const AgentRow = memo(function AgentRow({
       onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
       className={cx(
         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
-        !phone && "min-h-[42px] items-center rounded-(--tm-row-radius) px-2 leading-[15px]",
-        phone && "items-center",
+        "items-center",
+        !phone && "rounded-(--tm-row-radius) px-2",
+        headless && !phone && "bg-surface-2 hover:bg-hover",
+        !phone &&
+          (depth
+            ? "min-h-[34px] gap-1.5 leading-[13px] pointer-coarse:min-h-(--tm-touch-target)"
+            : "min-h-[42px] leading-[15px]"),
+        phone && depth > 0 && "relative text-[length:var(--tm-fs-sm)]",
       )}
     >
+      {Array.from({ length: depth }, (_, level) => (
+        <span
+          key={level}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 w-px bg-line-strong"
+          style={{ insetInlineStart: phone ? 7 + level * 10 : 15 + level * 14 }}
+        />
+      ))}
       <span
         // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
         role="img"
@@ -400,7 +458,11 @@ const AgentRow = memo(function AgentRow({
         data-tip={phone ? cli : detail}
         className={cx("inline-flex shrink-0 text-muted", !phone && "mt-0.5")}
       >
-        <AgentIcon agent={cli} fallback={<AgentMark className="size-4" aria-hidden />} />
+        <AgentIcon
+          agent={cli}
+          size={depth ? 13 : undefined}
+          fallback={<AgentMark className="size-4" aria-hidden />}
+        />
       </span>
       <span className={cx("flex min-w-0 flex-1 flex-col", !phone && "gap-px")}>
         <span className="flex items-center gap-1.5">
@@ -408,7 +470,8 @@ const AgentRow = memo(function AgentRow({
             className={cx(
               "truncate",
               row.unseen && !phone ? "font-semibold" : "font-medium",
-              !phone && "text-[13px] text-foreground",
+              !phone && "text-foreground",
+              !phone && (depth ? "text-[11.5px]" : "text-[13px]"),
             )}
           >
             {session}
@@ -416,18 +479,20 @@ const AgentRow = memo(function AgentRow({
         </span>
         {phone ? (
           <span className="truncate text-muted">
-            {place}
+            {headless ? subtitle : place}
             {when && `, ${when}`}
           </span>
         ) : (
-          <span className="truncate text-[11px] text-muted">{subtitle}</span>
+          <span className={cx("truncate text-muted", depth ? "text-[10px]" : "text-[11px]")}>
+            {subtitle}
+          </span>
         )}
         {phone && kind !== null && <span className="text-status-attention">{kind}</span>}
       </span>
       {phone && row.stale && (
         <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
       )}
-      <span className="inline-flex shrink-0 flex-col items-end gap-1">
+      <span className={cx("inline-flex shrink-0 flex-col items-end", depth ? "gap-0.5" : "gap-1")}>
         {!phone && (
           <span className="min-w-[30px] text-right font-mono text-[11px] leading-none text-faint pointer-fine:group-focus-within:invisible pointer-fine:group-hover:invisible">
             {when}
@@ -454,7 +519,7 @@ const AgentRow = memo(function AgentRow({
         onSheetChange={(shown) => setPhoneMenu(shown ? Symbol() : null)}
         read={read}
         readSwipeLabel={row.unseen ? "Read" : "Unread"}
-        cancel={cancel}
+        cancel={headless ? undefined : cancel}
       >
         {content}
       </PhoneAgentRow>
@@ -462,7 +527,12 @@ const AgentRow = memo(function AgentRow({
   return (
     <li
       id={rowId}
-      className="group relative mx-1 flex items-center rounded-(--tm-row-radius) hover:bg-hover pointer-coarse:pr-6 [content-visibility:auto] [contain-intrinsic-block-size:auto_42px]"
+      className={cx(
+        "group relative mx-1 flex items-center rounded-(--tm-row-radius) hover:bg-hover",
+        depth
+          ? "pointer-coarse:pr-[calc(var(--tm-touch-target)+2px)]"
+          : "pointer-coarse:pr-6 [content-visibility:auto] [contain-intrinsic-block-size:auto_42px]",
+      )}
     >
       {content}
       <span
@@ -594,10 +664,13 @@ export function AgentsList({
   const labels = useMemo(() => labelsOf(hosts, projects), [hosts, projects]);
   // A live clock: the relative times advance once a minute, and never lag the last event.
   const [now, setNow] = useState(() => Date.now());
+  const timing = snapshot.rows.some(
+    ({ call }) => call?.headless && call.startedMs !== null && call.stoppedMs === null,
+  );
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    const timer = setInterval(() => setNow(Date.now()), timing ? 1000 : 60_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [timing]);
   const at = Math.max(now, snapshot.at);
 
   // One line, as the reference: a small icon, the dim cause, a text Retry;
@@ -626,9 +699,20 @@ export function AgentsList({
     return <p className="px-3.5 py-1.5 text-[12px] text-muted">No agent sessions</p>;
   // Sibling keys keep session controls mounted when a row changes group.
   // Phone groups keep their own surface and never switch to host ordering.
+  const shellWorkers = new Map(observed.map(({ row }) => [row.sessionId, [] as ListedAgent[]]));
+  const managed = failed ? [] : byHost ? groupByHost(snapshot.rows, labels.host) : snapshot.groups;
+  const roots = managed.flatMap((group) => {
+    const rows = group.rows.filter((row) => {
+      const by = row.call?.openedBy;
+      const children = typeof by === "string" ? shellWorkers.get(by) : undefined;
+      if (!children) return true;
+      children.push(row);
+      return false;
+    });
+    return rows.length ? [{ ...group, rows }] : [];
+  });
   const groups = withObserved(
-    // A failed stream shows its error line in place of the managed rows, as before.
-    failed ? [] : byHost ? groupByHost(snapshot.rows, labels.host) : snapshot.groups,
+    roots,
     observed,
     byHost
       ? (run) => {
@@ -668,11 +752,16 @@ export function AgentsList({
     const members = [...group.rows, ...group.observed].toSorted((a, b) =>
       compareRunOrder(memberOrder(a), memberOrder(b), (row) => row.key),
     );
-    const rows = members.map((member) => {
+    const rows: ReactElement[] = [];
+    function append(
+      member: ListedAgent | ObservedRun,
+      depth: number,
+      opener?: ListedAgent | ObservedRun,
+    ) {
       if ("pane" in member) {
         const rowId = listId + "-o-" + encodeURIComponent(member.row.observationId);
         ids.push(rowId);
-        return (
+        rows.push(
           <ObservedAgentRow
             key={"o:" + member.row.observationId}
             rowId={rowId}
@@ -680,27 +769,35 @@ export function AgentsList({
             shell={shell}
             phone={phone}
             {...(openRun ? { openRun } : {})}
-          />
+          />,
         );
+        for (const child of shellWorkers.get(member.row.sessionId)!.toSorted(compareWorkers)) {
+          append(child, 1, member);
+        }
+        return;
       }
       const key = agentKeyId(member.key);
       const rowId = listId + "-" + encodeURIComponent(key);
       ids.push(rowId);
-      return (
+      rows.push(
         <AgentRow
           key={key}
+          depth={depth}
+          opener={opener}
           rowId={rowId}
           row={member}
           labels={labels}
-          when={relativeTime(member.confirmedMs, at)}
+          when={rowTime(member, at)}
           shell={shell}
           store={store}
           open={open}
           phone={phone}
           {...(menuId ? { menuId } : {})}
-        />
+        />,
       );
-    });
+      for (const child of member.workers ?? []) append(child, depth + 1, member);
+    }
+    for (const member of members) append(member, 0);
     if (phone)
       return [
         <section key={group.id} aria-labelledby={`agents-group-${group.id}`}>

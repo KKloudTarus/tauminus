@@ -24,7 +24,7 @@ interface PhoneAgentRowProps {
   onSheetChange: (open: boolean) => void;
   read: MenuItem;
   readSwipeLabel: "Read" | "Unread";
-  cancel: MenuItem;
+  cancel: MenuItem | undefined;
   children: ReactNode;
 }
 
@@ -89,7 +89,7 @@ export function PhoneAgentRow({
           ? read.run
             ? Math.min(dx, ACTION_WIDTH)
             : 0
-          : cancel.run
+          : cancel?.run
             ? Math.max(dx, -ACTION_WIDTH)
             : 0,
       );
@@ -106,7 +106,7 @@ export function PhoneAgentRow({
     // Browsers can coalesce moves before pointerup. A short drag still consumes
     // the subsequent click, even when it falls short of the action threshold.
     if (vertical || Math.abs(dx) >= 12) suppressClick.current = true;
-    if (isSwipe && !vertical) (dx > 0 ? read : cancel).run?.();
+    if (isSwipe && !vertical) (dx > 0 ? read : cancel)?.run?.();
   }
 
   return (
