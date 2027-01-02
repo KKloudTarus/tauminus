@@ -263,6 +263,42 @@ fn startup_only_removes_confirmed_stale_sessions_from_its_snapshot() {
 }
 
 #[test]
+fn a_restore_during_the_startup_probe_still_cleans_up_on_exit() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    let id = SessionId::new(31);
+    let mut parts = settings();
+    drop(runtime.stage(id, &mut parts).unwrap().unwrap().follow());
+    let path = Path::new(&parts.args[2]);
+    std::thread::scope(|scope| {
+        let probe = super::files::PROBE.lock().unwrap();
+        let lock = tauminus_pty::held::try_session_lock(&path.with_file_name(".active")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let runtime = &runtime;
+        let restore = scope.spawn(move || {
+            tx.send(()).unwrap();
+            let files = runtime.rejoin(id);
+            tx.send(()).unwrap();
+            files
+        });
+        rx.recv().unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(50));
+        drop(lock);
+        drop(probe);
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        let guard = restore.join().unwrap().unwrap().follow();
+        guard.ended(tauminus_app::SessionEnd {
+            code: Some(0),
+            ..Default::default()
+        });
+    });
+    assert!(!path.exists());
+}
+
+#[test]
 fn rejoined_settings_are_claimed_once_and_only_deleted_on_confirmed_exit() {
     use tauminus_app::SessionEnd;
     let root = tempfile::tempdir().unwrap();

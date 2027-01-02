@@ -19,6 +19,16 @@ use tauminus_store::state::create_new_private;
 
 const LOCK: &str = ".active";
 
+// A restore must not mistake the snapshot's temporary lock for a live owner.
+pub(super) static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn available(folder: &Path) -> bool {
+    let _probe = PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    try_session_lock(&folder.join(LOCK)).is_some()
+}
+
 #[cfg(windows)]
 const LAUNCH_FOLDER: &str = "worker-launch";
 
@@ -97,7 +107,7 @@ impl Runtime {
             let entry = entry?;
             if let Some(id) = entry.file_name().to_str().and_then(SessionId::parse)
                 && entry.file_type()?.is_dir()
-                && try_session_lock(&entry.path().join(LOCK)).is_some()
+                && available(&entry.path())
             {
                 sessions.insert(id, entry.path());
             }
@@ -112,6 +122,9 @@ impl Runtime {
         }
         #[cfg(windows)]
         let _pin = PinnedFolder::pin(&folder).ok()?;
+        let _probe = PROBE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lock = try_session_lock(&folder.join(LOCK))?;
         Some(LaunchFiles {
             folder,
