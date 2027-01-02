@@ -2211,7 +2211,7 @@ fn remote_shell(request: &ExecRequest, reviewed_setup: bool) -> &'static str {
 /// The caller encodes them with [`encode_remote_command`].
 fn extended_remote_parts(request: &ExecRequest) -> Result<(String, Vec<String>), ExecError> {
     let (words, scrub_git_config, _) = remote_words(request, true, false)?;
-    extended_parts(words, scrub_git_config, request, None)
+    extended_parts(words, scrub_git_config, request, None, false)
 }
 
 /// The `env` words of `request`, whether Git configuration variables are scrubbed,
@@ -2307,8 +2307,14 @@ fn extended_remote_command(
     request: &ExecRequest,
     cwd: Option<(&str, DirIdentity)>,
 ) -> Result<String, ExecError> {
-    let (script, words) = extended_parts(words, scrub_git_config, request, cwd)?;
-    encode_remote_command(sh, &script, words, request)
+    let plain_git = cwd.is_none()
+        && !request.trusted_launch
+        && !request.forward_path
+        && request.argv.first().is_some_and(|arg| arg == "git")
+        // Each plain byte saves four bytes. Cover the extra case in the prelude.
+        && words.iter().filter(|word| plain_git_word(word)).map(String::len).sum::<usize>() >= 32;
+    let (script, words) = extended_parts(words, scrub_git_config, request, cwd, plain_git)?;
+    encode_remote_command(sh, &script, words, request, plain_git)
 }
 
 fn extended_parts(
@@ -2316,9 +2322,10 @@ fn extended_parts(
     scrub_git_config: bool,
     request: &ExecRequest,
     cwd: Option<(&str, DirIdentity)>,
+    plain_git: bool,
 ) -> Result<(String, Vec<String>), ExecError> {
     use std::fmt::Write as _;
-    let mut script = remote_command_prelude(request, scrub_git_config, cwd.is_some());
+    let mut script = remote_command_prelude(request, scrub_git_config, cwd.is_some(), plain_git);
     let buffered = request.atomic_stdin && request.stdin.is_some();
     let snapshot = request.git_snapshot.as_ref();
     let transaction = request.git_index_transaction.as_ref();
@@ -2330,7 +2337,7 @@ fn extended_parts(
             r#"if test -n "$sn"; then rm -rf -- "$sn"; fi; "#,
             r#"if test -n "$ti"; then rm -rf -- "$ti"; fi; "#,
             r#"for lock in "$packed_lock" "$ref_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
-            r#"printf '%s' "$ref_dirs" | while IFS= read -r dir; do rmdir -- "$dir" 2>/dev/null || :; done; "#,
+            r#"if test -n "$ref_dirs"; then printf '%s' "$ref_dirs" | while IFS= read -r dir; do rmdir -- "$dir" 2>/dev/null || :; done; fi; "#,
             r#"for lock in "$head_lock" "$index_lock"; do if test -n "$lock"; then rm -f -- "$lock"; fi; done; "#,
             r#"}; trap cleanup EXIT; trap 'exit 125' HUP INT TERM; "#,
         ));
@@ -2416,6 +2423,7 @@ fn remote_command_prelude(
     request: &ExecRequest,
     scrub_git_config: bool,
     reviewed_setup: bool,
+    plain_git: bool,
 ) -> String {
     let mut script = String::new();
     if reviewed_setup {
@@ -2431,6 +2439,10 @@ fn remote_command_prelude(
         script.push_str(r#"names=$(awk "BEGIN { for (name in ENVIRON) if (name ~ /^GIT_CONFIG[A-Za-z0-9_]*$/) print name }") || exit 125; for name in $names; do unset "$name" || exit 125; done; "#);
     }
     script.push_str("for word do ");
+    if plain_git {
+        // Encoded words start with a backslash. Empty words also keep the old decoder.
+        script.push_str(r#"case "$word" in ''|\\*) "#);
+    }
     if request.forward_path {
         script.push_str(r#"case "$word" in TAUMINUS_OLDPATH=*) decoded=${word}_ ;; *) "#);
     }
@@ -2438,8 +2450,18 @@ fn remote_command_prelude(
     if request.forward_path {
         script.push_str(";; esac; ");
     }
+    if plain_git {
+        script.push_str(";; *) decoded=${word}_ ;; esac; ");
+    }
     script.push_str(r#"shift; set -- "$@" "${decoded%_}"; done; "#);
     script
+}
+
+fn plain_git_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.,/=:".contains(&b))
 }
 
 fn encode_remote_command(
@@ -2447,6 +2469,7 @@ fn encode_remote_command(
     script: &str,
     words: Vec<String>,
     request: &ExecRequest,
+    plain_git: bool,
 ) -> Result<String, ExecError> {
     use std::fmt::Write as _;
     if words.iter().any(|word| word.contains('\0')) {
@@ -2459,8 +2482,12 @@ fn encode_remote_command(
             continue;
         }
         command.push_str(" '");
-        for byte in word.bytes() {
-            let _ = write!(command, "\\0{byte:03o}");
+        if plain_git && plain_git_word(&word) {
+            command.push_str(&word);
+        } else {
+            for byte in word.bytes() {
+                let _ = write!(command, "\\0{byte:03o}");
+            }
         }
         command.push('\'');
     }

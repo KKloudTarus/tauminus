@@ -3615,6 +3615,16 @@ async fn saved_git_unstage_publishes_an_index_for_unborn_and_linked_split_checko
     repo.git(&["symbolic-ref", "HEAD", "refs/heads/nested/unborn"])
         .await;
     std::fs::write(repo.root.join("file"), "base\n").unwrap();
+    // The packed-refs lock comes after the newly created branch directories.
+    let lock = repo.root.join(".git/packed-refs.lock");
+    std::fs::write(&lock, "other writer").unwrap();
+    repo.git
+        .unstage(&id, &repo.scope, &["file".into()])
+        .await
+        .unwrap_err();
+    assert!(!repo.root.join(".git/refs/heads/nested").exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"other writer");
+    std::fs::remove_file(lock).unwrap();
     repo.git
         .unstage(&id, &repo.scope, &["file".into()])
         .await
@@ -6022,6 +6032,81 @@ async fn round16_remote_blob_comparison_handles_both_snapshot_policies() {
         };
         assert_eq!(output.stdout, expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_snapshot_skips_the_empty_ref_cleanup_pipeline() {
+    let mut request = ExecRequest::new(vec!["true".to_owned()]).with_stdin(b"payload".to_vec());
+    request.atomic_stdin = true;
+    let (script, _) = extended_remote_parts(&request).unwrap();
+    assert!(script.contains(r#"if test -n "$ref_dirs"; then printf '%s' "$ref_dirs" |"#));
+    assert!(script.contains("rmdir --"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_git_words_match_the_octal_encoding_in_login_shells() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tools = tempfile::tempdir().unwrap();
+    let git = tools.path().join("git");
+    std::fs::write(&git, "#!/bin/sh\nprintf '%s\\000' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut args = vec!["git".to_owned(), "Az09_-.,/=:".repeat(6)];
+    args.extend((1..=127u8).map(|b| char::from(b).to_string()));
+    args.extend(
+        [
+            "",
+            "-option",
+            "two words",
+            "x\n\n",
+            "'\"!",
+            "é中",
+            "\\0141",
+            "$(false)",
+        ]
+        .map(str::to_owned),
+    );
+    let expected: Vec<_> = args
+        .iter()
+        .skip(1)
+        .flat_map(|s| s.bytes().chain([0]))
+        .collect();
+    let mut request = ExecRequest::new(args).with_stderr(128);
+    let command = remote_command(&request).unwrap();
+    let (script, words) = extended_remote_parts(&request).unwrap();
+    let old = encode_remote_command("sh", &script, words, &request, false).unwrap();
+    assert!(command.len() < old.len());
+    assert!(command.contains(" '-option' "));
+    assert!(!command.contains(['\n', '\r']));
+    let path = std::env::join_paths(
+        std::iter::once(tools.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for shell in ["sh", "dash", "bash", "zsh", "fish", "busybox"] {
+        for line in [&old, &command] {
+            let mut process = tokio::process::Command::new(shell);
+            if shell == "busybox" {
+                process.arg("ash");
+            }
+            let out = process.args(["-c", line]).env("PATH", &path).output().await;
+            if shell != "sh"
+                && std::env::var_os("TAUMINUS_REQUIRE_SHELLS").is_none()
+                && out
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                break;
+            }
+            let out = out.unwrap();
+            assert!(out.status.success(), "{shell}: {:?}", out.stderr);
+            assert_eq!(out.stdout, expected, "{shell}");
+        }
+    }
+    request.argv.push("\0".into());
+    assert!(remote_command(&request).is_err());
 }
 
 #[cfg(unix)]

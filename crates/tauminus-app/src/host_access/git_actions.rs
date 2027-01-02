@@ -116,7 +116,7 @@ fn wrapped(request: &ExecRequest, body: &str, leading: Vec<String>) -> Result<St
     let script = format!("inner={}; {PRELUDE}{body}", sh_quote(&inner));
     let mut all = leading;
     all.extend(words);
-    encode_remote_command(remote_shell(request, false), &script, all, request)
+    encode_remote_command(remote_shell(request, false), &script, all, request, false)
 }
 
 /// The argument after `-C` in a Git request: the checkout the command runs in.
