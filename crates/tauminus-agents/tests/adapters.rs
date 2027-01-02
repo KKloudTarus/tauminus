@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::{Value, json};
-use tauminus_agents::adapter::Claude;
-use tauminus_app::ports::{AgentAdapter, LaunchCtx};
+use tauminus_agents::adapter::{Claude, Codex, ServerIo};
+use tauminus_app::ports::{AgentAdapter, Delivery, Hook, LaunchCtx};
+use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tauminus_domain::{HostRef, SessionId};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 fn context() -> LaunchCtx {
     LaunchCtx {
@@ -26,7 +31,7 @@ async fn claude_terminal_uses_a_private_hook_file_and_an_inbox() {
     let ctx = context();
     let parts = Claude::default().launch(&ctx).await.unwrap();
     assert!(!parts.task_in_args);
-    assert!(parts.env.is_empty());
+    assert_eq!(parts.env.len(), 0);
     assert_eq!(parts.args.len(), 4);
     assert_eq!(parts.args[0], "--session-id");
     assert!(tauminus_agents::is_conversation_uuid(&parts.args[1]));
@@ -65,17 +70,13 @@ async fn claude_terminal_uses_a_private_hook_file_and_an_inbox() {
     assert!(!file.to_string().contains("review"));
 }
 
-use std::time::Duration;
-use tauminus_app::ports::{Delivery, Hook};
-use tauminus_domain::agent_call::{AgentEvent, Reason};
-
 const ID: &str = "00000000-0000-4000-8000-000000000003";
 
 fn hook(event: &str, payload: Value) -> Hook {
     Hook {
         event: event.into(),
         payload,
-        env: Default::default(),
+        env: std::collections::BTreeMap::new(),
     }
 }
 
@@ -175,7 +176,7 @@ fn check_events(adapter: &dyn AgentAdapter) {
             let reply = adapter.hook(&h, "intro", held).unwrap();
             assert_eq!(reply.event, expected);
             assert_eq!(reply.turn.as_deref(), expected.as_ref().map(|_| "t1"));
-            assert!(reply.stdout.is_empty());
+            assert_eq!(reply.stdout, "");
         }
     }
 }
@@ -218,4 +219,259 @@ async fn claude_headless_keeps_hooks_and_resumes_without_a_new_id() {
     }
     ctx.resume = Some("--unsafe".into());
     assert!(adapter.launch(&ctx).await.is_err());
+}
+
+async fn receive(lines: &mut tokio::io::Lines<BufReader<DuplexStream>>) -> Value {
+    let line = lines.next_line().await.unwrap().unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn server(args: &[String], cwd: &str, result: Value) -> ServerIo {
+    static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    assert_eq!(cwd, "/work dir");
+    assert_eq!(args[0], "app-server");
+    let (writer, reader) = tokio::io::duplex(4096);
+    let (mut reply, output) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        let init = receive(&mut lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+        assert_eq!(lines.get_ref().buffer(), b"");
+        reply
+            .write_all(b"{\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut lines).await, json!({"method":"initialized"}));
+        let request = receive(&mut lines).await;
+        if request["method"] == "hooks/list" {
+            assert_eq!(
+                request,
+                json!({"id":2,"method":"hooks/list","params":{"cwds":["/work dir"]}})
+            );
+        } else {
+            assert_eq!(request["method"], "thread/queue/add");
+            assert_eq!(request["params"]["threadId"], ID);
+            assert_eq!(
+                request["params"]["input"],
+                json!([{"type":"text","text":context().task.unwrap()}])
+            );
+            let uuid = request["params"]["clientUserMessageId"].as_str().unwrap();
+            assert!(tauminus_agents::is_conversation_uuid(uuid));
+            let mut ids = IDS.lock().unwrap();
+            assert!(!ids.iter().any(|id| id == uuid));
+            ids.push(uuid.to_owned());
+        }
+        let line = format!("{}\n", json!({"id":2,"result":result}));
+        reply.write_all(line.as_bytes()).await.unwrap();
+    });
+    (Box::new(writer), Box::new(output))
+}
+
+const HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "Stop", "Interrupt"];
+
+fn commands(args: &[String]) -> Vec<String> {
+    assert_eq!(args.len(), 8);
+    args.as_chunks::<2>()
+        .0
+        .iter()
+        .zip(HOOKS)
+        .map(|(pair, name)| {
+            assert_eq!(pair[0], "-c");
+            let table: toml::Table = pair[1].parse().unwrap();
+            let hook = &table["hooks"][name][0]["hooks"][0];
+            assert_eq!(hook["timeout"].as_integer(), Some(5));
+            let command = hook["command"].as_str().unwrap();
+            #[cfg(unix)]
+            assert_eq!(command, format!("'/a b/🐝'\\''s helper' hook codex {name}"));
+            #[cfg(windows)]
+            assert_eq!(command, format!("& '/a b/🐝''s helper' hook codex {name}"));
+            command.to_owned()
+        })
+        .collect()
+}
+
+fn trust(args: &[String]) -> Value {
+    let mut hooks:Vec<_> = commands(&args[1..]).into_iter().enumerate().map(|(i,cmd)| {
+        json!({"source":"sessionFlags","key":format!("k.{i}"),"currentHash": format!("hash{i}"),"command":cmd})
+    }).collect();
+    hooks.push(
+        json!({"source":"sessionFlags","key":"foreign","currentHash":"bad","command":"other"}),
+    );
+    hooks.push(
+        json!({"source":"user","key":"user","currentHash":"bad","command":hooks[0]["command"]}),
+    );
+    json!({"data":[{"cwd":"/wrong","hooks":hooks},{"cwd":"/work dir","hooks":hooks}]})
+}
+
+#[tokio::test]
+async fn codex_trusts_only_added_hooks_for_this_folder() {
+    let codex = Codex::new(Arc::new(|_| {}), |args, cwd| {
+        Ok(server(args, cwd, trust(args)))
+    });
+    let ctx = context();
+    let parts = codex.launch(&ctx).await.unwrap();
+    assert!(parts.task_in_args);
+    assert!(parts.files.is_empty() && parts.env.is_empty());
+    assert_eq!(parts.args.len(), 11);
+    commands(&parts.args[..8]);
+    assert_eq!(parts.args[8], "-c");
+    let table: toml::Table = parts.args[9].parse().unwrap();
+    let states = table["hooks"]["state"].as_table().unwrap();
+    assert_eq!(states.len(), 4);
+    for i in 0..4 {
+        assert_eq!(
+            states[&format!("k.{i}")]["trusted_hash"].as_str().unwrap(),
+            format!("hash{i}")
+        );
+    }
+    assert_eq!(parts.args.last(), ctx.task.as_ref());
+    let missing = Codex::new(Arc::new(|_| {}), |args, cwd| {
+        let mut result = trust(args);
+        result["data"][1]["hooks"][0]["currentHash"] = Value::Null;
+        Ok(server(args, cwd, result))
+    });
+    assert!(missing.launch(&ctx).await.unwrap_err().contains("hash"));
+}
+
+#[tokio::test]
+async fn codex_waits_for_the_prompt_and_checks_every_queue_receipt() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let codex = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+        let result = match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => trust(args),
+            1 | 2 => json!({"queuedSubmission":{"id":"queued"}}),
+            3 => json!({"queuedSubmission":{}}),
+            4 => Value::Null,
+            _ => return Err("server down".into()),
+        };
+        Ok(server(args, cwd, result))
+    });
+    let mut ctx = context();
+    let task = ctx.task.take().unwrap();
+    codex.launch(&ctx).await.unwrap();
+    assert!(codex.deliver(&task).await.is_err());
+    let start = hook("SessionStart", json!({"session_id":ID}));
+    let r = codex.hook(&start, &ctx.intro, &[]).unwrap();
+    assert_eq!(r.event, Some(AgentEvent::Started(ID.into())));
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.stdout).unwrap()["hookSpecificOutput"]["additionalContext"],
+        ctx.intro
+    );
+    assert_eq!(codex.deliver(&task).await, Ok(Delivery::Delivered));
+    let compact = hook(
+        "SessionStart",
+        json!({"source":"compact","session_id":"ignored"}),
+    );
+    let again = codex.hook(&compact, &ctx.intro, &[]).unwrap();
+    assert_eq!(again.event, None);
+    assert_eq!(again.stdout, r.stdout);
+    assert_eq!(codex.deliver(&task).await, Ok(Delivery::Delivered));
+    for _ in 0..3 {
+        assert!(codex.deliver(&task).await.is_err());
+    }
+    check_events(&codex);
+}
+
+#[tokio::test]
+async fn codex_headless_keeps_the_prompt_last_and_output_readable() {
+    for resume in [None, Some(ID.to_owned())] {
+        let adapter = Codex::new(Arc::new(|_| {}), |args, cwd| {
+            Ok(server(args, cwd, trust(args)))
+        });
+        let mut ctx = context();
+        ctx.headless = true;
+        ctx.resume = resume;
+        let parts = adapter.launch(&ctx).await.unwrap();
+        let args = parts.args;
+        assert!(parts.task_in_args);
+        assert_eq!(args[0], "exec");
+        let at = if ctx.resume.is_some() {
+            assert_eq!(args[1], "resume");
+            assert_eq!(args[args.len() - 2], ID);
+            2
+        } else {
+            1
+        };
+        commands(&args[at..at + 8]);
+        assert!(args[at + 9].starts_with("hooks.state="));
+        assert!(!args.iter().any(|s| s == "--json"));
+        assert_eq!(args.last(), ctx.task.as_ref());
+    }
+}
+
+fn prompt(path: &std::path::Path, id: &str) -> Hook {
+    hook(
+        "UserPromptSubmit",
+        json!({"session_id":ID,"turn_id":id,"transcript_path":path}),
+    )
+}
+
+#[tokio::test]
+async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
+    use std::io::Write;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Codex::new(
+        Arc::new(move |event| tx.send(event).unwrap()),
+        |_, _| unreachable!(),
+    );
+    let path = socket_path();
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let line = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"error":{"message":id}}});
+    writeln!(file, "{}", line("past")).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"no id"}}})
+    )
+    .unwrap();
+    writeln!(file, "{}", line("fast")).unwrap();
+    let first = prompt(&path, "fast");
+    for _ in 0..2 {
+        let r = adapter.hook(&first, "", &[]).unwrap();
+        assert_eq!(r.turn.as_deref(), Some("fast"));
+        assert_eq!(r.event, Some(AgentEvent::Working));
+    }
+    let failure = |id: &str| Some(AgentEvent::Stopped(Reason::Error(id.into()), None));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap(),
+        failure("fast")
+    );
+    adapter.hook(&first, "", &[]).unwrap();
+    adapter.hook(&prompt(&path, "closed"), "", &[]).unwrap();
+    adapter
+        .hook(&hook("Stop", json!({"turn_id":"closed"})), "", &[])
+        .unwrap();
+    writeln!(file, "{}", line("closed")).unwrap();
+    adapter.hook(&prompt(&path, "next"), "", &[]).unwrap();
+    adapter
+        .hook(&hook("Stop", json!({"turn_id":"closed"})), "", &[])
+        .unwrap();
+    write!(file, "{}", line("next")).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err()
+    );
+    writeln!(file).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap(),
+        failure("next")
+    );
+    let missing = hook("UserPromptSubmit", json!({"transcript_path":path}));
+    assert!(adapter.hook(&missing, "", &[]).unwrap().turn.is_none());
+    adapter.hook(&prompt(&path, "dropped"), "", &[]).unwrap();
+    drop(adapter);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    drop(file);
+    std::fs::remove_file(path).unwrap();
 }

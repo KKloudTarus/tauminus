@@ -20,8 +20,8 @@ serde_json.workspace = true
 tauminus-app.workspace = true
 tauminus-domain.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-toml.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+toml = { workspace = true, features = ["display"] }
 tracing.workspace = true
 unicode-width.workspace = true
 vte.workspace = true

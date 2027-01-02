@@ -6,8 +6,10 @@
 //! immediately after the entire pinned program prefix, before any options.
 
 mod claude;
+mod codex;
 
 pub use claude::Claude;
+pub use codex::{Codex, ServerIo};
 
 use serde_json::json;
 use tauminus_app::ports::{Hook, HookReply};
