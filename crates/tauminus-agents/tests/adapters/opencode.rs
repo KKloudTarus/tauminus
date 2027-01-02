@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use super::context;
 
 const WAIT: Duration = Duration::from_secs(3);
-const SESSION: &str = "ses_returned";
+pub(super) const SESSION: &str = "ses_returned";
 
 struct Server {
     http: TcpListener,
@@ -24,7 +24,7 @@ struct Server {
     reports: mpsc::UnboundedReceiver<(AgentEvent, Option<String>)>,
 }
 
-fn pipes(
+pub(super) fn pipes(
     url: String,
     stdin: DuplexStream,
 ) -> impl Fn(&[String], &str, &str) -> Result<ServerIo, String> + Send + Sync {
@@ -41,7 +41,7 @@ fn pipes(
     }
 }
 
-async fn request(listener: &TcpListener, expected: &str) -> (TcpStream, Value) {
+pub(super) async fn request(listener: &TcpListener, expected: &str) -> (TcpStream, Value) {
     let (socket, _) = timeout(WAIT, listener.accept())
         .await
         .expect("missing HTTP request")
@@ -78,7 +78,7 @@ async fn request(listener: &TcpListener, expected: &str) -> (TcpStream, Value) {
     )
 }
 
-async fn respond(mut socket: TcpStream, status: u16, body: &str) {
+pub(super) async fn respond(mut socket: TcpStream, status: u16, body: &str) {
     let response = format!(
         "HTTP/1.1 {status} Response\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -86,6 +86,28 @@ async fn respond(mut socket: TcpStream, status: u16, body: &str) {
     socket.write_all(response.as_bytes()).await.unwrap();
 }
 
+pub(super) async fn handshake(http: &TcpListener, token: &str, intro: Option<&str>) -> TcpStream {
+    let (socket, body) = request(http, "POST /api/session").await;
+    assert_eq!(
+        body,
+        json!({"id":format!("ses_tm{token}"),"location":{"directory":context().folder}})
+    );
+    respond(socket, 200, &json!({"data":{"id":SESSION}}).to_string()).await;
+    let (socket, body) = request(
+        http,
+        &format!("PUT /api/experimental/session/{SESSION}/instructions/entries/tauminus"),
+    )
+    .await;
+    if let Some(intro) = intro {
+        assert_eq!(body, json!({"value":intro}));
+    } else {
+        assert_ne!(body["value"].as_str().unwrap(), "");
+    }
+    respond(socket, 200, "{}").await;
+    let (mut stream, _) = request(http, "GET /api/event").await;
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: hello\n\n").await.unwrap();
+    stream
+}
 impl Server {
     async fn new() -> Self {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -107,24 +129,7 @@ impl Server {
     async fn open(&mut self) -> (TcpStream, LaunchParts) {
         let ctx = context();
         let launch = self.adapter.launch(&ctx);
-        let replies = async {
-            let (socket, body) = request(&self.http, "POST /api/session").await;
-            assert_eq!(
-                body,
-                json!({"id":format!("ses_tm{}",ctx.token.as_str()),"location":{"directory":ctx.folder}})
-            );
-            respond(socket, 200, &json!({"data":{"id":SESSION}}).to_string()).await;
-            let (socket, body) = request(
-                &self.http,
-                &format!("PUT /api/experimental/session/{SESSION}/instructions/entries/tauminus"),
-            )
-            .await;
-            assert_eq!(body, json!({"value":ctx.intro}));
-            respond(socket, 200, "{}").await;
-            let (mut stream, _) = request(&self.http, "GET /api/event").await;
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: hello\n\n").await.unwrap();
-            stream
-        };
+        let replies = handshake(&self.http, ctx.token.as_str(), Some(&ctx.intro));
         let (parts, stream) = tokio::join!(launch, replies);
         let parts = parts.unwrap();
         assert_eq!(
@@ -253,7 +258,7 @@ async fn event(stream: &mut TcpStream, kind: &str, seq: u64, data: Value) {
         .unwrap();
 }
 
-async fn execution(stream: &mut TcpStream, name: &str, seq: u64) {
+pub(super) async fn execution(stream: &mut TcpStream, name: &str, seq: u64) {
     event(
         stream,
         &format!("session.execution.{name}"),

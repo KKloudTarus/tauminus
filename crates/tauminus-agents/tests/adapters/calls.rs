@@ -37,6 +37,7 @@ struct Launcher {
     send: mpsc::UnboundedSender<Opening>,
     session: AtomicU64,
     reported: Arc<tokio::sync::Notify>,
+    opencode: Option<(String, std::sync::Mutex<Option<tokio::io::DuplexStream>>)>,
 }
 
 struct Slot(SessionId, LaunchToken, mpsc::UnboundedSender<Opening>);
@@ -57,10 +58,19 @@ impl WorkerLauncher for Launcher {
     fn adapter(&self, cli: AgentCli, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
         match cli {
             AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
-            AgentCli::OpenCode => Ok(Arc::new(tauminus_agents::adapter::OpenCode::new(
-                events,
-                |_, _, _| unreachable!(),
-            ))),
+            AgentCli::OpenCode => {
+                let Some((url, stdin)) = &self.opencode else {
+                    return Ok(Arc::new(tauminus_agents::adapter::OpenCode::new(
+                        events,
+                        |_, _, _| unreachable!(),
+                    )));
+                };
+                let start =
+                    super::opencode::pipes(url.clone(), stdin.lock().unwrap().take().unwrap());
+                Ok(Arc::new(tauminus_agents::adapter::OpenCode::new(
+                    events, start,
+                )))
+            }
             AgentCli::Codex => {
                 let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
@@ -130,8 +140,9 @@ impl CallTerminals for Terminals {
             folder: Some(context().folder),
         })
     }
-    fn screen_text(&self, _: SessionId, _: bool) -> Result<String, String> {
-        unreachable!()
+    fn screen_text(&self, _: SessionId, asking: bool) -> Result<String, String> {
+        assert!(asking);
+        Ok("Allow? Yes / No".into())
     }
     fn close(&self, _: SessionId) -> bool {
         false
@@ -156,6 +167,16 @@ fn setup() -> (
     mpsc::UnboundedReceiver<Opening>,
     Arc<tokio::sync::Notify>,
 ) {
+    setup_with_server(None)
+}
+
+fn setup_with_server(
+    opencode: Option<(String, tokio::io::DuplexStream)>,
+) -> (
+    AgentCalls,
+    mpsc::UnboundedReceiver<Opening>,
+    Arc<tokio::sync::Notify>,
+) {
     let (send, rx) = mpsc::unbounded_channel();
     let reported = Arc::new(tokio::sync::Notify::new());
     let calls = AgentCalls::new(
@@ -163,6 +184,7 @@ fn setup() -> (
             send,
             session: AtomicU64::new(0),
             reported: Arc::clone(&reported),
+            opencode: opencode.map(|(url, stdin)| (url, std::sync::Mutex::new(Some(stdin)))),
         }),
         Arc::new(Terminals),
         Arc::new(Empty),
@@ -566,5 +588,77 @@ async fn opencode_never_uses_broken_json_as_a_headless_answer() {
         assert_eq!(report.answer, None);
         assert!(!report.detail.unwrap().contains("secret"));
         assert!(calls.read(shell(), &id).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn opencode_refused_first_task_and_sending_during_permission() {
+    use super::opencode::{SESSION, execution, handshake, respond};
+    use tauminus_domain::agent_call::{AgentEvent, CallState};
+    use tokio::io::AsyncReadExt;
+    let wait = Duration::from_secs(3);
+    for status in [403, 200] {
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (input, mut stdin) = tokio::io::duplex(64);
+        let url = format!("http://{}", http.local_addr().unwrap());
+        let (calls, mut rx, _) = setup_with_server(Some((url, input)));
+        let mut job = request("opencode", false);
+        job.args = vec!["--model".into(), "文".into(), String::new()];
+        let expected = job.args.clone();
+        let id = calls.start(shell(), job).await.unwrap();
+        let token = LaunchToken::from_bytes([1; 16]);
+        let mut stream = handshake(&http, token.as_str(), None).await;
+        let launch = opening(&mut rx).await;
+        let session = launch.ctx.session;
+        assert_eq!(launch.ctx.user_args, expected);
+        launch.opened.send(()).unwrap();
+        let path = format!("POST /api/session/{SESSION}/synthetic");
+        let (socket, body) = super::opencode::request(&http, &path).await;
+        assert_eq!(body["text"], "[tauminus from abcd1234]\nwork");
+        respond(socket, status, "{}").await;
+        if status == 403 {
+            let Waited::Changed(result) = timeout(wait, calls.wait(shell(), Some(&id)))
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(result.state, CallState::Ended);
+            let report = result.report.unwrap();
+            assert_eq!(report.reason, "error");
+            assert!(report.detail.unwrap().contains("403"));
+        } else {
+            execution(&mut stream, "started", 1).await;
+            timeout(wait, async {
+                while calls.ls(shell()).await.unwrap()[0].state != CallState::Working {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            calls.report(session, AgentEvent::Asking);
+            let post = async {
+                let (socket, body) = super::opencode::request(&http, &path).await;
+                assert_eq!(body["text"], "[tauminus from abcd1234]\nfollow-up");
+                respond(socket, 200, "{}").await;
+            };
+            let (result, ()) = tokio::join!(calls.send(shell(), &id, "follow-up"), post);
+            assert_eq!(result, Ok(Sent::Delivered));
+            assert_eq!(calls.ls(shell()).await.unwrap()[0].state, CallState::Asking);
+            assert!(
+                matches!(calls.read(shell(),&id).await, Ok(Read::Screen { state: CallState::Asking, screen, .. }) if screen == "Allow? Yes / No")
+            );
+            assert!(
+                timeout(Duration::from_millis(20), stdin.read_u8())
+                    .await
+                    .is_err()
+            );
+            calls.session_ended(session, Some(0), None);
+        }
+        assert_eq!(
+            timeout(wait, stdin.read(&mut [0])).await.unwrap().unwrap(),
+            0
+        );
     }
 }
