@@ -280,7 +280,10 @@ fn commands(args: &[String]) -> Vec<String> {
             assert_eq!(pair[0], "-c");
             let table: toml::Table = pair[1].parse().unwrap();
             let hook = &table["hooks"][name][0]["hooks"][0];
-            assert_eq!(hook["timeout"].as_integer(), Some(5));
+            assert_eq!(
+                hook["timeout"].as_integer(),
+                Some(if name == "Interrupt" { 3 } else { 5 })
+            );
             let command = hook["command"].as_str().unwrap();
             #[cfg(unix)]
             assert_eq!(command, format!("'/a b/🐝'\\''s helper' hook codex {name}"));
@@ -461,6 +464,7 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
         .unwrap();
     writeln!(file, "{}", line("closed")).unwrap();
     adapter.hook(&prompt(&path, "next"), "", &[]).unwrap();
+    adapter.hook(&prompt(&path, "closed"), "", &[]).unwrap();
     adapter
         .hook(&hook("Stop", json!({"turn_id":"closed"})), "", &[])
         .unwrap();
@@ -493,3 +497,103 @@ async fn codex_follows_only_the_open_turn_once_even_if_the_hook_repeats() {
 
 #[path = "adapters/calls.rs"]
 mod calls;
+
+#[tokio::test]
+async fn codex_resumes_at_a_complete_line_and_resets_on_truncation_or_path_change() {
+    use std::io::Write;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Codex::new(
+        Arc::new(move |event| tx.send(event).unwrap()),
+        |_, _| unreachable!(),
+    );
+    let path = socket_path();
+    let other = socket_path();
+    let failure = |id: &str, msg: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"error":{"message":msg}}})
+        )
+    };
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    write!(file, "{}{}", failure("b", "stale"), failure("a", "first")).unwrap();
+    for (id, expected) in [
+        ("a", "first"),
+        ("b", "second"),
+        ("c", "short"),
+        ("d", "moved"),
+    ] {
+        let mut current = &path;
+        match id {
+            "b" => write!(file, "{}", failure(id, expected)).unwrap(),
+            "c" => std::fs::write(&path, failure(id, expected)).unwrap(),
+            "d" => {
+                current = &other;
+                std::fs::write(
+                    &other,
+                    format!("{}{}\n", failure(id, expected), " ".repeat(256)),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        adapter.hook(&prompt(current, id), "", &[]).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            Some(AgentEvent::Stopped(Reason::Error(expected.into()), None))
+        );
+    }
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(other).unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_claude_credentials_clear_a_previous_inbox() {
+    let adapter = Claude::default();
+    for missing in [
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+    ] {
+        let mut start = hook("SessionStart", json!({"session_id":ID}));
+        start
+            .env
+            .insert("CLAUDE_CODE_MESSAGING_SOCKET".into(), "uds:old".into());
+        start
+            .env
+            .insert("CLAUDE_CODE_MESSAGING_TOKEN".into(), "old-token".into());
+        adapter.hook(&start, "", &[]).unwrap();
+        start.event = "UserPromptSubmit".into();
+        start.env.remove(missing);
+        adapter.hook(&start, "", &[]).unwrap();
+        assert_eq!(
+            adapter.deliver(&context().task.unwrap()).await.unwrap_err(),
+            "Claude Code inbox is unavailable"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_transcript_fifo_never_holds_a_blocking_worker() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = socket_path();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let adapter = Codex::new(Arc::new(|_| panic!()), |_, _| unreachable!());
+    adapter.hook(&prompt(&path, "fifo"), "", &[]).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A writer unblocks an erroneous blocking open before the test exits.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(writer.is_err());
+}

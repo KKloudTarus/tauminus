@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashSet;
 use std::fmt;
+use std::io::{ErrorKind, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +13,9 @@ use tauminus_app::ports::{
     AgentAdapter, AgentEvents, BoxFuture, Delivery, Hook, HookReply, LaunchCtx, LaunchParts,
 };
 use tauminus_domain::agent_call::{AgentEvent, Reason};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 
 /// Piped stdin and stdout of the pinned Codex child. The starter supplies
 /// the launch environment (including `CODEX_HOME`) and reaps the child on EOF.
@@ -27,7 +32,65 @@ pub struct Codex {
     cwd: Mutex<Option<String>>,
     thread: Mutex<Option<String>>,
     events: AgentEvents,
-    turn: Mutex<Option<Turn>>,
+    transcript: Mutex<Transcript>,
+}
+
+#[derive(Default)]
+struct Transcript {
+    path: String,
+    offset: Arc<AtomicU64>,
+    seen: HashSet<String>,
+    active: Option<Turn>,
+}
+
+impl Transcript {
+    fn prompt(&mut self, id: Option<&str>, path: Option<&str>, events: &AgentEvents) {
+        // Older hooks without an ID must wait for Stop or exit. Never guess the turn.
+        let Some(id) = id else {
+            self.active = None;
+            return;
+        };
+        // AgentCalls fits the reply before it discards late or repeated hooks.
+        if !self.seen.insert(id.to_owned()) {
+            return;
+        }
+        self.active = None;
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let start = if self.path == path {
+            self.offset.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        path.clone_into(&mut self.path);
+        self.offset = Arc::new(AtomicU64::new(start));
+        let offset = Arc::clone(&self.offset);
+        let path = self.path.clone();
+        let expected = id.to_owned();
+        let events = Arc::downgrade(events);
+        let task = tokio::spawn(async move {
+            if let Ok(Some(message)) = follow(&path, &expected, &offset).await
+                && let Some(events) = events.upgrade()
+            {
+                events(AgentEvent::Stopped(Reason::Error(message), None));
+            }
+        });
+        self.active = Some(Turn {
+            id: id.to_owned(),
+            task,
+        });
+    }
+
+    fn stop(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            self.seen.insert(id.to_owned());
+            if self.active.as_ref().is_some_and(|t| t.id != id) {
+                return;
+            }
+        }
+        self.active = None;
+    }
 }
 
 struct Turn {
@@ -101,7 +164,7 @@ impl Codex {
             cwd: Mutex::default(),
             thread: Mutex::default(),
             events,
-            turn: Mutex::default(),
+            transcript: Mutex::default(),
         }
     }
 
@@ -188,10 +251,12 @@ impl AgentAdapter for Codex {
             let mut server = vec!["app-server".into()];
             for (event, cmd) in EVENTS.iter().zip(&commands) {
                 let cmd = toml::Value::String(cmd.clone());
+                // Codex 0.180 clamps Interrupt to three seconds and warns on longer timeouts.
+                let timeout = if *event == "Interrupt" { 3 } else { 5 };
                 server.extend([
                     "-c".into(),
                     format!(
-                        "hooks.{event}=[{{hooks=[{{type=\"command\",command={cmd},timeout=5}}]}}]"
+                        "hooks.{event}=[{{hooks=[{{type=\"command\",command={cmd},timeout={timeout}}}]}}]"
                     ),
                 ]);
             }
@@ -217,49 +282,21 @@ impl AgentAdapter for Codex {
 
     fn hook(&self, hook: &Hook, intro: &str, _: &[String]) -> Result<HookReply, String> {
         let reply = super::reply(hook, intro)?;
-        let mut turn = self.turn.lock().unwrap();
+        let mut transcript = self.transcript.lock().unwrap();
         match &reply.event {
             Some(AgentEvent::Started(id)) => {
                 let mut thread = self.thread.lock().unwrap();
                 if thread.as_ref() != Some(id) {
-                    *turn = None;
+                    transcript.active = None;
                     *thread = Some(id.clone());
                 }
             }
-            Some(AgentEvent::Working) => {
-                let path = hook.payload["transcript_path"]
-                    .as_str()
-                    .filter(|s| !s.is_empty());
-                // Older hooks without an ID must wait for Stop or exit. Never guess the turn.
-                if let Some((id, path)) = reply.turn.as_ref().zip(path) {
-                    if turn.as_ref().is_none_or(|current| current.id != *id) {
-                        let path = path.to_owned();
-                        let events = Arc::downgrade(&self.events);
-                        let expected = id.clone();
-                        let task = tokio::spawn(async move {
-                            if let Ok(Some(message)) = follow(&path, &expected).await
-                                && let Some(events) = events.upgrade()
-                            {
-                                events(AgentEvent::Stopped(Reason::Error(message), None));
-                            }
-                        });
-                        *turn = Some(Turn {
-                            id: id.clone(),
-                            task,
-                        });
-                    }
-                } else {
-                    *turn = None;
-                }
-            }
-            Some(AgentEvent::Stopped(..))
-                if reply
-                    .turn
-                    .as_ref()
-                    .is_none_or(|id| turn.as_ref().is_some_and(|t| t.id == *id)) =>
-            {
-                *turn = None;
-            }
+            Some(AgentEvent::Working) => transcript.prompt(
+                reply.turn.as_deref(),
+                hook.payload["transcript_path"].as_str(),
+                &self.events,
+            ),
+            Some(AgentEvent::Stopped(..)) => transcript.stop(reply.turn.as_deref()),
             _ => {}
         }
         Ok(reply)
@@ -294,32 +331,54 @@ impl AgentAdapter for Codex {
     }
 }
 
-async fn follow(path: &str, turn: &str) -> std::io::Result<Option<String>> {
-    use tokio::fs::File;
-    let file = loop {
-        match File::open(path).await {
-            Ok(file) => break file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+async fn pause(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_millis(500));
+}
+
+async fn follow(path: &str, turn: &str, offset: &AtomicU64) -> std::io::Result<Option<String>> {
+    const MIN: Duration = Duration::from_millis(50);
+    let mut delay = MIN;
+    loop {
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.is_file() => break,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => pause(&mut delay).await,
             Err(error) => return Err(error),
         }
-    };
-    if !file.metadata().await?.is_file() {
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    // A FIFO substituted after the metadata check must never block the worker.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options.read(true).open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
         return Ok(None);
+    }
+    let mut position = offset.load(Ordering::Relaxed);
+    if position > meta.len() {
+        position = 0;
+        offset.store(0, Ordering::Relaxed);
+    } else if position != 0 {
+        file.seek(SeekFrom::Start(position)).await?;
     }
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut skipping = false;
     loop {
-        if (&mut reader)
+        let read = (&mut reader)
             .take(1_048_576)
             .read_until(b'\n', &mut line)
-            .await?
-            == 0
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            .await?;
+        if read == 0 {
+            pause(&mut delay).await;
             continue;
+        }
+        delay = MIN;
+        position += read as u64;
+        if line.ends_with(b"\n") {
+            offset.store(position, Ordering::Relaxed);
         }
         if skipping || line.len() >= 1_048_576 {
             skipping = !line.ends_with(b"\n");
