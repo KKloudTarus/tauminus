@@ -401,6 +401,25 @@ describe("a host that is not saved", () => {
     expect(override).not.toHaveBeenCalled();
   });
 
+  it("shows worker tabs off by default in Session behavior", async () => {
+    const client = fakeSettings();
+    const view = await render(
+      <SettingsDialog client={client} hosts={HOSTS} group="agents" onClose={() => undefined} />,
+    );
+    await expect.element(view.getByText("Session behavior")).toBeVisible();
+    await expect
+      .element(
+        view.getByText(
+          "Give each worker a tab in the workspace. When off, workers stay in the Agents list and open in a window.",
+        ),
+      )
+      .toBeVisible();
+    const toggle = view.getByRole("switch", { name: "Show worker tabs" });
+    await expect.element(toggle).toHaveAttribute("aria-checked", "false");
+    await toggle.click();
+    await expect.poll(() => value(client, "agents.workerTabs")).toBe(true);
+  });
+
   it("does not load local agents or launch permissions after losing the selected host", async () => {
     const client = fakeSettings();
     const preflight = new FakeInventory();

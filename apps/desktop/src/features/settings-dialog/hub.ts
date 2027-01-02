@@ -22,6 +22,7 @@ import { valueOf, applyAppearance, osPrefersReducedMotion, readAppearance } from
 import { SettingsController } from "./controller.tsx";
 import {
   readAgentsRegion,
+  readWorkerTabs,
   readAutoSave,
   readCloseBehavior,
   readFileSettings,
@@ -477,6 +478,10 @@ export class SettingsHub {
       this.client === undefined ||
       this.#views.find((view) => view.id === "history.enabled")?.value.bool === true
     );
+  }
+
+  get workerTabs() {
+    return readWorkerTabs(this.#views);
   }
 
   get agentsRegion() {

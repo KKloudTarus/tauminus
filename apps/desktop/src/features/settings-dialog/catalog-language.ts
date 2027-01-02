@@ -42,6 +42,10 @@ const entries: Readonly<Record<string, readonly [string, string]>> = {
     "Lệnh tùy chỉnh",
     "Đường dẫn đầy đủ tới tệp thực thi trên máy chủ. Để trống để ẩn lệnh tùy chỉnh trong Thẻ mới.",
   ],
+  "agents.workerTabs": [
+    "Hiện thẻ cho tác nhân con",
+    "Mỗi tác nhân con có một thẻ trong không gian làm việc. Khi tắt, các tác nhân con vẫn nằm trong danh sách Tác nhân và mở trong cửa sổ riêng.",
+  ],
   "agents.sleepAfter": [
     "Cho tác nhân nghỉ",
     "Dừng tác nhân đã hoàn thành khi không hiển thị trong khoảng thời gian này. Mở lại thẻ để tiếp tục cuộc hội thoại.",

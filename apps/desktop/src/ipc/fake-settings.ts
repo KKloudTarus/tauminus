@@ -70,6 +70,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: false,
   },
   {
+    id: "agents.workerTabs",
+    group: "agents",
+    kind: { type: "bool" },
+    default: false,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
     id: "agents.sleepAfter",
     group: "agents",
     kind: { type: "choice", options: ["off", "15", "30", "60"] },

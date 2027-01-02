@@ -472,6 +472,7 @@ pub const READERS: &[&str] = &[
     "agents.customArgs",
     "agents.customExecutable",
     "agents.sleepAfter",
+    "agents.workerTabs",
     "notify.input",
     "notify.completed",
     "notify.failed",
@@ -603,6 +604,16 @@ pub const BUILTIN: &[Definition] = &[
         host: true,
         device: false,
         sync: SyncPolicy::Local,
+    },
+    Definition {
+        id: "agents.workerTabs",
+        group: "agents",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
+        apply: ApplyMode::Now,
+        host: false,
+        device: false,
+        sync: SyncPolicy::Shared,
     },
     // Spec 10-R10, off by default: minutes without interaction before a
     // finished, resumable agent of this device is stopped. Opening its tab
@@ -1315,6 +1326,18 @@ mod tests {
         assert_eq!(close.default.value(), Value::Text("tray".into()));
         let minimize = r.get("workspace.minimizeButton").unwrap();
         assert_eq!(minimize.default.value(), Value::Text("taskbar".into()));
+    }
+
+    #[test]
+    fn worker_tabs_apply_now_and_sync_off_by_default() {
+        let r = Registry::builtin();
+        let def = r.get("agents.workerTabs").unwrap();
+        assert_eq!(def.kind, Kind::Bool);
+        assert_eq!(def.default.value(), Value::Bool(false));
+        assert_eq!(def.apply, ApplyMode::Now);
+        assert_eq!(def.sync, SyncPolicy::Shared);
+        assert!(!def.device && !def.host);
+        assert!(READERS.contains(&def.id));
     }
 
     #[test]

@@ -69,6 +69,10 @@ export function readAutoSave(views: readonly SettingView[]): boolean {
   return valueOf(views, "files.autoSave") !== false;
 }
 
+export function readWorkerTabs(views: readonly SettingView[]): boolean {
+  return valueOf(views, "agents.workerTabs") === true;
+}
+
 /** Whether the sidebar shows the Agents region (`workspace.agentsRegion`). */
 export function readAgentsRegion(views: readonly SettingView[]): boolean {
   return valueOf(views, "workspace.agentsRegion") !== false;

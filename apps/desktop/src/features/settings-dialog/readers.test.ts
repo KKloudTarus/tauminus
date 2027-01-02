@@ -19,6 +19,7 @@ import {
   readMinimizeBehavior,
   readRailLabels,
   readShowAvatars,
+  readWorkerTabs,
 } from "./readers.ts";
 import { searchEntries } from "./search.ts";
 
@@ -28,6 +29,7 @@ describe("readers", () => {
     const before = await client.list();
     expect(readLaunchMode(before)).toBe("restore");
     expect(readRailLabels(before)).toBe(true);
+    expect(readWorkerTabs(before)).toBe(false);
     expect(readAgentsRegion(before)).toBe(true);
     expect(readCloseBehavior(before)).toBe("tray");
     expect(readMinimizeBehavior(before)).toBe("taskbar");
@@ -42,12 +44,14 @@ describe("readers", () => {
     await client.set("workspace.onLaunch", "terminal");
     await client.set("start.hintShown", true);
     await client.set("workspace.railLabels", false);
+    await client.set("agents.workerTabs", true);
     await client.set("workspace.agentsRegion", false);
     await client.set("workspace.closeButton", "quit");
     await client.set("workspace.minimizeButton", "tray");
     const after = await client.list();
     expect(readLaunchMode(after)).toBe("terminal");
     expect(readRailLabels(after)).toBe(false);
+    expect(readWorkerTabs(after)).toBe(true);
     expect(readAgentsRegion(after)).toBe(false);
     expect(readCloseBehavior(after)).toBe("quit");
     expect(readMinimizeBehavior(after)).toBe("tray");
