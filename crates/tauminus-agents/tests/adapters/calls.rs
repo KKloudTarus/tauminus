@@ -662,3 +662,48 @@ async fn opencode_refused_first_task_and_sending_during_permission() {
         );
     }
 }
+
+#[tokio::test]
+async fn opencode_holds_messages_and_rejects_answers_from_another_session() {
+    let (calls, id, mut rx) = start("opencode", true).await;
+    let first = opening(&mut rx).await;
+    first.opened.send(()).unwrap();
+    for message in ["one", "two"] {
+        assert_eq!(calls.send(shell(), &id, message).await, Ok(Sent::Held));
+    }
+    assert!(rx.try_recv().is_err());
+    let answer = |session: &str, text: &str| {
+        Some(json!({"type":"text","sessionID":session,"part":{"text":text}}).to_string())
+    };
+    calls.session_ended(first.ctx.session, Some(0), answer("ses_one", "BLUE"));
+    let next = opening(&mut rx).await;
+    assert_eq!(next.ctx.token, first.ctx.token);
+    assert_eq!(next.ctx.resume.as_deref(), Some("ses_one"));
+    assert_eq!(
+        next.parts.args.last().unwrap(),
+        "[tauminus from abcd1234]\none\n[tauminus from abcd1234]\ntwo"
+    );
+    next.opened.send(()).unwrap();
+    calls.session_ended(next.ctx.session, Some(0), answer("ses_one", "GREEN"));
+    calls.session_ended(next.ctx.session, Some(0), answer("ses_one", "duplicate"));
+    assert_eq!(
+        calls.read(shell(), &id).await,
+        Ok(Read::Answer("GREEN".into()))
+    );
+    let send = calls.send(shell(), &id, "again");
+    let resume = async {
+        let third = opening(&mut rx).await;
+        assert_eq!(third.ctx.resume.as_deref(), Some("ses_one"));
+        third.opened.send(()).unwrap();
+        third.ctx.session
+    };
+    let (sent, session) = tokio::join!(send, resume);
+    assert_eq!(sent, Ok(Sent::Delivered));
+    calls.session_ended(session, Some(0), answer("ses_other", "wrong"));
+    let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+        panic!()
+    };
+    let report = status.report.unwrap();
+    assert_eq!(report.reason, "error");
+    assert_eq!(report.answer, None);
+}

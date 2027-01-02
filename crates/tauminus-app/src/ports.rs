@@ -5412,10 +5412,12 @@ pub trait AgentAdapter: Send + Sync {
     /// Runs under the call-tree lock, without I/O or callbacks.
     fn close(&self) {}
 
-    /// Decode a finished run into its conversation and answer. No I/O or callbacks.
+    /// Decode a finished run into its conversation and answer, checking the resumed ID.
+    /// Runs under the call-tree lock, without I/O or callbacks.
     fn headless_output(
         &self,
         output: Option<String>,
+        _conversation: Option<&str>,
     ) -> Result<(Option<String>, Option<String>), String> {
         Ok((None, output))
     }

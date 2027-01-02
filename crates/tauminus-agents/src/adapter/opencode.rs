@@ -104,6 +104,7 @@ impl AgentAdapter for OpenCode {
     fn headless_output(
         &self,
         output: Option<String>,
+        conversation: Option<&str>,
     ) -> Result<(Option<String>, Option<String>), String> {
         const INVALID: &str = "Missing, incomplete or invalid OpenCode JSON output";
         let output = output.filter(|s| s.len() <= MAX_BODY).ok_or(INVALID)?;
@@ -121,7 +122,9 @@ impl AgentAdapter for OpenCode {
                 .as_str()
                 .filter(|id| session_id(id))
                 .ok_or(INVALID)?;
-            if session.get_or_insert_with(|| id.to_owned()) != id {
+            if conversation.is_some_and(|expected| expected != id)
+                || session.get_or_insert_with(|| id.to_owned()) != id
+            {
                 return Err(INVALID.into());
             }
             parts.push(event["part"]["text"].as_str().ok_or(INVALID)?.to_owned());

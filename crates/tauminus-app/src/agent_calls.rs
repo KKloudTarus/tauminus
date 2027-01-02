@@ -1474,7 +1474,9 @@ impl AgentCalls {
             return (None, None);
         }
         let hook = entry.hook_result.take();
-        let decoded = entry.adapter.headless_output(output);
+        let decoded = entry
+            .adapter
+            .headless_output(output, entry.node.conversation.as_deref());
         if let Ok((Some(reference), _)) = &decoded {
             drop(self.apply(book, session, AgentEvent::Started(reference.clone())));
         }
