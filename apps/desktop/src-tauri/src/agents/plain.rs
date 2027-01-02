@@ -867,6 +867,64 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn worker_rechecks_the_target_grant_after_adapter_setup() {
+        use serde_json::json;
+        let (app, _scratch) = crate::ipc_tests::app("worker-grant");
+        tauri::async_runtime::block_on(async {
+            install_cli(&app, "claude").await;
+            let agents = app.state::<AgentsState>();
+            let store = agents.state_store.as_ref().unwrap();
+            let settings = app.state::<crate::settings::Settings>();
+            let args = WorkerArgs::from_settings(
+                settings.book().unwrap(),
+                HostRef::Local,
+                AgentCli::ClaudeCode,
+                vec![],
+            )
+            .unwrap();
+            let mut prepared = prepare(
+                app.handle(),
+                AgentLaunch::Worker {
+                    args,
+                    folder: "/work".into(),
+                    token: tauminus_agents::runtime::plain_launch_token().unwrap(),
+                    slot: app.state::<Arc<SessionManager>>().reserve().unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+            // Start at the boundary after live verification and before adding adapter parts.
+            let pin = prepared.pinned.as_ref().unwrap();
+            let grant = |enabled| {
+                json!({
+                    "enabled":enabled, "revision":1,
+                    "selected":[["claude-code",pin.path(),null]],
+                    "targets":{"claude-code":pin.path()},
+                    "programs":{"claude-code":pin.program()},
+                })
+                .to_string()
+            };
+            let key = "agents.yolo.local.v1";
+            let revoked = grant(false);
+            store.put_setting(key.into(), grant(true)).await.unwrap();
+            prepared.request.mode =
+                super::super::policy::interactive_mode(Some(store), &prepared.request).await;
+            assert_eq!(prepared.request.mode, AgentMode::Yolo);
+            prepared
+                .add_worker_parts(&agents, LaunchParts::default())
+                .await
+                .unwrap();
+            store.put_setting(key.into(), revoked).await.unwrap();
+            let error = prepared
+                .add_worker_parts(&agents, LaunchParts::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::AgentPolicyRejected);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn worker_open_uses_reserved_ids_and_only_the_adapters_resume() {
         use tauminus_app::ports::{LaunchError, PtyLauncher};
         use tauminus_domain::settings::{Scope, Value};

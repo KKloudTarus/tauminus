@@ -41,13 +41,13 @@ struct Launcher {
     reported: Arc<tokio::sync::Notify>,
 }
 
-struct Slot(
-    SessionId,
-    LaunchToken,
-    mpsc::UnboundedSender<Opening>,
-    AgentCli,
-    Arc<tokio::sync::Notify>,
-);
+struct Slot {
+    session: SessionId,
+    token: LaunchToken,
+    send: mpsc::UnboundedSender<Opening>,
+    cli: AgentCli,
+    reported: Arc<tokio::sync::Notify>,
+}
 
 impl WorkerLauncher for Launcher {
     fn worker_clis<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>> {
@@ -73,28 +73,28 @@ impl WorkerLauncher for Launcher {
         let token = token
             .cloned()
             .unwrap_or_else(|| LaunchToken::from_bytes([u8::try_from(session).unwrap(); 16]));
-        Ok(Box::new(Slot(
-            SessionId::new(session.into()),
+        Ok(Box::new(Slot {
+            session: SessionId::new(session.into()),
             token,
-            self.send.clone(),
+            send: self.send.clone(),
             cli,
-            Arc::clone(&self.reported),
-        )))
+            reported: Arc::clone(&self.reported),
+        }))
     }
 }
 
 impl WorkerSlot for Slot {
     fn session(&self) -> SessionId {
-        self.0
+        self.session
     }
     fn token(&self) -> LaunchToken {
-        self.1.clone()
+        self.token.clone()
     }
     fn adapter(&self, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
-        match self.3 {
+        match self.cli {
             AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
             AgentCli::Codex => {
-                let reported = Arc::clone(&self.4);
+                let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
                     Arc::new(move |event, turn| {
                         events(event, turn);
@@ -121,7 +121,7 @@ impl WorkerSlot for Slot {
     ) -> BoxFuture<'static, Result<(), String>> {
         Box::pin(async move {
             let (opened, gate) = oneshot::channel();
-            self.2.send(Opening { ctx, parts, opened }).unwrap();
+            self.send.send(Opening { ctx, parts, opened }).unwrap();
             gate.await.unwrap();
             Ok(())
         })
