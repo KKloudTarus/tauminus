@@ -60,6 +60,19 @@ async fn worker_arguments_check_the_caller_even_after_a_saved_separator() {
     );
 }
 
+async fn assert_worker_flag_refused(cli: AgentCli, words: &[&str], flag: &str) {
+    for (saved, caller) in [(words, &[][..]), (&[][..], words)] {
+        assert_eq!(
+            worker_args(cli, saved, caller).await.err(),
+            Some(LaunchError::Reserved {
+                cli,
+                flag: flag.into()
+            }),
+            "{cli} {flag}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
     use AgentCli::{ClaudeCode, Codex};
@@ -80,6 +93,16 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
         (Codex, &["--yolo"], "--yolo"),
         (Codex, &["--approve-for-me"], "--approve-for-me"),
         (Codex, &["--not-so-yolo"], "--not-so-yolo"),
+        (
+            Codex,
+            &["--approvals-reviewer", "auto-review"],
+            "--approvals-reviewer",
+        ),
+        (
+            Codex,
+            &["--approvals-reviewer=auto_review"],
+            "--approvals-reviewer",
+        ),
         (Codex, &["-c", "approvals_reviewer=auto_review"], "-c"),
         (
             Codex,
@@ -125,16 +148,7 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
             "--permission-prompts",
         ),
     ] {
-        for (saved, caller) in [(words, &[][..]), (&[][..], words)] {
-            assert_eq!(
-                worker_args(cli, saved, caller).await.err(),
-                Some(LaunchError::Reserved {
-                    cli,
-                    flag: flag.into()
-                }),
-                "{flag}"
-            );
-        }
+        assert_worker_flag_refused(cli, words, flag).await;
     }
     assert!(worker_args(Codex, &["-c"], &["model=o3"]).await.is_ok());
     assert_eq!(
@@ -146,6 +160,55 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
             flag: "-c".into()
         })
     );
+}
+
+#[tokio::test]
+async fn worker_arguments_cannot_redirect_or_detach_the_session() {
+    use AgentCli::{ClaudeCode, Codex};
+    for (cli, flag) in [
+        (Codex, "--cloud"),
+        (Codex, "--env"),
+        (Codex, "--remote"),
+        (Codex, "--remote-auth-token-env"),
+        (ClaudeCode, "--bg"),
+        (ClaudeCode, "--background"),
+        (ClaudeCode, "--cloud"),
+        (ClaudeCode, "--environment"),
+        (ClaudeCode, "--teleport"),
+        (ClaudeCode, "--desktop"),
+        (ClaudeCode, "--tmux"),
+    ] {
+        assert_worker_flag_refused(cli, &[flag], flag).await;
+        assert!(plan("agent", &request(cli, &[flag])).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn worker_arguments_keep_local_remote_control_and_code_loading_options() {
+    let claude = [
+        "--remote-control",
+        "--mcp-config",
+        "{}",
+        "--plugin-dir",
+        "plugins",
+        "--plugin-url",
+        "https://example.invalid/plugin.zip",
+        "--agents",
+        "{}",
+    ];
+    let codex = [
+        "-c",
+        "notify=[]",
+        "-c",
+        "mcp_servers.test.command='example'",
+    ];
+    for (cli, words) in [
+        (AgentCli::ClaudeCode, &claude[..]),
+        (AgentCli::Codex, &codex[..]),
+    ] {
+        let checked = worker_args(cli, words, &[]).await.unwrap();
+        assert_eq!(checked.into_request("/work".into()).args, words);
+    }
 }
 
 #[tokio::test]
