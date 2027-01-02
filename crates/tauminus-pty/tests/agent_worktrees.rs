@@ -304,7 +304,9 @@ impl BoundHostExec for WatchedBound {
         removal: CheckoutRemoval<'a>,
     ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
         if let Some(recover) = self.recovery.lock().unwrap().take() {
-            return Box::pin(async move { (0, Ok(CheckoutOutcome::Recover(recover))) });
+            assert_eq!(removal.files[0].0, b".gitignore");
+            std::fs::remove_file(Path::new(removal.folder).join(".gitignore")).unwrap();
+            return Box::pin(async move { (1, Ok(CheckoutOutcome::Recover(recover))) });
         }
         (self.hook)(&ExecRequest::new(vec![
             REMOVING.into(),
@@ -2302,12 +2304,51 @@ async fn waiting_for_a_save_does_not_block_another_checkout() {
         result = ready => result.unwrap(),
     }
     assert!(lock.is_file());
+    let gitdir = std::fs::read_to_string(Path::new(&admin).join("gitdir")).unwrap();
+    let checkout = Path::new(gitdir.trim()).parent().unwrap();
+    let restored = std::fs::read(checkout.join(".gitignore"));
     let other = tokio::time::timeout(std::time::Duration::from_secs(5), f.create("other")).await;
     release.send(()).unwrap();
     let end = finish.await;
+    assert_eq!(restored.unwrap(), b".env\n");
     assert!(matches!(end, AgentWorktreeEnd::Kept { .. }), "{end:?}");
     assert!(!lock.exists());
     assert!(other.is_ok(), "waiting for a save blocked another checkout");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn a_failed_restore_still_runs_recovery_and_reports_both_errors() {
+    let restores = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&restores);
+    let f = fixture(move |request| {
+        if has(request, "checkout-index") {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(folder_of(request).join(".gitignore"), "newer").unwrap();
+        }
+    })
+    .await;
+    let made = f.create("late").await;
+    *f.recovery.lock().unwrap() = Some(Box::pin(async {
+        Err(ExecError::ScopeChanged("save at /proc/123/fd/4".into()))
+    }));
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+    let AgentWorktreeEnd::Kept {
+        path,
+        why: TaskWorktreeError::Restore { why, error },
+        ..
+    } = end
+    else {
+        panic!("{end:?}");
+    };
+    assert_eq!(restores.load(Ordering::SeqCst), 1);
+    assert!(why.contains("save at /proc/123/fd/4"), "{why}");
+    assert!(error.contains(".gitignore"), "{error}");
+    assert_eq!(
+        std::fs::read(Path::new(path.as_str()).join(".gitignore")).unwrap(),
+        b"newer"
+    );
 }
 
 #[tokio::test]

@@ -2017,7 +2017,7 @@ async fn empty_checkout(
     (base, settings): (&str, Option<&str>),
     pins: &[PathPin],
     writers: StoreLock,
-) -> Result<(StoreLock, Option<StoreLock>), TaskWorktreeError> {
+) -> Result<(StoreLock, StoreLock), TaskWorktreeError> {
     let host = Arc::clone(host);
     let place = place.clone();
     let base = base.to_owned();
@@ -2035,52 +2035,52 @@ async fn empty_checkout(
         if owner.is_closed() {
             return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
         }
-        let mut writers = Some(writers);
-        let mut deleted = 0;
-        let mut result = async {
-            same_content(bound, &place, &scratch, &base, &pins).await?;
-            let guard = hold_clean_index(bound, &place, &lock, &base, &pins).await?;
-            if owner.is_closed() {
-                return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
-            }
-            let removal = CheckoutRemoval {
-                folder: place.as_str(),
-                admin: admin.as_str(),
-                aside: aside.as_str(),
-                files: &files,
-                made: (&base, settings.as_deref()),
-                pins: &pins,
-            };
-            let (count, gone) = bound.remove_checkout(removal).await;
-            deleted = count;
-            match gone {
-                Ok(CheckoutOutcome::Removed) => Ok(guard),
-                Ok(CheckoutOutcome::Recover(recover)) => {
-                    // The checkout must stay. Don't block writes to every project on a late save.
-                    drop(writers.take());
-                    recover.await.map_err(not_removed)?;
-                    drop(guard);
-                    idle_checkout(bound, &admin, (&base, settings.as_deref())).await?;
-                    Err(TaskWorktreeError::Dirty)
-                }
-                Ok(CheckoutOutcome::Kept) => {
-                    drop(guard);
-                    idle_checkout(bound, &admin, (&base, settings.as_deref())).await?;
-                    Err(TaskWorktreeError::Dirty)
-                }
-                Err(error) => Err(not_removed(error)),
-            }
+        same_content(bound, &place, &scratch, &base, &pins).await?;
+        let guard = hold_clean_index(bound, &place, &lock, &base, &pins).await?;
+        if owner.is_closed() {
+            return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
         }
-        .await;
-        if let Err(why) = &result
-            && let Err(error) = restore(bound, &place, &files[..deleted], &pins).await
-        {
-            result = Err(TaskWorktreeError::Restore {
+        let removal = CheckoutRemoval {
+            folder: place.as_str(),
+            admin: admin.as_str(),
+            aside: aside.as_str(),
+            files: &files,
+            made: (&base, settings.as_deref()),
+            pins: &pins,
+        };
+        let (deleted, gone) = bound.remove_checkout(removal).await;
+        if matches!(gone, Ok(CheckoutOutcome::Removed)) {
+            return Ok((guard, writers));
+        }
+        let restore = restore(bound, &place, &files[..deleted], &pins);
+        let (failure, restored) = match gone {
+            Ok(CheckoutOutcome::Recover(recover)) => {
+                // The wait can outlive the app. Restore first, even if recovery later fails.
+                let restored = restore.await;
+                drop(writers);
+                let failure = recover.await.err();
+                drop(guard);
+                (failure, restored)
+            }
+            other => {
+                drop(guard);
+                (other.err(), restore.await)
+            }
+        };
+        let why = match failure {
+            Some(error) => not_removed(error),
+            None => idle_checkout(bound, &admin, (&base, settings.as_deref()))
+                .await
+                .err()
+                .unwrap_or(TaskWorktreeError::Dirty),
+        };
+        Err(match restored {
+            Ok(()) => why,
+            Err(error) => TaskWorktreeError::Restore {
                 why: why.to_string(),
                 error: error.to_string(),
-            });
-        }
-        result.map(|guard| (guard, writers))
+            },
+        })
     })
     .await
     .map_err(|error| TaskWorktreeError::Remove(error.to_string()))?
