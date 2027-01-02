@@ -65,7 +65,7 @@ pub enum LaunchError {
     Nul,
     #[error("Check the agent's launch arguments in Settings.")]
     SavedArguments,
-    #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
+    #[error("Cannot start {cli} with {flag}. Remove it from the launch arguments.")]
     Reserved { cli: AgentCli, flag: String },
     #[error("YOLO is available only for agents on this computer.")]
     NoRevocableMode,
@@ -296,13 +296,18 @@ fn interactive_yolo_args(cli: AgentCli, args: &[String], worker: bool) -> bool {
             let mut words = args.iter().map(String::as_str).peekable();
             let checked = std::iter::from_fn(|| {
                 let word = words.next()?;
-                if worker
-                    && matches!(word, "-c" | "--config")
-                    && words
-                        .next_if(|v| v.starts_with("model=") && v.len() > 6)
-                        .is_some()
-                {
-                    return Some("--model=override");
+                if worker {
+                    let model = |v: &str| v.starts_with("model=") && v.len() > 6;
+                    let override_model = match word {
+                        "-c" | "--config" => words.next_if(|v| model(v)).is_some(),
+                        _ => word
+                            .strip_prefix("-c")
+                            .or_else(|| word.strip_prefix("--config="))
+                            .is_some_and(model),
+                    };
+                    if override_model {
+                        return Some("--model=override");
+                    }
                 }
                 Some(word)
             });
@@ -468,7 +473,11 @@ fn flags(cli: AgentCli) -> Flags {
             takes_value: &['m', 'p', 'i', 'e'],
             ..NONE
         },
-        AgentCli::OpenCode | AgentCli::Custom => NONE,
+        AgentCli::OpenCode => Flags {
+            long: &["--auto", "--yolo", "--dangerously-skip-permissions"],
+            ..NONE
+        },
+        AgentCli::Custom => NONE,
     }
 }
 

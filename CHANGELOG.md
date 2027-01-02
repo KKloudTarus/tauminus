@@ -92,6 +92,10 @@ and this project adheres to
 
 ### Security
 
+- New agent and workers refuse OpenCode's `--auto`, `--yolo` and
+  `--dangerously-skip-permissions` because they turn off approvals. Remove
+  these flags from saved launch arguments in Settings before starting OpenCode
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - YOLO starts the exact program you granted, such as Codex's native binary,
   instead of the npm launcher that finds it, and checks its contents right
   before it starts. On Windows nothing can swap it in between. Grants from

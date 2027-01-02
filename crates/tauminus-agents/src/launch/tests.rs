@@ -265,6 +265,24 @@ async fn worker_arguments_keep_gemini_and_opencode_on_the_selected_session() {
 }
 
 #[tokio::test]
+async fn opencode_refuses_approval_bypasses_for_every_launch() {
+    let cli = AgentCli::OpenCode;
+    for flag in ["--auto", "--yolo", "--dangerously-skip-permissions"] {
+        let err = plan("opencode", &request(cli, &[flag])).unwrap_err();
+        assert_eq!(
+            err,
+            LaunchError::Reserved {
+                cli,
+                flag: flag.into()
+            }
+        );
+        assert!(err.to_string().contains(flag));
+        assert_worker_flag_refused(cli, &[flag], flag).await;
+        assert_worker_flag_refused(cli, &[&format!("{flag}=true")], flag).await;
+    }
+}
+
+#[tokio::test]
 async fn worker_opencode_refuses_operands_but_keeps_option_values() {
     let cli = AgentCli::OpenCode;
     for words in [
@@ -700,7 +718,7 @@ fn other_flags_values_and_operands_after_a_double_dash_pass() {
         (AgentCli::Codex, &["-mgpt-5-codex"]),
         (AgentCli::Codex, &["resume", "--last"]),
         (AgentCli::GeminiCli, &["-m", "gemini-2.5-pro", "--", "-y"]),
-        (AgentCli::OpenCode, &["--yolo", "-a"]),
+        (AgentCli::OpenCode, &["-a", "--", "--yolo"]),
     ];
     for (cli, args) in allowed {
         assert!(
@@ -1229,6 +1247,21 @@ async fn even_a_verified_local_grant_cannot_enable_yolo_on_a_saved_host() {
 
 #[tokio::test]
 async fn worker_codex_grant_keeps_model_overrides_and_checks_policy() {
+    check_worker_model_override(&["-c", "model=o3"]).await;
+    check_worker_model_override(&["--config", "model=o3"]).await;
+}
+
+#[tokio::test]
+async fn worker_codex_grant_keeps_attached_short_config() {
+    check_worker_model_override(&["-cmodel=o3"]).await;
+}
+
+#[tokio::test]
+async fn worker_codex_grant_keeps_attached_long_config() {
+    check_worker_model_override(&["--config=model=o3"]).await;
+}
+
+async fn check_worker_model_override(words: &[&str]) {
     let cli = AgentCli::Codex;
     let mut tool = found("/bin/codex");
     tool.version = Some("0.180.0".into());
@@ -1238,7 +1271,7 @@ async fn worker_codex_grant_keeps_model_overrides_and_checks_policy() {
     });
     inventory.found.lock().unwrap().insert(cli, Some(tool));
     let launcher = Launcher::new(inventory);
-    let mut req = request(cli, &["-c", "model=o3"]);
+    let mut req = request(cli, words);
     req.mode = AgentMode::Yolo;
     assert_eq!(
         launcher.plan(&HostRef::Local, "local", &req).await,
