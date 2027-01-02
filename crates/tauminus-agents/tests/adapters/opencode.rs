@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauminus_agents::adapter::{OpenCode, ServerIo};
 use tauminus_app::ports::{AgentAdapter, AgentEvents, Delivery, LaunchParts};
-use tauminus_domain::agent_call::AgentEvent;
+use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -243,4 +243,231 @@ async fn opencode_refuses_untrusted_or_missing_greetings() {
     });
     let error = adapter.launch(&context()).await.unwrap_err();
     assert!(error.contains("2.6.3"));
+}
+
+async fn event(stream: &mut TcpStream, kind: &str, seq: u64, data: Value) {
+    let payload = json!({"id":format!("evt_{seq}"),"type":kind,"data":data,"durable":{"seq":seq,"aggregateID":SESSION,"version":1}});
+    stream
+        .write_all(format!("data: {payload}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn execution(stream: &mut TcpStream, name: &str, seq: u64) {
+    event(
+        stream,
+        &format!("session.execution.{name}"),
+        seq,
+        json!({"sessionID":SESSION}),
+    )
+    .await;
+}
+
+fn working(id: &str) -> (AgentEvent, Option<String>) {
+    (AgentEvent::Working, Some(id.into()))
+}
+
+async fn messages(server: &Server, rows: Value) {
+    let (socket, _) = request(
+        &server.http,
+        &format!("GET /api/session/{SESSION}/message?order=desc"),
+    )
+    .await;
+    respond(socket, 200, &json!({"data":rows}).to_string()).await;
+}
+
+#[tokio::test]
+async fn only_the_current_execution_of_our_session_can_answer() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    event(
+        &mut stream,
+        "session.execution.started",
+        99,
+        json!({"sessionID":"ses_other"}),
+    )
+    .await;
+    execution(&mut stream, "started", 1).await;
+    assert_eq!(server.next().await, working("evt_1"));
+    execution(&mut stream, "started", 4).await;
+    assert_eq!(server.next().await, working("evt_4"));
+    execution(&mut stream, "failed", 3).await;
+    event(
+        &mut stream,
+        "session.execution.succeeded",
+        100,
+        json!({"sessionID":"ses_other"}),
+    )
+    .await;
+    for seq in [5, 6] {
+        let (id, outcome) = server.deliver(200).await;
+        assert_eq!(outcome, Ok(Delivery::Delivered));
+        event(
+            &mut stream,
+            "session.inbox.delivered",
+            seq,
+            json!({"sessionID":SESSION,"inboxID":id}),
+        )
+        .await;
+        assert_eq!(server.next().await, working("evt_4"));
+    }
+    execution(&mut stream, "succeeded", 7).await;
+    let rows = json!([
+        {"type":"assistant","finish":"stop","content":[{"type":"text","text":"later"}]},
+        {"id":"msg_7","type":"idle","outcome":"succeeded"},
+        {"type":"assistant","finish":"tool-calls","content":[]},
+        {"type":"assistant","finish":"stop","content":[{"type":"text","text":"answer"},{"type":"tool","text":"hidden"},{"type":"text","text":"文"}]},
+        {"type":"assistant","finish":"stop","content":[{"type":"text","text":"early"}]},
+        {"id":"msg_3","type":"idle","outcome":"failed"}
+    ]);
+    messages(&server, rows.clone()).await;
+    assert_eq!(
+        server.next().await,
+        (
+            AgentEvent::Stopped(Reason::Finished, Some("answer\n文".into())),
+            Some("evt_4".into())
+        )
+    );
+    execution(&mut stream, "succeeded", 7).await;
+    execution(&mut stream, "started", 8).await;
+    assert_eq!(server.next().await, working("evt_8"));
+    execution(&mut stream, "succeeded", 9).await;
+    messages(
+        &server,
+        json!([{"id":"msg_9","type":"idle","outcome":"succeeded"},rows[1],rows[3]]),
+    )
+    .await;
+    assert_eq!(
+        server.next().await,
+        (
+            AgentEvent::Stopped(Reason::Finished, None),
+            Some("evt_8".into())
+        )
+    );
+}
+
+#[tokio::test]
+async fn interruption_failure_and_lost_server_never_repeat_an_answer() {
+    let mut server = Server::new().await;
+    let (mut stream, parts) = server.open().await;
+    execution(&mut stream, "started", 1).await;
+    assert_eq!(server.next().await, working("evt_1"));
+    execution(&mut stream, "interrupted", 2).await;
+    assert_eq!(
+        server.next().await,
+        (AgentEvent::Stopped(Reason::Esc, None), Some("evt_1".into()))
+    );
+    for (seq, detail) in [(3, "model failed"), (5, parts.env[0].1.as_str())] {
+        execution(&mut stream, "started", seq).await;
+        let id = format!("evt_{seq}");
+        assert_eq!(server.next().await, working(&id));
+        execution(&mut stream, "failed", seq + 1).await;
+        messages(&server,json!([{"id":format!("msg_{}",seq+1),"type":"idle","outcome":"failed","error":{"message":detail}}])).await;
+        let (AgentEvent::Stopped(Reason::Error(message), None), turn) = server.next().await else {
+            panic!()
+        };
+        assert_eq!(turn, Some(id));
+        if seq == 3 {
+            assert_eq!(message, "model failed");
+        }
+        assert!(!message.contains(&parts.env[0].1));
+    }
+    drop(stream);
+    server.lost().await;
+}
+
+impl Server {
+    async fn lost(&self) {
+        timeout(WAIT, async {
+            while !self
+                .adapter
+                .deliver("bad sender")
+                .await
+                .unwrap_err()
+                .contains("connection lost")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            self.adapter
+                .deliver(&context().task.unwrap())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_stream_cannot_deliver_again() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let _ = stream.write_all(&vec![b'x'; 300_000]).await;
+    server.lost().await;
+}
+
+#[tokio::test]
+async fn only_the_checked_inbox_and_its_answer_count_as_settings_evidence() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let task = "[tauminus from Settings]\nReply with the word OK. Do not use any tools.";
+    let post = async {
+        let (socket, body) = request(
+            &server.http,
+            &format!("POST /api/session/{SESSION}/synthetic"),
+        )
+        .await;
+        respond(socket, 200, "{}").await;
+        body["id"].clone()
+    };
+    let (id, result) = tokio::join!(post, server.adapter.deliver(task));
+    assert_eq!(result, Ok(Delivery::Delivered));
+    assert_eq!(server.adapter.check(), (false, false));
+    event(
+        &mut stream,
+        "session.inbox.delivered",
+        1,
+        json!({"sessionID":SESSION,"inboxID":"other"}),
+    )
+    .await;
+    assert_eq!(server.next().await, working("evt_1"));
+    assert_eq!(server.adapter.check(), (false, false));
+    event(
+        &mut stream,
+        "session.inbox.delivered",
+        2,
+        json!({"sessionID":SESSION,"inboxID":id}),
+    )
+    .await;
+    assert_eq!(server.next().await, working("evt_1"));
+    assert_eq!(server.adapter.check(), (true, false));
+    execution(&mut stream, "started", 3).await;
+    assert_eq!(server.next().await, working("evt_1"));
+    execution(&mut stream, "succeeded", 4).await;
+    messages(&server,json!([{"type":"idle","id":"msg_4","outcome":"succeeded"},{"type":"assistant","finish":"stop","content":[{"type":"text","text":"OK"}]}])).await;
+    assert_eq!(
+        server.next().await,
+        (
+            AgentEvent::Stopped(Reason::Finished, Some("OK".into())),
+            Some("evt_1".into())
+        )
+    );
+    assert_eq!(server.adapter.check(), (true, true));
+}
+
+#[tokio::test]
+async fn an_ended_launch_closes_stdin_even_if_the_card_stays() {
+    let mut server = Server::new().await;
+    let (_stream, _) = server.open().await;
+    server.adapter.close();
+    assert_eq!(
+        timeout(WAIT, server.stdin.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(server.adapter.deliver("x").await.is_err());
 }

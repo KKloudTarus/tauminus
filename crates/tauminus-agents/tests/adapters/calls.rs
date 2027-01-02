@@ -513,7 +513,7 @@ async fn opencode_headless_decodes_at_exit_and_resumes_the_same_worker() {
         calls.read(shell(), &id).await,
         Ok(Read::Answer("BLUE\n文".into()))
     );
-    let send = calls.send(shell(), &id, "again");
+    let follow_up = calls.send(shell(), &id, "again");
     let resume = async {
         let next = opening(&mut rx).await;
         assert_eq!(next.ctx.token, token);
@@ -531,7 +531,7 @@ async fn opencode_headless_decodes_at_exit_and_resumes_the_same_worker() {
         next.opened.send(()).unwrap();
         next.ctx.session
     };
-    let (sent, session) = tokio::join!(send, resume);
+    let (sent, session) = tokio::join!(follow_up, resume);
     assert_eq!(sent, Ok(Sent::Delivered));
     let wait = calls.wait(shell(), Some(&id));
     tokio::pin!(wait);

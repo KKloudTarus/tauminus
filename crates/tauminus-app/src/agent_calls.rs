@@ -1374,6 +1374,7 @@ impl AgentCalls {
             Change::Conversation => drop(self.write(LinkWrite::Put(entry.link()))),
             Change::Stopped => entry.turns += 1,
             Change::Ended => {
+                entry.adapter.close();
                 entry.turns += 1;
                 entry.open = false;
                 entry.task = None;

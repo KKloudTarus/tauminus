@@ -5408,6 +5408,10 @@ pub enum Delivery {
 
 /// The CLI-specific side of one launch, and the connection to it.
 pub trait AgentAdapter: Send + Sync {
+    /// Release a terminal's channel when the launch ends, even if its result is retained.
+    /// Runs under the call-tree lock, without I/O or callbacks.
+    fn close(&self) {}
+
     /// Decode a finished run into its conversation and answer. No I/O or callbacks.
     fn headless_output(
         &self,

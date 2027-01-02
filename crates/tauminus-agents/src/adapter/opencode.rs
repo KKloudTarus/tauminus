@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
-use tauminus_domain::agent_call::AgentEvent;
+use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::time::timeout;
 
@@ -21,11 +21,12 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_LINE: usize = 256 * 1024;
 type Starter = dyn Fn(&[String], &str, &str) -> Result<ServerIo, String> + Send + Sync;
 
-/// One OpenCode launch.
+/// One `OpenCode` launch.
 pub struct OpenCode {
     events: AgentEvents,
     start: Box<Starter>,
     server: Mutex<Option<Connection>>,
+    check: Arc<Mutex<Check>>,
 }
 
 impl fmt::Debug for OpenCode {
@@ -35,6 +36,15 @@ impl fmt::Debug for OpenCode {
 }
 
 impl OpenCode {
+    /// Whether Settings' test reached the inbox and that exact turn supplied an answer.
+    pub fn check(&self) -> (bool, bool) {
+        let check = self
+            .check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (check.turn.is_some(), check.answered)
+    }
+
     /// The starter takes server arguments, working directory and the password for the environment.
     pub fn new(
         events: AgentEvents,
@@ -44,6 +54,7 @@ impl OpenCode {
             events,
             start: Box::new(start),
             server: Mutex::default(),
+            check: Arc::default(),
         }
     }
 }
@@ -113,6 +124,10 @@ impl AgentAdapter for OpenCode {
         Ok((Some(session.ok_or(INVALID)?), Some(parts.join("\n"))))
     }
 
+    fn close(&self) {
+        self.server.lock().unwrap().take();
+    }
+
     fn hook(&self, _: &Hook, _: &str, _: &[String]) -> Result<HookReply, String> {
         Ok(HookReply::default())
     }
@@ -136,7 +151,15 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const REQUIRED: &str = "OpenCode 2.6.3 with serve --stdio is required";
 const LOST: &str = "OpenCode server connection lost";
 
+#[derive(Default)]
+struct Check {
+    inbox: Option<String>,
+    turn: Option<String>,
+    answered: bool,
+}
+
 struct Api {
+    check: Arc<Mutex<Check>>,
     client: Client,
     base: String,
     password: String,
@@ -198,6 +221,12 @@ impl Api {
                 .map_err(|_| "Cannot create message ID")?
                 .as_str()
         );
+        if sender == "Settings" {
+            *self.check.lock().unwrap() = Check {
+                inbox: Some(id.clone()),
+                ..Check::default()
+            };
+        }
         let request = self.request(Method::POST, &format!("session/{}/synthetic", self.session))
             .json(&json!({"id":id,"text":text,"description":format!("Message from {sender}"),"delivery":"queue"}));
         let response = Self::send(request.timeout(DEADLINE)).await?;
@@ -206,6 +235,26 @@ impl Api {
         }
         Ok(Delivery::Delivered)
     }
+}
+
+fn client() -> Result<Client, String> {
+    // Workspace reqwest uses rustls without a process-wide provider. This client only speaks HTTP.
+    #[expect(deprecated, reason = "workspace rustls uses ring until #1155")]
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| "Could not configure OpenCode client")?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEADLINE)
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| "Cannot create OpenCode client".to_owned())
 }
 
 impl OpenCode {
@@ -234,24 +283,9 @@ impl OpenCode {
             .and_then(|s| s.trim_end_matches('/').parse().ok())
             .filter(|addr: &std::net::SocketAddr| addr.ip().is_loopback() && addr.port() != 0)
             .ok_or("Expected a loopback OpenCode server URL")?;
-        // Workspace reqwest uses rustls without a process-wide provider. This client only speaks HTTP.
-        #[expect(deprecated, reason = "workspace rustls uses ring until #1155")]
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "Could not configure OpenCode client")?
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-        let client = Client::builder()
-            .tls_backend_preconfigured(tls)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEADLINE)
-            .read_timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|_| "Cannot create OpenCode client")?;
+        let client = client()?;
         let mut api = Api {
+            check: Arc::clone(&self.check),
             client,
             base: format!("http://{endpoint}"),
             password,
@@ -277,16 +311,16 @@ impl OpenCode {
             )
             .json(&json!({"value":ctx.intro}));
         Api::body(instructions).await?;
-        let mut stream = Api::send(
+        let stream = Api::send(
             api.request(Method::GET, "event")
                 .header("Accept", "text/event-stream"),
         )
         .await?;
-        if !stream
+        if stream
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
+            .is_none_or(|s| s.split(';').next() != Some("text/event-stream"))
         {
             return Err("Expected an OpenCode event stream".into());
         }
@@ -302,12 +336,164 @@ impl OpenCode {
         };
         (self.events)(AgentEvent::Started(api.session.clone()), None);
         let api = Arc::new(api);
-        let task = tokio::spawn(async move { while let Ok(Some(_)) = stream.chunk().await {} });
+        let stream_api = Arc::clone(&api);
+        let events = Arc::clone(&self.events);
+        let task = tokio::spawn(async move {
+            stream_api.follow(stream, events).await;
+        });
         *self.server.lock().unwrap() = Some(Connection {
             api,
             _input: input,
             task,
         });
         Ok(parts)
+    }
+}
+
+// OpenCode 2.6.3 numbers durable events within a session. A delivered inbox item
+// can precede the execution start or steer a turn that already has one.
+#[derive(Default)]
+struct Execution {
+    seq: Option<u64>,
+    turn: Option<String>,
+    started: bool,
+}
+
+impl Api {
+    async fn follow(&self, mut stream: Response, events: AgentEvents) {
+        let mut execution = Execution::default();
+        let mut line = Vec::new();
+        let mut frame = Vec::new();
+        while let Ok(Some(chunk)) = stream.chunk().await {
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                if part.len() > MAX_LINE - line.len() {
+                    return;
+                }
+                line.extend_from_slice(part);
+                if !line.ends_with(b"\n") {
+                    continue;
+                }
+                line.pop();
+                if line.ends_with(b"\r") {
+                    line.pop();
+                }
+                if line.is_empty() && !frame.is_empty() {
+                    let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
+                        return;
+                    };
+                    self.event(&event, &mut execution, &events).await;
+                    frame.clear();
+                } else if let Some(data) = line.strip_prefix(b"data:") {
+                    if frame.len() + data.len() + 1 > MAX_LINE {
+                        return;
+                    }
+                    frame.extend_from_slice(data);
+                    frame.push(b'\n');
+                }
+                line.clear();
+            }
+        }
+    }
+
+    async fn event(&self, event: &Value, run: &mut Execution, events: &AgentEvents) {
+        let data = &event["data"];
+        if data["sessionID"] != self.session {
+            return;
+        }
+        let Some(seq) = event["durable"]["seq"].as_u64() else {
+            return;
+        };
+        if run.seq.is_some_and(|last| seq <= last) {
+            return;
+        }
+        run.seq = Some(seq);
+        let Some(id) = event["id"]
+            .as_str()
+            .filter(|id| id.starts_with("evt_") && id.len() <= 128 && !id.contains(&self.password))
+        else {
+            return;
+        };
+        let kind = event["type"].as_str().unwrap_or_default();
+        let reason = match kind {
+            "session.inbox.delivered" | "session.execution.started" => {
+                let start = kind == "session.execution.started";
+                if run.turn.is_none() || (start && run.started) {
+                    run.turn = Some(id.to_owned());
+                }
+                run.started |= start;
+                if !start && let Some(inbox) = data["inboxID"].as_str() {
+                    let mut check = self.check.lock().unwrap();
+                    if check.inbox.as_deref() == Some(inbox) {
+                        check.inbox = None;
+                        check.turn.clone_from(&run.turn);
+                    }
+                }
+                events(AgentEvent::Working, run.turn.as_deref());
+                return;
+            }
+            "session.execution.succeeded" => Reason::Finished,
+            "session.execution.interrupted" => Reason::Esc,
+            "session.execution.failed" => Reason::Error("OpenCode execution failed".into()),
+            _ => return,
+        };
+        let Some(turn) = run.turn.take() else {
+            return;
+        };
+        run.started = false;
+        let stopped = if matches!(reason, Reason::Esc) {
+            AgentEvent::Stopped(reason, None)
+        } else {
+            self.result(id, reason).await
+        };
+        if matches!(stopped, AgentEvent::Stopped(Reason::Finished, Some(_))) {
+            let mut check = self.check.lock().unwrap();
+            if check.turn.as_ref() == Some(&turn) {
+                check.answered = true;
+            }
+        }
+        events(stopped, Some(&turn));
+    }
+
+    async fn result(&self, id: &str, reason: Reason) -> AgentEvent {
+        let request = self.request(
+            Method::GET,
+            &format!("session/{}/message?order=desc", self.session),
+        );
+        let Ok(bytes) = Self::body(request).await else {
+            return AgentEvent::Stopped(
+                Reason::Error("Cannot read OpenCode messages".into()),
+                None,
+            );
+        };
+        let Ok(page) = serde_json::from_slice::<Value>(&bytes) else {
+            return AgentEvent::Stopped(Reason::Error("Invalid OpenCode messages".into()), None);
+        };
+        // Each idle marker is the terminal event's id with evt_ replaced by msg_.
+        let marker = id.replacen("evt_", "msg_", 1);
+        let mut items = page["data"].as_array().into_iter().flatten();
+        let Some(idle) = items.find(|item| item["type"] == "idle" && item["id"] == marker) else {
+            return AgentEvent::Stopped(reason, None);
+        };
+        if matches!(reason, Reason::Error(_)) {
+            let detail = idle["error"]["message"]
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains(&self.password))
+                .map_or(reason, |s| Reason::Error(s.chars().take(2000).collect()));
+            return AgentEvent::Stopped(detail, None);
+        }
+        let answer = items
+            .take_while(|m| m["type"] != "idle")
+            .find(|m| m["type"] == "assistant" && m["finish"] == "stop")
+            .and_then(|m| m["content"].as_array())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty() && !s.contains(&self.password));
+        AgentEvent::Stopped(reason, answer)
     }
 }
