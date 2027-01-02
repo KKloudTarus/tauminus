@@ -31,6 +31,10 @@ pub fn plain_launch_token() -> Result<LaunchToken, AgentRuntimeError> {
     system_random_bytes().map(LaunchToken::from_bytes)
 }
 
+pub(crate) fn fresh_uuid() -> Result<String, AgentRuntimeError> {
+    new_conversation(random_bytes()).map(|id| id.as_str().to_owned())
+}
+
 /// A version 4 UUID from 16 random bytes: what Claude Code takes as a
 /// conversation id.
 fn new_conversation(entropy: Option<[u8; 16]>) -> Result<AgentRef, AgentRuntimeError> {

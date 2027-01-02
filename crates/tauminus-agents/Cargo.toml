@@ -20,11 +20,18 @@ serde_json.workspace = true
 tauminus-app.workspace = true
 tauminus-domain.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-toml.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+toml = { workspace = true, features = ["display"] }
 tracing.workspace = true
 unicode-width.workspace = true
 vte.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Same MIT implementation of AF_UNIX used by the holder.
+uds_windows = "=1.2.1"
 
 [dev-dependencies]
 tauminus-app = { workspace = true, features = ["testing"] }
