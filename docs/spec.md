@@ -1632,10 +1632,34 @@ The app can update itself. It only checks agent CLIs on a host.
 - An agent run can be replayed from its recording, with its tool calls on the
   timeline (section 16).
 - Removing a worktree asks first and states whether its branch and changes
-  are kept.
-- An agent's worktree starts at the caller's commit without an upstream or
-  setup commands. Stale branch settings block it. It stays until someone
-  removes it in Task worktrees.
+  are kept. An agent starts at the caller's commit without an upstream or
+  setup commands. Stale branch settings block creation. The cleanup of an
+  ended agent removes an unchanged checkout and its branch. Nothing calls it
+  yet. Changes, ignored files,
+  unfinished operations or any setting under the branch's name stop cleanup.
+  So do worktree settings Git did not copy, a log that names another commit
+  and files behind a clean filter.
+  Each file is compared once more under a private name before it is deleted,
+  so an edit made meanwhile stops cleanup too, and so does a program that can
+  still write to a file. Linux and Windows say whether one can on a local
+  disk. On Linux that is ext, XFS, Btrfs, F2FS, ZFS, tmpfs or overlayfs.
+  Elsewhere, on macOS and, from Windows, in WSL the checkout stays. So does
+  one with a file that has a second name (hard link). On Linux, Tauminus
+  checks the file lease once just after unlinking the file. If it detects a
+  writer, it keeps the original open until the writer closes, then copies
+  the saves back. A writer that never closes keeps cleanup pending. Quitting
+  before it closes loses saves made after unlink. If a program resolved the
+  path before the rename but opens the file after the check, its save is
+  lost even if Tauminus stays open. If recovery fails,
+  the error says where to find the file and how long it remains available.
+  Git holds the branch while its log is read for the last time and deletes it
+  only if the log names no other commit.
+  After a move the checkout stays at its hidden path if cleanup stops.
+  Task worktrees lists hidden checkouts and private branches with their
+  commits, also when a private branch was renamed since, as long as Git keeps
+  its log. A branch that could
+  not be deleted keeps its private name. An uncertain location is marked as
+  such.
 - Worktrees isolate files, not shared resources: two worktrees can still
   compete for a port, a database or a service, and the app says so when it
   sees a conflict.

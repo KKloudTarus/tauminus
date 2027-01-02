@@ -117,12 +117,12 @@ pub(super) async fn register(
     if output.code == Some(0) {
         if start != "HEAD" {
             made_at(bound, tree, start, origin).await?;
-            // Git can include settings only where this branch is checked out.
-            if !matches!(
-                has_settings(bound, &tree.path, &tree.branch, origin).await,
-                Ok(false)
-            ) {
-                let why = format!("Check the Git section branch.{}.", tree.branch);
+            let why = match included_settings(bound, tree, origin).await {
+                Ok(false) => None,
+                Ok(true) => Some(format!("Check the Git section branch.{}.", tree.branch)),
+                Err(_) => Some("The new checkout changed while it was checked.".to_owned()),
+            };
+            if let Some(why) = why {
                 return Err(interrupted(tree, ExecError::Unresolved(why)));
             }
         }
@@ -137,7 +137,22 @@ pub(super) async fn register(
     Err(interrupted(tree, source))
 }
 
-async fn has_settings(
+/// Git can include settings only where this branch is checked out, so HEAD must not move
+/// before they are read.
+async fn included_settings(
+    bound: &dyn BoundHostExec,
+    tree: &TaskWorktree,
+    origin: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let admin = super::git_directory(bound, &tree.path, "--absolute-git-dir", origin)
+        .await?
+        .ok_or(TaskWorktreeError::Selection)?;
+    let mut pins = origin.to_vec();
+    super::pin_selected_head(bound, &tree.path, &admin, &tree.branch, &mut pins).await?;
+    has_settings(bound, &tree.path, &tree.branch, &pins).await
+}
+
+pub(super) async fn has_settings(
     bound: &dyn BoundHostExec,
     folder: &HostPath,
     branch: &str,
@@ -145,17 +160,37 @@ async fn has_settings(
 ) -> Result<bool, TaskWorktreeError> {
     let pattern = format!(r"^branch\.{branch}\.");
     let args = ["config", "--name-only", "--get-regexp", &pattern];
-    let mut request = crate::project_git::request(folder, &args, 16_384, Duration::from_secs(15))
-        .with_stderr(256);
-    request.pins = origin.to_vec();
-    match bound.run(request).await {
-        Ok(output) if super::missing_setting(&output) => Ok(false),
-        Ok(output) if super::complete_read(&output) => Ok(true),
-        _ => Err(TaskWorktreeError::Check),
-    }
+    optional_read(bound, folder, &args, origin)
+        .await
+        .map(|settings| !settings.is_empty())
+        .ok_or(TaskWorktreeError::Check)
 }
 
-async fn made_at(
+pub(super) async fn optional_read(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    args: &[&str],
+    pins: &[PathPin],
+) -> Option<String> {
+    let mut request =
+        crate::project_git::request(root, args, 16_384, Duration::from_secs(15)).with_stderr(256);
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.ok()?;
+    if super::missing_setting(&output) {
+        return Some(String::new());
+    }
+    if !super::complete_read(&output) {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim_end()
+            .to_owned(),
+    )
+}
+
+pub(super) async fn made_at(
     bound: &dyn BoundHostExec,
     tree: &TaskWorktree,
     commit: &str,
@@ -238,6 +273,7 @@ mod tests {
             branch: "task/review".into(),
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
+            recovery: None,
         };
         let error = register(&bound, &root, &tree, start, &[])
             .await

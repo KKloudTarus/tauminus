@@ -14,10 +14,10 @@ use std::time::Duration;
 #[cfg(windows)]
 use process_job::Child;
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
-    FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
-    MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
-    PinnedFile, SubFolder, exec_cancelled, sha256_hex,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutOutcome, CheckoutRemoval, DirIdentity,
+    ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, GitIndexTransaction,
+    GitReadSnapshot, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES,
+    MAX_SCAN, OutputLimit, PathPin, PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
 };
 use tauminus_app::search_path;
 use tauminus_domain::{HostPath, HostRef, OsFamily};
@@ -188,12 +188,116 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
+    #[cfg(windows)]
+    fn has_folder_links<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move {
+            let folder = PathBuf::from(folder);
+            tokio::task::spawn_blocking(move || folder_links(&folder))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,
         cancel: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.slots, request, cancel, None)
+    }
+
+    fn check_locked_index(
+        &self,
+        request: ExecRequest,
+        lock: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
+        let slots = Arc::clone(&self.slots);
+        Box::pin(async move {
+            let (_alive, gone) = watch::channel(false);
+            tokio::spawn(async move {
+                let guard = tokio::task::spawn_blocking(move || CheckoutIndexLock::take(lock))
+                    .await
+                    .map_err(|error| ExecError::ScopeChanged(error.to_string()))??;
+                let output = local_run(&slots, request, Some(gone), None).await?;
+                Ok((output, Box::new(guard) as StoreLock))
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
+    fn idle_checkout<'a>(
+        &'a self,
+        admin: &'a str,
+        (base, settings): (&'a str, Option<&'a str>),
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let admin = PathBuf::from(admin);
+        let (base, settings) = (base.to_owned(), settings.map(str::to_owned));
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                idle_checkout(&admin, None, (&base, settings.as_deref()))
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+            .map_err(not_removed)
+        })
+    }
+
+    fn checkout_files<'a>(
+        &'a self,
+        folder: &'a str,
+        listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
+        let folder = PathBuf::from(folder);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || removal::files(&folder, &listed))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+                .map_err(not_removed)
+        })
+    }
+
+    fn remove_checkout<'a>(
+        &'a self,
+        removal: CheckoutRemoval<'a>,
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
+        let CheckoutRemoval {
+            folder,
+            admin,
+            aside,
+            ..
+        } = removal;
+        let [folder, admin, aside] = [folder, admin, aside].map(PathBuf::from);
+        let files = removal.files.clone();
+        let (base, settings) = removal.made;
+        let (base, settings) = (base.to_owned(), settings.map(str::to_owned));
+        let pins = removal.pins.to_vec();
+        let all = files.len();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut deleted = 0;
+                let gone = remove_checkout(
+                    &folder,
+                    (&admin, &aside),
+                    (&files, &mut deleted),
+                    (&base, settings.as_deref()),
+                    &pins,
+                );
+                (deleted, gone)
+            })
+            .await
+            .unwrap_or_else(|error| (all, Err(ExecError::ScopeChanged(error.to_string()))))
+        })
+    }
+
+    fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        let path = PathBuf::from(path);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+                .map_err(not_removed)
+        })
     }
 
     fn run_git_branch_merge(
@@ -243,6 +347,383 @@ impl BoundHostExec for LocalBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.slots, request, None, Some(git_dir))
     }
+}
+
+struct CheckoutIndexLock {
+    path: PathBuf,
+    id: DirIdentity,
+}
+
+impl CheckoutIndexLock {
+    fn take(path: String) -> Result<Self, ExecError> {
+        let path = PathBuf::from(path);
+        let created = std::fs::File::create_new(&path).map_err(not_removed)?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = created.metadata().map_err(not_removed)?;
+            DirIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        };
+        #[cfg(windows)]
+        let id = process_job::created_file_id(&created).map_err(not_removed)?;
+        Ok(Self { path, id })
+    }
+}
+
+impl Drop for CheckoutIndexLock {
+    fn drop(&mut self) {
+        if open_pinned_file(&self.path).is_ok_and(|(_, id)| id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// `held`: the lock file in `admin` that is ours.
+fn idle_checkout(
+    admin: &Path,
+    held: Option<&str>,
+    (base, settings): (&str, Option<&str>),
+) -> std::io::Result<bool> {
+    let mut folders = vec![admin.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Ok(false);
+            };
+            if folder == admin && Some(name) == held && kind.is_file() {
+                continue;
+            }
+            if entry.path().extension().is_some_and(|end| end == "lock") || kind.is_symlink() {
+                return Ok(false);
+            }
+            if kind.is_dir() {
+                if folder == admin && !matches!(name, "logs" | "refs") {
+                    return Ok(false);
+                }
+                folders.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                // The socket holds nothing.
+                if folder == admin && name == "fsmonitor--daemon.ipc" {
+                    continue;
+                }
+                return Ok(false);
+            }
+            // It goes with the record, and so would what a program still writes to it.
+            let (mut file, _) = removal::unwritten(&entry.path())?;
+            let shared_index = name
+                .strip_prefix("sharedindex.")
+                .is_some_and(|id| is_object_id(id.as_bytes()));
+            if folder == admin
+                && (shared_index || matches!(name, "HEAD" | "index" | "commondir" | "gitdir"))
+            {
+                // The other checks read these through Git.
+                continue;
+            }
+            let mut text = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut text)?;
+            let ours = if folder == admin {
+                match name {
+                    "ORIG_HEAD" => text.trim_ascii_end() == base.as_bytes(),
+                    "FETCH_HEAD" => lines(&text).all(|line| {
+                        line.split(|byte| *byte == b'\t')
+                            .next()
+                            .is_some_and(is_object_id)
+                    }),
+                    "config.worktree" => settings == Some(sha256_hex(&text).as_str()),
+                    _ => false,
+                }
+            } else {
+                // A commit made here and left again can have its name in this log alone.
+                folder == admin.join("logs")
+                    && name == "HEAD"
+                    && tauminus_app::ports::log_names_only(&text, base)
+            };
+            if !ours {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+fn is_object_id(id: &[u8]) -> bool {
+    matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+fn only_idle_worktree_metadata_allows_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let admin = temp.path();
+    std::fs::create_dir_all(admin.join("refs/worktree/deep")).unwrap();
+    std::fs::create_dir(admin.join("logs")).unwrap();
+    let (base, other, none) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+    for (file, text) in [
+        ("HEAD", String::new()),
+        ("index", String::new()),
+        ("commondir", String::new()),
+        ("gitdir", String::new()),
+        ("ORIG_HEAD", format!("{base}\n")),
+        (
+            "FETCH_HEAD",
+            format!("{other}\tnot-for-merge\tbranch 'side' of origin\n"),
+        ),
+        (
+            "logs/HEAD",
+            format!("{none} {base} a <b> 1 +0000\n{base} {base} a <b> 2 +0000\treset\n"),
+        ),
+        (&format!("sharedindex.{other}"), String::new()),
+    ] {
+        removal::write(admin.join(file), text);
+    }
+    let idle_checkout =
+        |admin: &Path, held, settings| idle_checkout(admin, held, (&base, settings));
+    assert!(idle_checkout(admin, None, None).unwrap());
+    let settings = admin.join("config.worktree");
+    removal::write(&settings, "as made");
+    let made = sha256_hex(b"as made");
+    assert!(idle_checkout(admin, None, Some(&made)).unwrap());
+    assert!(!idle_checkout(admin, None, None).unwrap());
+    removal::write(&settings, "changed");
+    assert!(!idle_checkout(admin, None, Some(&made)).unwrap());
+    std::fs::remove_file(settings).unwrap();
+    for file in [
+        "logs/other",
+        "refs/worktree/deep/note",
+        "locked",
+        "index.lock",
+        "sharedindex.notes",
+        "sharedindex.abc.lock",
+        "fsmonitor--daemon.ipc",
+        "fsmonitor--daemon.notes",
+        "fsmonitor--daemon.lock",
+        "BISECT_START",
+        "NOTES_MERGE_REF",
+        "unknown",
+    ] {
+        let path = admin.join(file);
+        removal::write(&path, "keep");
+        assert!(!idle_checkout(admin, None, None).unwrap(), "{file}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+    }
+    let left = format!("{none} {base} a <b> 1 +0000\n{base} {other} a <b> 2 +0000\tcommit: work\n");
+    for (file, text) in [
+        ("ORIG_HEAD", other.as_str()),
+        ("ORIG_HEAD", "note"),
+        ("FETCH_HEAD", "note"),
+        ("logs/HEAD", "note"),
+        ("logs/HEAD", &left),
+    ] {
+        let path = admin.join(file);
+        let before = std::fs::read(&path).unwrap();
+        removal::write(&path, text);
+        assert!(!idle_checkout(admin, None, None).unwrap(), "{file}: {text}");
+        removal::write(&path, before);
+    }
+    assert!(idle_checkout(admin, None, None).unwrap());
+    std::fs::create_dir(admin.join("rebase-merge")).unwrap();
+    assert!(!idle_checkout(admin, None, None).unwrap());
+}
+
+// Folders go by plain `rmdir`, which keeps one that holds a file nobody checked.
+fn remove_checkout(
+    folder: &Path,
+    (admin, aside): (&Path, &Path),
+    (files, deleted): (&[(Vec<u8>, String)], &mut usize),
+    made: (&str, Option<&str>),
+    pins: &[PathPin],
+) -> Result<CheckoutOutcome, ExecError> {
+    let link = folder.join(".git");
+    let changed = || ExecError::ScopeChanged("The checkout link changed.".into());
+    let pinned = |folder: &Path| {
+        pins.iter()
+            .any(|pin| matches!(pin, PathPin::Dir { path, .. } if Path::new(path) == folder))
+    };
+    if !pinned(folder)
+        || !pinned(admin)
+        || !pins
+            .iter()
+            .any(|pin| matches!(pin, PathPin::FileSnapshot { path, .. } if Path::new(path) == link))
+    {
+        return Err(changed());
+    }
+    verify_pins(pins)?;
+    let held = folder.join(aside.file_name().ok_or_else(changed)?);
+    let outcome = removal::remove_files(folder, files, &held, deleted).map_err(not_removed)?;
+    if !matches!(outcome, CheckoutOutcome::Removed) {
+        return Ok(outcome);
+    }
+    for entry in std::fs::read_dir(folder).map_err(not_removed)? {
+        let entry = entry.map_err(not_removed)?;
+        // A link to a folder is not a folder here, so it is not followed.
+        if entry.path() != link && entry.file_type().map_err(not_removed)?.is_dir() {
+            remove_empty_folders(&entry.path()).map_err(not_removed)?;
+        }
+    }
+    let saved = inspect_file(link.to_str().ok_or_else(changed)?)?.ok_or_else(changed)?;
+    verify_pins(pins)?;
+    // Git deletes a checkout's record with whatever a late command put there. Under
+    // another name it gets nothing more, so what it holds now is all there is.
+    std::fs::rename(admin, aside).map_err(not_removed)?;
+    let mut moved = pins.to_vec();
+    moved.retain_mut(|pin| match pin {
+        PathPin::FileSnapshot { path, .. } => match Path::new(path).strip_prefix(admin) {
+            Ok(file) => {
+                *path = aside.join(file).to_string_lossy().into_owned();
+                true
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    });
+    let removed = match verify_pins(&moved) {
+        Ok(()) => remove_unrecorded(folder, &link, &saved.bytes, (admin, aside), made)
+            .map_err(not_removed),
+        Err(error) => Err(error),
+    };
+    if matches!(removed, Ok(true)) {
+        let _ = std::fs::remove_file(aside.join(INDEX_LOCK));
+    } else {
+        put_back(aside, admin).map_err(|error| {
+            ExecError::Unresolved(format!(
+                "{} could not get its name back from {}. {error}",
+                admin.display(),
+                aside.display()
+            ))
+        })?;
+    }
+    removed.map(|gone| {
+        if gone {
+            CheckoutOutcome::Removed
+        } else {
+            CheckoutOutcome::Kept
+        }
+    })
+}
+
+const INDEX_LOCK: &str = "index.lock";
+
+fn remove_unrecorded(
+    folder: &Path,
+    link: &Path,
+    saved: &[u8],
+    (admin, aside): (&Path, &Path),
+    made: (&str, Option<&str>),
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+
+    if !idle_checkout(aside, Some(INDEX_LOCK), made)? {
+        return Ok(false);
+    }
+    std::fs::remove_file(link)?;
+    // A command that ran before the rename makes the folder anew.
+    let error = if admin.symlink_metadata().is_ok() {
+        std::io::ErrorKind::DirectoryNotEmpty.into()
+    } else if let Err(error) = std::fs::remove_dir(folder) {
+        error
+    } else {
+        return Ok(true);
+    };
+    std::fs::File::create_new(link).and_then(|mut file| file.write_all(saved))?;
+    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Gives `aside` its name `admin` back, with what a late command put there meanwhile.
+fn put_back(aside: &Path, admin: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let Err(error) = std::fs::rename(aside, admin) else {
+            return Ok(());
+        };
+        tries += 1;
+        if tries == 5 || !admin.is_dir() {
+            return Err(error);
+        }
+        for entry in std::fs::read_dir(admin)? {
+            let entry = entry?;
+            let place = aside.join(entry.file_name());
+            if place.symlink_metadata().is_ok() {
+                return Err(error);
+            }
+            std::fs::rename(entry.path(), place)?;
+        }
+        std::fs::remove_dir(admin)?;
+    }
+}
+
+#[test]
+fn a_record_gets_its_name_back_with_what_came_meanwhile() {
+    let temp = tempfile::tempdir().unwrap();
+    let (admin, aside) = (temp.path().join("task"), temp.path().join("aside"));
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("HEAD"), "head").unwrap();
+    std::fs::create_dir_all(admin.join("NOTES_MERGE_WORKTREE")).unwrap();
+    std::fs::write(admin.join("NOTES_MERGE_WORKTREE/note"), "edit").unwrap();
+    put_back(&aside, &admin).unwrap();
+    assert_eq!(std::fs::read(admin.join("HEAD")).unwrap(), b"head");
+    let note = admin.join("NOTES_MERGE_WORKTREE/note");
+    assert_eq!(std::fs::read(note).unwrap(), b"edit");
+    assert!(!aside.exists());
+}
+
+fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_folders(&entry.path())?;
+        }
+    }
+    match std::fs::remove_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
+fn not_removed(error: std::io::Error) -> ExecError {
+    ExecError::ScopeChanged(error.to_string())
+}
+
+#[cfg(windows)]
+fn folder_links(folder: &Path) -> Result<bool, ExecError> {
+    use std::os::windows::fs::MetadataExt as _;
+    const DIRECTORY: u32 = 0x10;
+    let unread = |error: std::io::Error| {
+        ExecError::ScopeChanged(format!("could not scan the checkout: {error}"))
+    };
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).map_err(unread)? {
+            let entry = entry.map_err(unread)?;
+            let metadata = entry.metadata().map_err(unread)?;
+            if metadata.file_attributes() & DIRECTORY == 0 {
+                continue;
+            }
+            if metadata.file_type().is_symlink() {
+                return Ok(true);
+            }
+            folders.push(entry.path());
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
@@ -804,7 +1285,7 @@ async fn run_process_at(
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
-    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+    directory: Option<(&str, DirIdentity, StoreLock)>,
 ) -> Result<ExecOutput, ExecError> {
     // Keep the subprocess future off the caller's stack.
     Box::pin(run_child_at(
@@ -823,31 +1304,37 @@ async fn run_child_at(
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
-    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+    directory: Option<(&str, DirIdentity, StoreLock)>,
 ) -> Result<ExecOutput, ExecError> {
     tokio::pin!(cancellation);
     let setup = directory.is_some();
-    let (mut child, mut stdin, stdout, stderr, group) = spawn_process_at(
+    let (mut child, mut stdin, mut stdout, stderr, group) = spawn_process_at(
         &request,
         directory.as_ref().map(|(path, id, _)| (*path, *id)),
     )?;
     drop(directory); // The child now owns its cwd. Project edits may proceed while setup runs.
-    let input = request.stdin.take();
-    let write_input = async {
-        if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
-            if let Err(error) = pipe.write_all(&bytes).await
-                && request.atomic_stdin
-            {
-                return Err(ExecError::Spawn(format!(
-                    "could not deliver complete command input: {error}"
-                )));
-            }
-            let _ = pipe.shutdown().await;
-            stdin = None;
-        }
-        Ok(())
-    };
+    let mut input = request.stdin.take();
     let work = async {
+        if let Some((log, commit)) = &request.commit_if_log_names
+            && let Some(pipe) = stdin.as_mut()
+            && let Some(prepare) = input.replace(b"commit\n".to_vec())
+        {
+            prepare_with_log(pipe, &mut stdout, &prepare, (log, commit)).await?;
+        }
+        let write_input = async {
+            if let (Some(pipe), Some(bytes)) = (stdin.as_mut(), input) {
+                if let Err(error) = pipe.write_all(&bytes).await
+                    && request.atomic_stdin
+                {
+                    return Err(ExecError::Spawn(format!(
+                        "could not deliver complete command input: {error}"
+                    )));
+                }
+                let _ = pipe.shutdown().await;
+                stdin = None;
+            }
+            Ok(())
+        };
         let collect = collect(&mut child, stdout, stderr, &request, &group);
         tokio::pin!(collect);
         tokio::select! {
@@ -881,11 +1368,47 @@ async fn run_child_at(
             Err(_) => ExecError::TimedOut,
         },
     };
+    if request.commit_if_log_names.is_some() {
+        // Without `commit` Git undoes the preparation at the end of its input. Windows would
+        // leave the locks of a process that is ended before.
+        drop(stdin.take());
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
     // The write future only borrows the pipe. Closing it before the process
     // group has been reaped would turn an interrupted batch into a valid EOF.
     group.cancel(&mut child).await;
     drop(stdin);
     Err(error)
+}
+
+/// Returns while Git holds the refs of its `update-ref` transaction, if their log names only
+/// `commit`. Nothing can move them or write to the log until the transaction ends.
+async fn prepare_with_log(
+    stdin: &mut ChildStdin,
+    stdout: &mut ChildStdout,
+    prepare: &[u8],
+    (log, commit): (&str, &str),
+) -> Result<(), ExecError> {
+    let failed = |error: std::io::Error| ExecError::Spawn(error.to_string());
+    stdin.write_all(prepare).await.map_err(failed)?;
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"prepare: ok\n") {
+        if stdout.read_buf(&mut answer).await.map_err(failed)? == 0 {
+            return Err(ExecError::ScopeChanged(
+                "Git could not hold the branch at its starting commit.".into(),
+            ));
+        }
+    }
+    let text = std::fs::read(log).map_err(|error| {
+        ExecError::ScopeChanged(format!("The log of the branch could not be read. {error}"))
+    })?;
+    if tauminus_app::ports::log_names_only(&text, commit) {
+        Ok(())
+    } else {
+        Err(ExecError::ScopeChanged(
+            "The branch was at another commit before, which only its log names.".into(),
+        ))
+    }
 }
 
 type Spawned = (
@@ -1191,6 +1714,7 @@ impl ProcessGroup {
     reason = "Windows process and filesystem handles require kernel32"
 )]
 mod process_job;
+mod removal;
 
 /// Drain both pipes concurrently. After stdout and the child finish, give
 /// stderr the same bounded window to finish if a descendant still holds it.
@@ -1847,7 +2371,7 @@ mod tests {
                         Box::pin(async move {
                             signal.notify_one();
                             wait.notified().await;
-                            Ok(Box::new(()) as tauminus_app::ports::StoreLock)
+                            Ok(Box::new(()) as StoreLock)
                         })
                     }),
                 )
@@ -1883,9 +2407,7 @@ mod tests {
             let identity = lease.dir_identity(&path).await.unwrap().unwrap();
             let marker = dir.path().join("released");
             let guard: tauminus_app::ports::LocalSetupDispatch = Box::new(move || {
-                Box::pin(
-                    async move { Ok(Box::new(Released(marker)) as tauminus_app::ports::StoreLock) },
-                )
+                Box::pin(async move { Ok(Box::new(Released(marker)) as StoreLock) })
             });
             let command = "while test ! -f released; do sleep 0.01; done; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > child.pid; exit \"$1\"";
             let output = lease
@@ -2811,12 +3333,14 @@ mod cancellation_tests {
             }
         }
 
-        #[cfg(unix)]
         fn hook(&self, name: &str, body: &str) {
-            use std::os::unix::fs::PermissionsExt as _;
             let path = self.0.join(".git/hooks").join(name);
             std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
     }
 
@@ -2824,6 +3348,63 @@ mod cancellation_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `hook` runs while Git holds the branch, before it says so.
+    async fn deletion_stopped_while_prepared(tag: &str, hook: &str, cancel: bool) {
+        let repo = GitTestRepo::new(tag).await;
+        repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+        let base = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).await).unwrap();
+        let base = base.trim();
+        repo.git(&["branch", "task"]).await;
+        let log = repo.0.join(".git/logs/refs/heads/task");
+        let written = std::fs::read(&log).unwrap();
+        let hook = format!("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n: > .git/ready\n{hook}\n");
+        repo.hook("reference-transaction", &hook);
+        let root = repo.0.to_str().unwrap();
+        let argv = ["git", "-C", root, "update-ref", "--no-deref", "--stdin"];
+        let input = format!("start\ndelete refs/heads/task {base}\nprepare\n");
+        let mut request =
+            ExecRequest::new(argv.map(str::to_owned).into()).with_stdin(input.into_bytes());
+        request.atomic_stdin = true;
+        request.commit_if_log_names = Some((log.to_str().unwrap().into(), base.into()));
+        let (stop, cancelled) = watch::channel(false);
+        let host = LocalHost::new();
+        let bound = host.bind(&HostRef::Local, false).await.unwrap();
+        let running =
+            tokio::spawn(async move { bound.run_cancellable(request, Some(cancelled)).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !repo.0.join(".git/ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(cancel);
+        let end = running.await.unwrap();
+        assert!(end.is_err(), "{end:?}");
+        assert_eq!(cancel, matches!(end, Err(ExecError::Cancelled)), "{end:?}");
+        std::fs::remove_file(repo.0.join(".git/hooks/reference-transaction")).unwrap();
+        assert_eq!(
+            repo.git(&["rev-parse", "task"]).await.trim_ascii(),
+            base.as_bytes()
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), written);
+        let locked = repo.0.join(".git/refs/heads/task.lock").exists()
+            || repo.0.join(".git/packed-refs.lock").exists();
+        // Only a killed Git leaves its locks, and those keep the branch.
+        assert_eq!(locked, !cancel);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_deletion_keeps_the_branch_and_leaves_no_lock() {
+        deletion_stopped_while_prepared("cancel-prepared", "sleep 1", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_deletion_whose_git_is_killed_keeps_the_branch() {
+        deletion_stopped_while_prepared("kill-prepared", "kill -9 $PPID", false).await;
     }
 
     #[tokio::test]

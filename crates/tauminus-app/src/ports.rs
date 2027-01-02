@@ -4064,6 +4064,10 @@ pub struct ExecRequest {
     pub stdin: Option<Vec<u8>>,
     /// A cancelled or truncated transfer must not deliver a shorter stdin.
     pub atomic_stdin: bool,
+    /// For `git update-ref --stdin` with input that ends in `prepare`, as (log file of the ref,
+    /// commit): the adapter adds `commit` only if the log names no other commit. Git holds the
+    /// ref then, so nothing can write its log in between. Only this computer does it.
+    pub commit_if_log_names: Option<(String, String)>,
     /// Verified Git policy for a read-only command.
     pub git_snapshot: Option<GitReadSnapshot>,
     /// Run an index-only Git update against a temporary sibling of this index.
@@ -4097,6 +4101,23 @@ pub struct ExecRequest {
     pub forward_path: bool,
 }
 
+/// Whether a ref's log has no commit but `commit`, before and after each change.
+#[must_use]
+pub fn log_names_only(log: &[u8], commit: &str) -> bool {
+    log.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .all(|line| {
+            let mut ids = line.splitn(3, |byte| *byte == b' ');
+            let mut known = || {
+                ids.next().is_some_and(|id| {
+                    id == commit.as_bytes()
+                        || id.len() == commit.len() && id.iter().all(|digit| *digit == b'0')
+                })
+            };
+            known() && known()
+        })
+}
+
 impl ExecRequest {
     /// Zeroes the variables' values and stdin in place, then empties them.
     /// O(n) in their bytes.
@@ -4128,6 +4149,7 @@ impl fmt::Debug for ExecRequest {
             .field("max_stderr", &self.max_stderr)
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field("atomic_stdin", &self.atomic_stdin)
+            .field("commit_if_log_names", &self.commit_if_log_names)
             .field("git_snapshot", &self.git_snapshot)
             .field("git_index_transaction", &self.git_index_transaction)
             .field("contained_file", &self.contained_file)
@@ -4168,6 +4190,7 @@ impl ExecRequest {
             max_stderr: 0,
             stdin: None,
             atomic_stdin: false,
+            commit_if_log_names: None,
             git_snapshot: None,
             git_index_transaction: None,
             contained_file: None,
@@ -4267,6 +4290,39 @@ impl ExecError {
 pub type LocalSetupDispatch =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<StoreLock, ExecError>> + Send>;
 
+/// Files as (path relative to the checkout, digest of identity, kind, mode and content).
+pub type CheckoutFiles = Vec<(Vec<u8>, String)>;
+
+pub enum CheckoutOutcome {
+    Removed,
+    Kept,
+    /// The checkout stays. Release shared locks before waiting for the writer's save.
+    Recover(BoxFuture<'static, Result<(), ExecError>>),
+}
+
+impl fmt::Debug for CheckoutOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Removed => "Removed",
+            Self::Kept => "Kept",
+            Self::Recover(_) => "Recover",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CheckoutRemoval<'a> {
+    pub folder: &'a str,
+    /// The checkout's Git directory.
+    pub admin: &'a str,
+    /// The name the Git directory gets, beside `admin`.
+    pub aside: &'a str,
+    pub files: &'a CheckoutFiles,
+    /// As in [`BoundHostExec::idle_checkout`].
+    pub made: (&'a str, Option<&'a str>),
+    pub pins: &'a [PathPin],
+}
+
 /// An execution lease pinned to the same machine or SSH connection.
 pub trait BoundHostExec: Send + Sync + 'static {
     /// Identifies one authenticated SSH connection across bindings in this app process.
@@ -4338,6 +4394,71 @@ pub trait BoundHostExec: Send + Sync + 'static {
 
     fn path_absent<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// Cancellation must not release the index while the child is using it.
+    fn check_locked_index(
+        &self,
+        _request: ExecRequest,
+        _lock: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "Cannot lock this checkout's index.".into(),
+            ))
+        })
+    }
+
+    /// Whether the checkout's Git directory holds only what an idle checkout has: no lock,
+    /// no operation in progress and nothing Git did not write. `made` is the commit the checkout
+    /// was made at, the only one its logs may name, and the SHA-256 of the `config.worktree`
+    /// Git gave it. An error when a program can still write to one of
+    /// its files, or when this host cannot tell.
+    fn idle_checkout<'a>(
+        &'a self,
+        _admin: &'a str,
+        _made: (&'a str, Option<&'a str>),
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// The state of each file in `listed`, the output of `git ls-files -z` in `folder`. An error
+    /// when a program can still write to one of them.
+    fn checkout_files<'a>(
+        &'a self,
+        _folder: &'a str,
+        _listed: Vec<u8>,
+    ) -> BoxFuture<'a, Result<CheckoutFiles, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "guarded checkout removal unavailable".into(),
+            ))
+        })
+    }
+
+    /// Removes a checkout with its unchanged files, `.git` link and empty folders, and leaves
+    /// its Git directory under another name, where no other command writes. `Kept` when a
+    /// file changed, the folder holds any other file or the Git directory an operation: they,
+    /// the link and the Git directory stay. Also returns how many of the files it deleted, from
+    /// the first on. When the checkout stays, they are the caller's to restore.
+    fn remove_checkout<'a>(
+        &'a self,
+        _removal: CheckoutRemoval<'a>,
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
+        Box::pin(async {
+            let error = "guarded checkout removal unavailable".into();
+            (0, Err(ExecError::Unresolved(error)))
+        })
+    }
+
+    /// Whether a junction or folder link lies in or below `folder`: Git for Windows deletes
+    /// through one.
+    fn has_folder_links<'a>(&'a self, _folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn remove_lock_file<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Err(ExecError::Unresolved("Git locks unavailable".into())) })
     }
 
     fn run_cancellable(

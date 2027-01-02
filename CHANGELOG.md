@@ -10,6 +10,14 @@ and this project adheres to
 
 ### Added
 
+- The Task worktrees dialog shows the path, branch and commit of a hidden
+  checkout after interrupted cleanup, or the private branch and commit if the
+  checkout is gone. On Linux, cleanup checks for writers once just after
+  unlinking a file. It restores the last save of a writer it detects when that
+  writer closes the file, if Tauminus is still running then. If a program
+  resolved the path before the rename but opens the file after that check,
+  its save is lost even if Tauminus stays open
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - The `tauminus` command for agents. Install it on your `PATH` in **Settings →
   Agents & sessions → Command line**; every terminal on this computer is told how
   to reach Tauminus with it. Tauminus does not answer agent calls yet, so only
