@@ -36,7 +36,9 @@ use std::sync::Arc;
 use tauminus_app::agents::StartRequest;
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
 use tauminus_app::settings::SettingsBook;
-use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, custom_executable};
+use tauminus_domain::agent_launch::{
+    AgentCli, AgentMode, LaunchToken, codex_command, custom_executable,
+};
 use tauminus_domain::agent_product::{AgentProduct, Key};
 use tauminus_domain::agent_status::Source;
 use tauminus_domain::settings::Value;
@@ -537,39 +539,6 @@ fn worker_flags(cli: AgentCli) -> Flags {
         },
         AgentCli::Custom => NONE,
     }
-}
-
-// Codex 0.180 accepts a subcommand even after a positional prompt.
-fn codex_command(word: &str) -> bool {
-    matches!(
-        word,
-        "agents"
-            | "exec"
-            | "e"
-            | "review"
-            | "login"
-            | "logout"
-            | "mcp"
-            | "plugin"
-            | "app-server"
-            | "remote-control"
-            | "completion"
-            | "update"
-            | "doctor"
-            | "sandbox"
-            | "debug"
-            | "resume"
-            | "queue"
-            | "archive"
-            | "delete"
-            | "migrate-rollouts"
-            | "migrate-nfs-db"
-            | "unarchive"
-            | "fork"
-            | "exec-server"
-            | "features"
-            | "help"
-    )
 }
 
 fn codex_value_option(name: &str) -> bool {

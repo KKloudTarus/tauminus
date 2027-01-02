@@ -166,13 +166,10 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
 async fn worker_codex_keeps_subcommands_out_of_the_prompt() {
     let cli = AgentCli::Codex;
     for command in [
-        "resume",
-        "fork",
-        "review",
-        "help",
         "agents",
         "exec",
         "e",
+        "review",
         "login",
         "logout",
         "mcp",
@@ -184,17 +181,44 @@ async fn worker_codex_keeps_subcommands_out_of_the_prompt() {
         "doctor",
         "sandbox",
         "debug",
+        "resume",
         "queue",
         "archive",
         "delete",
         "migrate-rollouts",
         "migrate-nfs-db",
         "unarchive",
+        "fork",
         "exec-server",
         "features",
+        "help",
+        "app",
+        "cloud",
+        "cloud-tasks",
+        "apply",
+        "a",
+        "tcp-tunnel",
+        "git-credential",
+        "execpolicy",
+        "responses-api-proxy",
+        "mcp-server",
+        "stdio-to-uds",
     ] {
         assert_worker_flag_refused(cli, &["task", command, "private"], command).await;
+        assert_eq!(
+            tauminus_domain::agent_launch::first_disallowed_codex_arg(["task", command]),
+            (command != "resume").then_some(command),
+            "{command}"
+        );
+        let mut req = request(cli, &["task", command]);
+        req.mode = AgentMode::Yolo;
+        assert_eq!(
+            direct_plan("codex", &req),
+            Err(LaunchError::UnsupportedYoloArguments),
+            "{command}"
+        );
     }
+    assert!(plan("codex", &request(cli, &["resume", "--last"])).is_ok());
     for args in [
         &["-m", "resume"][..],
         &["--model=resume"],

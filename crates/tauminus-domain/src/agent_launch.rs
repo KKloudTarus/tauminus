@@ -251,41 +251,14 @@ pub const YOLO_CODEX_VERSIONS: &[&str] = &[
     "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0", "0.179.0", "0.180.0",
 ];
 
-/// First argument before `--` that is not known to open the interactive Codex
-/// TUI. YOLO starts with none.
+/// Codex accepts a subcommand even after a positional prompt. Include hidden,
+/// aliased and platform-specific commands from the pinned parsers.
 #[must_use]
-pub fn first_disallowed_codex_arg<'a, I>(args: I) -> Option<&'a str>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let mut words = args.into_iter().peekable();
-    while let Some(word) = words.next() {
-        let (name, inline) = word
-            .split_once('=')
-            .map_or((word, false), |(name, _)| (name, true));
-        match name {
-            "--" if !inline => return None,
-            "--model" | "--image" | "--cd" | "--local-provider" | "-m" | "-i" | "-C" => {
-                if !inline && words.next_if(|arg| !arg.starts_with('-')).is_none() {
-                    return Some(word);
-                }
-            }
-            "--no-alt-screen"
-            | "--strict-config"
-            | "--last"
-            | "--all"
-            | "--include-non-interactive"
-            | "--oss"
-            | "resume"
-                if !inline => {}
-            word if ["-m", "-i", "-C"].into_iter().any(|prefix| {
-                word.strip_prefix(prefix)
-                    .is_some_and(|value| !value.is_empty())
-            }) => {}
-            _ if name.starts_with('-') => return Some(word),
-            // Include hidden, aliased and platform-specific subcommands from the
-            // pinned parsers. After `--` these words are ordinary operands.
-            "agents"
+pub fn codex_command(word: &str) -> bool {
+    matches!(
+        word,
+        "resume"
+            | "agents"
             | "app"
             | "exec"
             | "e"
@@ -320,7 +293,43 @@ where
             | "execpolicy"
             | "responses-api-proxy"
             | "mcp-server"
-            | "stdio-to-uds" => return Some(word),
+            | "stdio-to-uds"
+    )
+}
+
+/// First argument before `--` that is not known to open the interactive Codex
+/// TUI. YOLO starts with none.
+#[must_use]
+pub fn first_disallowed_codex_arg<'a, I>(args: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut words = args.into_iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, inline) = word
+            .split_once('=')
+            .map_or((word, false), |(name, _)| (name, true));
+        match name {
+            "--" if !inline => return None,
+            "--model" | "--image" | "--cd" | "--local-provider" | "-m" | "-i" | "-C" => {
+                if !inline && words.next_if(|arg| !arg.starts_with('-')).is_none() {
+                    return Some(word);
+                }
+            }
+            "--no-alt-screen"
+            | "--strict-config"
+            | "--last"
+            | "--all"
+            | "--include-non-interactive"
+            | "--oss"
+            | "resume"
+                if !inline => {}
+            word if ["-m", "-i", "-C"].into_iter().any(|prefix| {
+                word.strip_prefix(prefix)
+                    .is_some_and(|value| !value.is_empty())
+            }) => {}
+            _ if name.starts_with('-') => return Some(word),
+            _ if codex_command(name) => return Some(word),
             _ => {}
         }
     }
