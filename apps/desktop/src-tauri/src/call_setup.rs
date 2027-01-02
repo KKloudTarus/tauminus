@@ -187,6 +187,7 @@ pub(crate) fn set_up<R: tauri::Runtime>(
         endpoint: listening.and_then(|home| listen(home, data)),
         helper: Arc::new(move || helper()?.into_os_string().into_string().ok()),
         home: home.and_then(Path::to_str).map(str::to_owned),
+        rejoin: None,
     }
 }
 

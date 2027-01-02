@@ -262,6 +262,42 @@ fn startup_only_removes_confirmed_stale_sessions_from_its_snapshot() {
     assert!(live.exists());
 }
 
+#[test]
+fn rejoined_settings_are_claimed_once_and_only_deleted_on_confirmed_exit() {
+    use tauminus_app::SessionEnd;
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    let id = SessionId::new(23);
+    let mut parts = settings();
+    let open = runtime.stage(id, &mut parts).unwrap().unwrap().follow();
+    let path = Path::new(&parts.args[2]);
+    assert!(runtime.rejoin(id).is_none());
+    drop(open);
+    for end in [
+        SessionEnd {
+            lost: true,
+            ..SessionEnd::default()
+        },
+        SessionEnd::default(),
+    ] {
+        let guard = runtime.rejoin(id).unwrap().follow();
+        assert!(runtime.rejoin(id).is_none());
+        guard.ended(end);
+        drop(guard);
+        assert!(path.is_file());
+    }
+    let guard = runtime.rejoin(id).unwrap().follow();
+    runtime.snapshot().unwrap().sweep(Ok((vec![], true)));
+    assert!(path.is_file());
+    guard.ended(SessionEnd {
+        signal: Some(9),
+        ..SessionEnd::default()
+    });
+    drop(guard);
+    assert!(!path.exists());
+    assert!(runtime.rejoin(id).is_none());
+}
+
 #[cfg(windows)]
 #[test]
 fn only_the_holder_acl_is_accepted_at_the_runtime_root() {
@@ -290,6 +326,9 @@ fn a_link_at_the_session_or_launch_root_cannot_redirect_settings() {
     let folder = tauminus_pty::endpoint::launch_folder(root.path(), root.path()).unwrap();
     let id = SessionId::new(19);
     symlink(elsewhere.path(), folder.join(id.hex())).unwrap();
+    fs::write(elsewhere.path().join(".active"), b"").unwrap();
+    assert!(runtime.rejoin(id).is_none());
+    fs::remove_file(elsewhere.path().join(".active")).unwrap();
     assert!(runtime.stage(id, &mut settings()).is_err());
     fs::remove_file(folder.join(id.hex())).unwrap();
     fs::remove_dir(&folder).unwrap();

@@ -20,8 +20,8 @@ use tauri::Manager as _;
 
 use super::super::{AgentsState, found_agent, plain};
 use super::files::Runtime;
-
 use crate::call_setup::Helper;
+
 type Server =
     dyn Fn(&[String], &str) -> Result<tauminus_agents::adapter::ServerIo, String> + Send + Sync;
 
