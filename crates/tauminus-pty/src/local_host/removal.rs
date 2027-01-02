@@ -111,6 +111,7 @@ fn keep_late_write(mut file: File, held: &Path, path: &Path) -> Result<()> {
     use std::os::fd::IntoRawFd as _;
     let copy = copy_after_close(&mut file, held).map_err(|error| {
         // This descriptor is the only remaining way to reach the writer's inode.
+        let _ = lease(&file, nix::libc::F_UNLCK);
         let fd = file.into_raw_fd();
         let only = format!("/proc/{}/fd/{fd}", std::process::id());
         let why = format!("{error}. Until Tauminus ends, what a program saved is at {only}");
@@ -163,11 +164,12 @@ fn copy_beside(file: &mut File, held: &Path) -> Result<Option<PathBuf>> {
     let copied = (|| {
         std::io::Seek::rewind(file)?;
         std::io::copy(file, &mut to)?;
-        to.set_permissions(file.metadata()?.permissions())
+        to.set_permissions(file.metadata()?.permissions())?;
+        read_lease(file)
     })();
-    if copied.is_err() || !still_unwritten(file) {
+    if !matches!(copied, Ok(true)) {
         std::fs::remove_file(&place)?;
-        return copied.map(|()| None);
+        return copied.map(|_| None);
     }
     Ok(Some(place))
 }
@@ -273,12 +275,20 @@ const UNKNOWN: &str = "the system cannot tell whether a program still writes to 
 
 /// Whether no writer waits for a file from [`unwritten`].
 #[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "nix has no binding for leases")]
 fn still_unwritten(file: &File) -> bool {
+    read_lease(file).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "nix has no binding for leases")]
+fn read_lease(file: &File) -> Result<bool> {
     use nix::libc::{F_GETLEASE, F_RDLCK, c_int, fcntl};
     use std::os::fd::AsRawFd as _;
     // SAFETY: the descriptor is open, and the call takes no pointer.
-    unsafe { fcntl(file.as_raw_fd(), F_GETLEASE) == c_int::from(F_RDLCK) }
+    match unsafe { fcntl(file.as_raw_fd(), F_GETLEASE) } {
+        -1 => Err(Error::last_os_error()),
+        kind => Ok(kind == c_int::from(F_RDLCK)),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -578,8 +588,15 @@ mod tests {
             .unwrap();
         let mut writer = File::options().append(true).open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            read_lease(&file).unwrap_err().raw_os_error(),
+            Some(nix::libc::EBADF)
+        );
         let error = keep_late_write(file, &held, &path).unwrap_err();
-        assert!(error.to_string().contains("Bad file descriptor"), "{error}");
+        assert_eq!(
+            error.kind(),
+            Error::from_raw_os_error(nix::libc::EBADF).kind()
+        );
         std::io::Write::write_all(&mut writer, b" again").unwrap();
         drop(writer);
         let text = error.to_string();
