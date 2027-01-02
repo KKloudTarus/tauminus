@@ -6026,6 +6026,71 @@ async fn round16_remote_blob_comparison_handles_both_snapshot_policies() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn remote_git_words_match_the_octal_encoding_in_login_shells() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tools = tempfile::tempdir().unwrap();
+    let git = tools.path().join("git");
+    std::fs::write(&git, "#!/bin/sh\nprintf '%s\\000' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut args = vec!["git".to_owned(), "Az09_-.,/=:".repeat(6)];
+    args.extend((1..=127u8).map(|b| char::from(b).to_string()));
+    args.extend(
+        [
+            "",
+            "-option",
+            "two words",
+            "x\n\n",
+            "'\"!",
+            "é中",
+            "\\0141",
+            "$(false)",
+        ]
+        .map(str::to_owned),
+    );
+    let expected: Vec<_> = args
+        .iter()
+        .skip(1)
+        .flat_map(|s| s.bytes().chain([0]))
+        .collect();
+    let mut request = ExecRequest::new(args).with_stderr(128);
+    let command = remote_command(&request).unwrap();
+    let (script, words) = extended_remote_parts(&request).unwrap();
+    let old = encode_remote_command("sh", &script, words, &request, false).unwrap();
+    assert!(command.len() < old.len());
+    assert!(command.contains(" '-option' "));
+    assert!(!command.contains(['\n', '\r']));
+    let path = std::env::join_paths(
+        std::iter::once(tools.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for shell in ["sh", "dash", "bash", "zsh", "fish", "busybox"] {
+        for line in [&old, &command] {
+            let mut process = tokio::process::Command::new(shell);
+            if shell == "busybox" {
+                process.arg("ash");
+            }
+            let out = process.args(["-c", line]).env("PATH", &path).output().await;
+            if shell != "sh"
+                && std::env::var_os("TAUMINUS_REQUIRE_SHELLS").is_none()
+                && out
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                break;
+            }
+            let out = out.unwrap();
+            assert!(out.status.success(), "{shell}: {:?}", out.stderr);
+            assert_eq!(out.stdout, expected, "{shell}");
+        }
+    }
+    request.argv.push("\0".into());
+    assert!(remote_command(&request).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn remote_git_reads_use_frozen_policy_across_login_shells() {
     let root = std::env::temp_dir().join(format!("tauminus-git-policy-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
