@@ -594,27 +594,20 @@ export class AgentActivityController {
     return run?.live ? { run } : undefined;
   }
 
-  /**
-   * Marks the result of what is on show as seen, for a managed agent and for
-   * a found run alike. A result already in flight is not sent twice. A
-   * rejection is reported through the existing notify. `again` runs when a
-   * new result arrived while the mark was in flight.
-   */
-  #markShownSeen(shown: OnShow, again: () => void): void {
+  #markShownSeen(shown: OnShow): void {
     const agents = this.#app.agentSessions;
     if (!agents) return;
     const id = showId(shown);
-    const read = () => {
-      if ("key" in shown) return agents.backendRows().find((row) => agentKeyId(row.key) === id);
-      return this.#app.observedRuns.getSnapshot().runs.find((run) => run.row.observationId === id)
-        ?.row;
-    };
-    const row = read();
+    const row =
+      "key" in shown
+        ? agents.backendRows().find((one) => agentKeyId(one.key) === id)
+        : shown.run.row;
     if (!row?.unseen) return;
     const mark = JSON.stringify([agents.device, id]);
     const sent = row.resultSerial;
-    if (this.#seenPending.has(mark) || this.#seenBlocked.get(mark) === sent) return;
-    this.#seenPending.add(mark);
+    const pending = JSON.stringify([agents.device, id, sent]);
+    if (this.#seenPending.has(pending) || this.#seenBlocked.get(mark) === sent) return;
+    this.#seenPending.add(pending);
     const marked =
       "key" in shown
         ? agents.markShown(shown.key, sent)
@@ -625,12 +618,7 @@ export class AgentActivityController {
         this.#app.hosts.notify(`Could not mark the result seen: ${messageOf(error)}`);
       })
       .finally(() => {
-        this.#seenPending.delete(mark);
-        // A new result that arrived while the mark was in flight was skipped
-        // above, so check again. Only when the serial moved on from the one
-        // sent, so it does not loop when nothing changed.
-        const now = read();
-        if (now && now.resultSerial !== sent) again();
+        this.#seenPending.delete(pending);
       });
   }
 
@@ -737,7 +725,7 @@ export class AgentActivityController {
             if (row) agents.clearUnread(row.key);
           }
         }
-        if (shown) this.#markShownSeen(shown, check);
+        if (shown) this.#markShownSeen(shown);
       } finally {
         checking = false;
       }

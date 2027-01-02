@@ -69,7 +69,8 @@
 //!    reports never end it. Lost screen output is the exception: the prompt
 //!    it may have shown is unknown until the screen is read again, so only a
 //!    screen report or a checked redraw ([`AgentState::screen_redrawn`]) ends
-//!    that mark.
+//!    that mark, or [`AgentState::forget_screen`] once a hand-typed agent
+//!    reports itself and its screen is read no more.
 //!
 //! 8. A permission prompt the screen shows cannot be hidden from the terminal
 //!    stream. OSC 7501 reaches the app through the pane's own output, so any
@@ -82,7 +83,8 @@
 //!    forged report adds noise and unlocks nothing. The holder's own status
 //!    is kept underneath and shows again when the screen stops showing the
 //!    prompt. A live hook no longer holds the activity over OSC 7501, so the
-//!    rule applies over it too.
+//!    rule applies over it too. A visible restart blocks sends even while
+//!    another source holds the activity.
 //!
 //! A turn starts at Working. Idle, `clear` and a session end give a result,
 //! Unconfirmed, only when a turn ran, so a Needs input before any Working,
@@ -122,7 +124,7 @@ use crate::osc_status::StatusState;
 /// amended 2026-12-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Activity {
-    /// Launch requested, readiness not confirmed.
+    /// The agent is starting or restarting and has not confirmed readiness.
     Starting,
     /// The agent confirmed it is processing.
     Working,
@@ -286,6 +288,8 @@ pub enum HookReport {
 /// failure: a turn end it sees is Unconfirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenReport {
+    /// A restart is visible. It does not start a turn.
+    Starting,
     Idle,
     Working,
     NeedsInput(Option<InputKind>),
@@ -406,6 +410,7 @@ impl Evidence {
                 StatusState::Clear => Step::Release,
             },
             Self::Screen(_, report) => match report {
+                ScreenReport::Starting => Step::Starting,
                 ScreenReport::Idle => Step::Idle,
                 ScreenReport::Working => Step::Working,
                 ScreenReport::NeedsInput(kind) => Step::NeedsInput(kind),
@@ -421,6 +426,7 @@ impl Evidence {
 /// A transition, independent of the source that asked for it.
 #[derive(Debug, Clone, Copy)]
 enum Step {
+    Starting,
     Idle,
     Working,
     NeedsInput(Option<InputKind>),
@@ -459,6 +465,14 @@ impl View {
             turn: false,
         };
         match step {
+            Step::Starting => (
+                Self {
+                    activity: Activity::Starting,
+                    kind: None,
+                    ..self
+                },
+                false,
+            ),
             Step::Working => {
                 let view = Self {
                     turn: true,
@@ -532,9 +546,12 @@ impl Ended {
     }
 }
 
-/// The prompt the screen shows, with its kind when the rule gave one.
+/// A screen condition that prevents sending even when another source holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ScreenPrompt(Stamp, Option<InputKind>);
+enum ScreenBlock {
+    Prompt(Stamp, Option<InputKind>),
+    Starting,
+}
 
 /// The status of one agent launch, with when it last changed, when its
 /// source last confirmed it, and which source that was (spec 2.3-R8).
@@ -565,9 +582,8 @@ pub struct AgentState {
     ended: Option<Ended>,
     confirmed_evidence: Option<Evidence>,
     outranked: Option<Evidence>,
-    /// The last accepted screen report was Needs input, with its kind. See
-    /// module rule 8.
-    screen_danger: Option<ScreenPrompt>,
+    /// What the last accepted screen report blocks (module rule 8).
+    screen_danger: Option<ScreenBlock>,
     /// What the last accepted report of a hook and of OSC 7501 said.
     hook_report: Option<HookReport>,
     osc_report: Option<StatusState>,
@@ -642,7 +658,13 @@ impl AgentState {
     /// gave (module rule 8): the screen shows a prompt now, the run has not
     /// ended and the holder's own status is not Needs input.
     const fn screen_danger_overrides(&self) -> bool {
-        self.screen_danger.is_some() && self.ended.is_none() && !self.view.activity.needs_input()
+        matches!(self.screen_danger, Some(ScreenBlock::Prompt(..)))
+            && self.ended.is_none()
+            && !self.view.activity.needs_input()
+    }
+
+    pub(crate) const fn screen_starting(&self) -> bool {
+        matches!(self.screen_danger, Some(ScreenBlock::Starting))
     }
 
     pub const fn activity(&self) -> Activity {
@@ -665,7 +687,7 @@ impl AgentState {
     /// is not Needs input.
     pub const fn input_kind(&self) -> Option<InputKind> {
         match self.screen_danger {
-            Some(ScreenPrompt(_, kind)) if self.screen_danger_overrides() => kind,
+            Some(ScreenBlock::Prompt(_, kind)) if self.screen_danger_overrides() => kind,
             _ => self.view.kind,
         }
     }
@@ -749,10 +771,10 @@ impl AgentState {
     /// The physical prompt, also while the holder says Needs input itself.
     pub const fn screen_prompt_evidence(&self) -> Option<Evidence> {
         match self.screen_danger {
-            Some(ScreenPrompt(stamp, kind)) => {
+            Some(ScreenBlock::Prompt(stamp, kind)) => {
                 Some(Evidence::Screen(stamp, ScreenReport::NeedsInput(kind)))
             }
-            None => None,
+            Some(ScreenBlock::Starting) | None => None,
         }
     }
 
@@ -824,6 +846,7 @@ impl AgentState {
     /// A gap in the screen source is lost output: the next screen report or
     /// [`Self::screen_redrawn`] ends it, and no other source does, since a
     /// report from one cannot say that a prompt the lost output drew is gone.
+    /// [`Self::forget_screen`] drops it with the rest of the screen.
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
         if !self.is_stale() {
@@ -837,13 +860,21 @@ impl AgentState {
         self
     }
 
+    // A redraw or a reader change can retire the restart without a new report.
+    const fn clear_screen_block(&mut self) {
+        if self.screen_starting() {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        }
+        self.screen_danger = None;
+    }
+
     /// The screen was read again after lost output and matched no rule: it
     /// shows no prompt, which ends the screen's gap and a prompt it showed
     /// before. O(1).
     #[must_use]
     pub const fn screen_redrawn(mut self) -> Self {
         self.screen_lost = false;
-        self.screen_danger = None;
+        self.clear_screen_block();
         self
     }
 
@@ -872,7 +903,8 @@ impl AgentState {
     /// outlive the reading.
     #[must_use]
     pub const fn forget_screen(mut self) -> Self {
-        self.screen_danger = None;
+        self.clear_screen_block();
+        self.screen_lost = false;
         self.live &= !Source::Screen.bit();
         self
     }
@@ -915,7 +947,15 @@ impl AgentState {
         // The mark ends after the report is taken, so a turn end in it still
         // sees the state stale.
         let gap_ends = self.stale == Some(Stale::Gap(source));
-        let before = (self.activity(), self.input_kind(), self.source());
+        let prompt = |state: &Self| {
+            (
+                state.activity(),
+                state.input_kind(),
+                state.source(),
+                state.screen_starting(),
+            )
+        };
+        let before = prompt(&self);
         let visible_before = (self.activity(), self.input_kind(), self.result());
         let revision = self.confirmation_revision;
         self.take(evidence);
@@ -926,7 +966,7 @@ impl AgentState {
             self.changed_at = self.changed_at.max(stamp.at);
             self.confirmed_at = self.confirmed_at.max(self.changed_at);
         }
-        if before != (self.activity(), self.input_kind(), self.source()) {
+        if before != prompt(&self) {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
         if gap_ends {
@@ -964,7 +1004,8 @@ impl AgentState {
 
         if source == Source::Screen {
             self.screen_danger = match step {
-                Step::NeedsInput(kind) => Some(ScreenPrompt(stamp, kind)),
+                Step::NeedsInput(kind) => Some(ScreenBlock::Prompt(stamp, kind)),
+                Step::Starting => Some(ScreenBlock::Starting),
                 _ => None,
             };
         }

@@ -1,20 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { expect, test } from "vitest";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
-async function wheelDuringWrite(optimized: boolean, existingLines: number) {
+async function wheelDuringWrite(optimized: boolean, existingLines: number, webgl: boolean) {
   const host = document.createElement("div");
   document.body.append(host);
   const terminal = new Terminal({ cols: 12, rows: 4, scrollback: 60, allowProposedApi: true });
   try {
     terminal.open(host);
-    if (optimized) optimizeWebKitScrollback(terminal);
+    if (optimized) optimizeScrollback(terminal);
+    if (webgl) terminal.loadAddon(new WebglAddon());
     // Let xterm measure the cells and synchronize the initial scrollbar extent.
     if (existingLines > 0) {
       await new Promise<void>((resolve) =>
@@ -50,12 +52,17 @@ async function wheelDuringWrite(optimized: boolean, existingLines: number) {
   }
 }
 
-test.each([0, 10])(
-  "a wheel tick before paint scrolls like stock xterm with %i prior lines",
-  async (lines) => {
-    const stock = await wheelDuringWrite(false, lines);
+test.each([
+  [0, false],
+  [10, false],
+  [0, true],
+  [10, true],
+] as const)(
+  "a wheel tick before paint scrolls like stock xterm with %i prior lines (WebGL: %s)",
+  async (lines, webgl) => {
+    const stock = await wheelDuringWrite(false, lines, webgl);
     expect(stock.viewportY).toBeLessThan(stock.baseY);
-    expect(await wheelDuringWrite(true, lines)).toEqual(stock);
+    expect(await wheelDuringWrite(true, lines, webgl)).toEqual(stock);
   },
 );
 
@@ -65,7 +72,7 @@ test("a relative scroll during the write callback uses the new history extent", 
   const terminal = new Terminal({ cols: 12, rows: 4, scrollback: 30, allowProposedApi: true });
   try {
     terminal.open(host);
-    optimizeWebKitScrollback(terminal);
+    optimizeScrollback(terminal);
     await new Promise<void>((resolve) => {
       terminal.write("line\r\n".repeat(12), () => {
         terminal.scrollLines(-1);

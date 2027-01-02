@@ -904,7 +904,7 @@ impl HolderDial for SocketDial {
 
 /// Tells machines that share a home folder apart, as the helper does.
 #[cfg(not(any(target_os = "macos", windows)))]
-fn machine() -> String {
+pub(crate) fn machine() -> String {
     use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
     let ids = MACHINE_IDS
         .iter()
@@ -1492,6 +1492,26 @@ esac"#
             assert_eq!(opened.is_ok(), over, "{what}");
             let forgotten = std::fs::read_to_string(folder.path().join("forgotten")).ok();
             assert_eq!(forgotten, over.then(|| format!("{id} \n")), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_holder_gets_the_agent_call_names_of_its_terminal() {
+        let shell = LocalShell {
+            program: Some("/bin/sh".into()),
+            env: ["TAUMINUS_SESSION", "TAUMINUS_ENDPOINT", "TAUMINUS_HELPER"]
+                .map(|name| (name.to_owned(), format!("{name} value")))
+                .into(),
+            ..LocalShell::default()
+        };
+        let command =
+            IntegratedPtyLauncher::new(ShellIntegration::new("/nowhere".into())).command(&shell);
+        let Ok(program) = argv_of(&command, &shell) else {
+            panic!("the command of a plain shell has a program");
+        };
+        for (name, value) in &shell.env {
+            let pair = (name.clone().into_bytes(), value.clone().into_bytes());
+            assert!(program.env.contains(&pair), "{name}");
         }
     }
 

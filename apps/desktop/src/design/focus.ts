@@ -59,6 +59,17 @@ const OVERLAY = `dialog, [role="dialog"], [${LAYER_ATTR}]`;
 /** Whether one of those has the keyboard. */
 export const overlayHasFocus = () => !!document.activeElement?.closest(OVERLAY);
 
+/** A deferred handoff may leave its original overlay, but not a newly focused one. */
+export function noNewOverlaySince(): () => boolean {
+  if (typeof document === "undefined") return () => true;
+  const current = document.activeElement?.closest(OVERLAY);
+  const original = current && new WeakRef(current);
+  return () => {
+    const active = document.activeElement?.closest(OVERLAY);
+    return !active || active === original?.deref();
+  };
+}
+
 const onPage = (selector: string) =>
   typeof document === "undefined" ? [] : Array.from(document.querySelectorAll(selector));
 

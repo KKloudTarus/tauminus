@@ -37,6 +37,8 @@
 //! [`agent_gate::check`] refuses, with the reason, in the skipped list. The
 //! caller can supply the skipped stream's key to [`AgentSessions::gate_input`]
 //! on the operation it confirms. No permission is stored for a later send.
+//! An agent the user typed has no record here: [`ObservationHub::gate_input`]
+//! gives its verdict, and offers no confirmation.
 //!
 //! # Streams
 //!
@@ -54,7 +56,8 @@
 //! # Cost
 //!
 //! Records are in maps keyed by session key, launch key and stream id, so
-//! each update, gate check and attach is O(1) besides the key's own size.
+//! each update and attach is O(1) besides the key's own size. Checking a
+//! confirmation also reads the terminal grid.
 //! The list streams as changes: a subscriber gets every row once, then one
 //! change per update.
 
@@ -73,12 +76,17 @@ use tauminus_domain::agent_status::{
     AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
 };
 use tauminus_domain::notify_gate::{Notice, result_notice};
-use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey, TerminalSize};
+use tauminus_domain::osc_status::StatusState;
+use tauminus_domain::{
+    AgentRef, HostRef, ProjectId, SessionId, SessionKey, SessionKind, TerminalSize,
+};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use crate::observer::ObservationHub;
 use crate::ports::{AgentRuntimeError, CancelKey, OutputSink, PaneSignal, ScreenModel, SinkClosed};
+use crate::question::Shown;
 use crate::session::{SessionManager, TapKind};
 
 /// Changes a subscriber may fall behind by before it gets every row again.
@@ -272,6 +280,9 @@ struct PromptTicket {
     changed_at: HostTime,
     kind: Option<tauminus_domain::agent_status::InputKind>,
     source: Source,
+    /// What the pane showed: the status hears of another question late, and
+    /// of one that looks the same to its rule not at once.
+    shown: Shown,
 }
 
 /// The reason and, only for a live Needs input prompt, a one-use confirmation.
@@ -372,6 +383,7 @@ impl PendingInput {
             id,
             &guards,
             source_echo.as_deref().unwrap_or_default(),
+            ticket.as_ref().map(|ticket| ticket.shown),
             || {
                 if admitted.elapsed() <= HANDOFF {
                     start()
@@ -487,6 +499,7 @@ impl Book {
         key: &SessionKey,
         state: AgentState,
         source: Source,
+        shown: Shown,
     ) -> InputConfirmation {
         self.next_ticket += 1;
         // A per-process salt prevents an offer surviving an app restart.
@@ -507,6 +520,7 @@ impl Book {
                 changed_at: state.changed_at(),
                 kind: state.input_kind(),
                 source,
+                shown,
             },
         );
         offer
@@ -619,6 +633,8 @@ pub struct AgentSessions {
     changes: broadcast::Sender<AgentChange>,
     sessions: Arc<SessionManager>,
     clock: Arc<dyn Fn() -> HostTime + Send + Sync>,
+    /// The agents typed by hand, whose questions the gate guards as well.
+    observed: OnceLock<Arc<ObservationHub>>,
 }
 
 impl std::fmt::Debug for AgentSessions {
@@ -639,7 +655,15 @@ impl AgentSessions {
             changes: broadcast::channel(CHANGES).0,
             sessions,
             clock: Arc::new(clock),
+            observed: OnceLock::new(),
         }
+    }
+
+    /// From now on the gate also asks `hub` about agents typed by hand. The
+    /// first hub stays. Its lock is taken under the record lock, so nothing
+    /// may call back here from a hub batch.
+    pub fn guard_observed(&self, hub: Arc<ObservationHub>) {
+        let _ = self.observed.set(hub);
     }
 
     fn book(&self) -> std::sync::MutexGuard<'_, Book> {
@@ -717,6 +741,7 @@ impl AgentSessions {
                 self.publish(&mut book, &key);
                 return Ok(());
             }
+            let mut another = false;
             let mut state = match signal {
                 PaneSignal::Evidence { evidence, rule } => {
                     let state = record.state.apply(*evidence);
@@ -735,6 +760,19 @@ impl AgentSessions {
                     state
                 }
                 PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
+                PaneSignal::AnotherQuestion { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    // Another source told of its own new question already.
+                    if state.confirmed_evidence() == Some(*evidence)
+                        && record.state.source() == Some(Source::Screen)
+                    {
+                        record.confirmed_rule = Some((*evidence, rule.clone()));
+                        another = true;
+                        state.question_changed()
+                    } else {
+                        state
+                    }
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => record.state.screen_redrawn(),
@@ -773,6 +811,7 @@ impl AgentSessions {
             }
             if state.activity().needs_input()
                 && (new_question
+                    || another
                     || !record.state.activity().needs_input()
                     || state.input_kind() != record.state.input_kind())
             {
@@ -946,9 +985,9 @@ impl AgentSessions {
     }
 
     /// Reserves capacity without holding the record lock, then validates and
-    /// enqueues before any other evidence or confirmation can intervene. The
-    /// write is decided once more where its transport takes the first byte,
-    /// under the record lock: it goes out only if the transport takes it at
+    /// enqueues before any other evidence of its record or confirmation can
+    /// intervene. The write is decided once more where its transport takes the
+    /// first byte, under the record lock: it goes out only if the transport takes it at
     /// once, within [`HANDOFF`], the agent still allows it and its `guards`
     /// still hold. Otherwise it is refused, as busy when only the transport
     /// or the time stood in the way, and nothing of it is sent.
@@ -1150,7 +1189,9 @@ impl AgentSessions {
             } else if matches!(mode, GateMode::UserSend | GateMode::ContextSend) || meta.agent {
                 Err(hard(Refusal::Unknown))
             } else {
-                Ok(())
+                // An agent the user typed has no record, and no confirmation
+                // to offer: its question is answered in its pane.
+                self.gate_observed(id, meta.kind).map_err(hard)
             };
         };
         let record = &book.records[&key];
@@ -1182,6 +1223,14 @@ impl AgentSessions {
                 Ok(())
             };
         };
+        let Some(shown) = self
+            .sessions
+            .shown_question(id, record.cli)
+            .map_err(|_| refused(Refusal::Gone, None))?
+        else {
+            book.prompt_tickets.remove(&id);
+            return Err(refused(Refusal::Changed, None));
+        };
         let same_prompt = book
             .prompt_tickets
             .get(&id)
@@ -1191,6 +1240,7 @@ impl AgentSessions {
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
                     && ticket.source == source
+                    && ticket.shown == shown
             })
             .map(|ticket| ticket.offer.clone());
         if let Some(offer) = &same_prompt
@@ -1198,7 +1248,8 @@ impl AgentSessions {
         {
             return Ok(());
         }
-        let offer = same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source));
+        let offer =
+            same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source, shown));
         Err(refused(
             if confirmed.is_some() {
                 Refusal::Changed
@@ -1207,6 +1258,21 @@ impl AgentSessions {
             },
             Some(offer),
         ))
+    }
+
+    /// A question the pane's own reports show counts before, or without, a
+    /// run: the program may have just started, or run inside a hand-typed
+    /// `ssh` or `wsl` where no process can be read. Other kinds of session
+    /// answer no status query, and nothing ends what a program printed there.
+    fn gate_observed(&self, id: SessionId, kind: SessionKind) -> Result<(), Refusal> {
+        if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
+            let status = self.sessions.status(id).map_err(|_| Refusal::Gone)?;
+            let shown = status.records().effective();
+            if matches!(shown, Some(StatusState::Blocked(_))) {
+                return Err(Refusal::NeedsInput);
+            }
+        }
+        self.observed.get().map_or(Ok(()), |hub| hub.gate_input(id))
     }
 
     /// Checks each target of an unattended send against its current stream.
@@ -1311,6 +1377,7 @@ impl AgentSessions {
                 || *observed != revision
                 || record.state.prompt_revision() != revision
                 || record.state.is_stale()
+                || agent_gate::check(&record.state) != Err(Refusal::NeedsInput)
                 || record.state.input_kind()
                     != Some(tauminus_domain::agent_status::InputKind::Question)
                 || record.state.source() != Some(Source::Osc7501)

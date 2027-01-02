@@ -1,6 +1,6 @@
 # ADR 0045: The guard helper reaches the desktop through a broker per host
 
-- Status: accepted, amended 2026-12-04 (two more modes for the hook journal of ADR 0037), amended 2026-12-08 (`tauminus-guard codex` app-server proxy for #168); guard parts deferred to [#814](https://github.com/KKloudTarus/tauminus/issues/814) on 2026-12-11. Deferred: the `broker`, `check` and `codex` modes, the spool, held calls, the guard policy and its revisions, Claude Code and Codex on a guarded host, and the sealed guard events. Kept: the `status`, `journal`, `version`, `codex-supervised` and agent run modes, the installer and its consent records, `cargo xtask guard-helper`, the release job and the build pin. See the last amendment; amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (agents start without a runtime session; the helper does not change); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (the `hold` modes: the helper can own a terminal session, and an install keeps older releases); amended 2026-12-27 (the `status`, `journal`, `codex-supervised` and agent run modes are withdrawn; see the last amendment)
+- Status: accepted, amended 2026-12-04 (two more modes for the hook journal of ADR 0037), amended 2026-12-08 (`tauminus-guard codex` app-server proxy for #168); guard parts deferred to [#814](https://github.com/KKloudTarus/tauminus/issues/814) on 2026-12-11. Deferred: the `broker`, `check` and `codex` modes, the spool, held calls, the guard policy and its revisions, Claude Code and Codex on a guarded host, and the sealed guard events. Kept: the `status`, `journal`, `version`, `codex-supervised` and agent run modes, the installer and its consent records, `cargo xtask guard-helper`, the release job and the build pin. See the last amendment; amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (agents start without a runtime session; the helper does not change); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (the `hold` modes: the helper can own a terminal session, and an install keeps older releases); amended 2026-12-27 (the `status`, `journal`, `codex-supervised` and agent run modes are withdrawn and the helper is also the `tauminus` command of #1187; see the last amendment)
 - Date: 2026-12-02
 
 ## Context
@@ -1403,6 +1403,12 @@ back.
 - No host is guarded. An agent on a host tagged `prod` starts as on any other
   host, and installing the helper there asks for no typed host name.
 
+## Amendment: the run modes are removed
+
+Amended 2026-12-26 for issue #1187. The helper no longer has the `run-parent`,
+`run-receiver`, `worker` and `worktree` modes of the two sections above, since
+nothing in the app started them.
+
 ## Amendment: only the holder modes stay
 
 Amended 2026-12-27 for issue #1169. The runtimes that used the rest of the
@@ -1416,11 +1422,15 @@ helper went away with [ADR 0052](0052-remove-tmux-and-herdr.md).
 - Kept: the `hold` modes of [ADR 0053](0053-session-holders.md) and `version`,
   the install and update path with its consent records, the release job and the
   build pin.
-- The helper stays at 0.0.7 with protocol 2. No release has shipped 0.0.7, and
-  the modes the desktop runs did not change, so a host that has an earlier build
-  of 0.0.7 goes on with it. That build still knows the withdrawn modes, and
-  nothing starts them.
-- The Windows helper has only `version` until #1143 and #1187 give it work. The
-  desktop still bundles it and can check its contents, but does not start it.
+- Added for #1187: the helper is also the `tauminus` command of a local
+  terminal, with `ls`, `start`, `wait`, `read`, `send`, `stop`, `guide` and
+  `hook`.
+- The helper is at 0.0.8 with protocol 2. The command changed the binary, so
+  0.0.8 installs beside earlier releases on a host. No release has shipped
+  0.0.7. An earlier build of it still knows the withdrawn modes, and nothing
+  starts them.
+- The Windows helper has `version`, the `hold` modes
+  ([ADR 0053](0053-session-holders.md#on-windows)) and the `tauminus` command.
+  The desktop starts a holder and the command each from a checked copy.
 - `~/.local/state/tauminus/agents` on a host is no longer read or written.
   Tauminus does not delete it.

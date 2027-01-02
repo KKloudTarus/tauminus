@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::Refusal;
+use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
     FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
@@ -25,6 +26,7 @@ use crate::ports::{
     Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
     TerminalEvent, TerminalInput, TerminalStream, Terminator, Told, TransferAnswer, TransferHost,
 };
+use crate::question::Shown;
 
 /// Limits and timings for terminal sessions.
 #[derive(Debug, Clone, Copy)]
@@ -393,6 +395,8 @@ struct SessionControl {
     status: Arc<PaneStatus>,
     /// Bytes of output the session has shown.
     received: AtomicU64,
+    /// How much of `received` the screen has. Changed under its lock.
+    drawn: AtomicU64,
     /// The last of it: the prompt a password fill looks for.
     recent: Mutex<Recent>,
     /// `received` when a password was last filled. 0 at first, which no
@@ -1346,14 +1350,27 @@ impl SessionManager {
         Ok(entry.picture_pending(&screen))
     }
 
+    /// No confirmation while the terminal picture is incomplete.
+    pub(crate) fn shown_question(
+        &self,
+        id: SessionId,
+        cli: Option<AgentCli>,
+    ) -> Result<Option<Shown>, SessionError> {
+        let control = self.control(id)?;
+        let mut screen = lock(&control.screen);
+        Ok(screen.shown_question(cli))
+    }
+
     /// Hold every participating pane's output at one point through the
     /// nonblocking first write. A source prompt can reach the pump before
-    /// the renderer tells us its input epoch changed.
+    /// the renderer tells us its input epoch changed. With `confirmed`,
+    /// `target` must still show that [`Self::shown_question`].
     pub(crate) fn start_guarded_input(
         &self,
         target: SessionId,
         guards: &[crate::agents::InputGuard],
         source_echo: &[u8],
+        confirmed: Option<Shown>,
         start: impl FnOnce() -> std::task::Poll<bool>,
     ) -> Result<(), Refusal> {
         let mut panes = Vec::with_capacity(guards.len() + 1);
@@ -1369,20 +1386,27 @@ impl SessionManager {
         for (id, seen) in panes {
             let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
             // Before the ring's lock, which the pump takes first.
-            let (size, painted) = {
-                let screen = lock(&entry.control.screen);
-                (screen.size(), entry.picture_pending(&screen))
-            };
+            let mut screen = lock(&entry.control.screen);
+            let (size, painted) = (screen.size(), entry.picture_pending(&screen));
             // Its last line is the one before the picture until the picture
             // ends, and the line it shows is recorded with that end.
             if painted {
                 return Err(Refusal::PromptMoved);
+            }
+            let confirmed = confirmed.filter(|_| id == target);
+            if confirmed.is_some_and(|it| screen.shown_question(it.cli) != Some(it)) {
+                return Err(Refusal::Changed);
             }
             let recent = lock(&entry.control.recent);
             if recent.transferring {
                 return Err(Refusal::Transferring);
             }
             let received = entry.control.received.load(Ordering::Relaxed);
+            // Output the screen does not have yet can hold another question.
+            if confirmed.is_some() && entry.control.drawn.load(Ordering::Relaxed) != received {
+                return Err(Refusal::Changed);
+            }
+            drop(screen);
             let echo = if id == target { &[][..] } else { source_echo };
             if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo, size)) {
                 return Err(Refusal::PromptMoved);
@@ -1407,6 +1431,18 @@ impl SessionManager {
     /// O(`RECENT_OUTPUT`).
     pub fn recent(&self, id: SessionId) -> Result<Vec<u8>, SessionError> {
         Ok(lock(&self.control(id)?.recent).last(RECENT_OUTPUT))
+    }
+
+    /// The text on the session's screen, for an agent's `read` (#1187). See
+    /// `ScreenHistory::screen_text`.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] for a session that has ended, and
+    /// [`SessionError::ScreenCheckpointUnavailable`] for a screen the model
+    /// cannot draw.
+    pub fn screen_text(&self, id: SessionId, asking: bool) -> Result<String, SessionError> {
+        let control = self.control(id)?;
+        lock(&control.screen).screen_text(asking)
     }
 
     /// Whether what keeps the session is out of reach, so that input waits.
@@ -2440,7 +2476,8 @@ impl Pump {
         self.flush();
         let checkpoint = self.control.screen_after_input().checkpoint();
         // A screen the model cannot draw: the request is dropped with `make`.
-        if let Ok(checkpoint) = checkpoint {
+        if let Ok(mut checkpoint) = checkpoint {
+            checkpoint.restored_text = self.control.status.restored_text();
             observed.screen().install(number, make(checkpoint));
         }
         Step::Continue
@@ -2714,6 +2751,9 @@ impl Pump {
                     }
                     snapshot
                 };
+                if let (Some(observed), Ok(picture)) = (&self.control.observed, &snapshot) {
+                    observed.restored_picture(picture);
+                }
                 if unpainted {
                     self.show_agent_the_screen();
                     self.report_pending();
@@ -2852,6 +2892,8 @@ impl Pump {
             for bytes in chunk.chunks(RECENT_OUTPUT) {
                 screen.output(bytes);
             }
+            let received = self.control.received.load(Ordering::Relaxed);
+            self.control.drawn.store(received, Ordering::Relaxed);
         }
         if (!self.desktop_pending.is_empty() || !self.desktop_marks.is_empty())
             && !lock(&self.control.screen).available()

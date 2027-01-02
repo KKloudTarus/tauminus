@@ -19,6 +19,10 @@ use crate::pane::SILENCE_AFTER;
 struct Backlogged(AgentScreens);
 
 impl ScreenModel for Backlogged {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        self.0.screen_hash(size, contents)
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -254,7 +258,9 @@ async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
         settle().await;
         while let Ok(signal) = receiver.try_recv() {
             match signal {
-                PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::AnotherQuestion { evidence, .. } => {
                     state = state.apply(evidence);
                 }
                 PaneSignal::StillWorking(evidence) => state = state.apply(evidence),
@@ -369,6 +375,7 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
             PaneSignal::ReportsLost => "lost".to_owned(),
             PaneSignal::Redrawn => "redrawn".to_owned(),
             PaneSignal::StillWorking(_) => "still working".to_owned(),
+            PaneSignal::AnotherQuestion { rule, .. } => format!("{}:another", rule.rule),
             PaneSignal::Restore(on) => format!("restore {on}"),
             PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, report),
@@ -1006,6 +1013,7 @@ async fn repeated_reports_do_not_count_against_the_bound() {
                 state = match signal {
                     PaneSignal::Evidence { evidence, .. }
                     | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::AnotherQuestion { evidence, .. }
                     | PaneSignal::StillWorking(evidence) => state.apply(evidence),
                     PaneSignal::Gap => state.mark_gap(Source::Screen),
                     PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
@@ -1054,6 +1062,7 @@ async fn a_working_report_does_not_open_sending_over_a_prompt_the_tap_lost() {
             state = match signal {
                 PaneSignal::Evidence { evidence, .. }
                 | PaneSignal::Question { evidence, .. }
+                | PaneSignal::AnotherQuestion { evidence, .. }
                 | PaneSignal::StillWorking(evidence) => state.apply(evidence),
                 PaneSignal::Gap => state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
@@ -1110,6 +1119,7 @@ async fn a_restored_prompt_is_read_before_the_reports_it_came_with() {
             state = match signal {
                 PaneSignal::Evidence { evidence, .. }
                 | PaneSignal::Question { evidence, .. }
+                | PaneSignal::AnotherQuestion { evidence, .. }
                 | PaneSignal::StillWorking(evidence) => {
                     sources.push(matches!(evidence, Evidence::Screen(..)));
                     state.apply(evidence)
@@ -1154,6 +1164,7 @@ async fn a_picture_past_the_queue_is_decided_at_its_end() {
                 state = match signal {
                     PaneSignal::Evidence { evidence, .. }
                     | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::AnotherQuestion { evidence, .. }
                     | PaneSignal::StillWorking(evidence) => state.apply(evidence),
                     PaneSignal::Gap => {
                         *gaps += 1;
@@ -1256,6 +1267,7 @@ fn reader(
     let (signals, receiver) = mpsc::channel(64);
     let from = ScreenCheckpoint {
         size: size(),
+        restored_text: None,
         contents,
         title: String::new(),
         progress: String::new(),
@@ -1430,6 +1442,7 @@ async fn a_whole_picture_without_the_prompt_retires_it() {
             state = match signal {
                 PaneSignal::Evidence { evidence, .. }
                 | PaneSignal::Question { evidence, .. }
+                | PaneSignal::AnotherQuestion { evidence, .. }
                 | PaneSignal::StillWorking(evidence) => state.apply(evidence),
                 PaneSignal::Gap => state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),

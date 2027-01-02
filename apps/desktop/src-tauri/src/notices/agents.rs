@@ -28,6 +28,7 @@ use crate::projects::ProjectsState;
 use crate::settings::Settings;
 
 pub(crate) struct AgentNotices {
+    launch: String,
     /// The runtime's clock, so a test can pause it.
     started: Instant,
     state: Arc<Mutex<Device>>,
@@ -53,6 +54,7 @@ impl Device {
 impl Default for AgentNotices {
     fn default() -> Self {
         Self {
+            launch: format!("{:032x}", rand::random::<u128>()),
             started: Instant::now(),
             state: Arc::default(),
         }
@@ -720,7 +722,7 @@ fn notice_body<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) -> St
 fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
     let body = notice_body(app, notice);
     let title = format!("Tauminus - {}", notice.kind.label());
-    let target = Clicked::from(&notice.target);
+    let target = app.state::<AgentNotices>().click(&notice.target);
     if let Err(error) = super::activity::show(app, &title, &body, notice.sound, Some(&target)) {
         tracing::warn!(%error, "could not show agent notification");
     }
@@ -730,14 +732,24 @@ fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
 #[serde(untagged)]
 pub(crate) enum Clicked {
     Agent(AgentKeyView),
-    Observed(ObservedRunView),
+    Observed(ObservedClick),
 }
 
-impl From<&NoticeTarget> for Clicked {
-    fn from(target: &NoticeTarget) -> Self {
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ObservedClick {
+    launch: String,
+    #[serde(flatten)]
+    run: ObservedRunView,
+}
+
+impl AgentNotices {
+    fn click(&self, target: &NoticeTarget) -> Clicked {
         match target {
-            NoticeTarget::Agent(key) => Self::Agent(AgentKeyView::from(key)),
-            NoticeTarget::Observed(run) => Self::Observed(run.clone()),
+            NoticeTarget::Agent(key) => Clicked::Agent(AgentKeyView::from(key)),
+            NoticeTarget::Observed(run) => Clicked::Observed(ObservedClick {
+                launch: self.launch.clone(),
+                run: run.clone(),
+            }),
         }
     }
 }
@@ -778,7 +790,11 @@ pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notificatio
 fn activate_click<R: Runtime>(app: &AppHandle<R>, target: Clicked) {
     match target {
         Clicked::Agent(key) => activate_session(app, key),
-        Clicked::Observed(run) => activate_observed(app, run),
+        Clicked::Observed(click) => {
+            if click.launch == app.state::<AgentNotices>().launch {
+                activate_observed(app, click);
+            }
+        }
     }
 }
 
@@ -795,13 +811,16 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
 
 /// Brings the app forward, and focuses the run's pane only while that run is
 /// there: a run that ended or was replaced has another id or none.
-fn activate_observed<R: Runtime>(app: &AppHandle<R>, run: ObservedRunView) {
+fn activate_observed<R: Runtime>(app: &AppHandle<R>, click: ObservedClick) {
     activate(app, move |app| {
         let rows = app.state::<ObservedAgents>().observations().snapshot().rows;
         rows.iter()
             .map(ObservedRunView::from)
-            .any(|now| now.observation_id == run.observation_id && now.generation >= run.generation)
-            .then_some(Clicked::Observed(run))
+            .any(|now| {
+                now.observation_id == click.run.observation_id
+                    && now.generation >= click.run.generation
+            })
+            .then_some(Clicked::Observed(click))
     });
 }
 
@@ -816,8 +835,8 @@ fn activate<R: Runtime>(
             let lifecycle = handle.state::<crate::lifecycle::LifecycleState>();
             match target {
                 Clicked::Agent(key) => lifecycle.open_agent_notice(key),
-                Clicked::Observed(run) => {
-                    lifecycle.open_observed_notice(run.observation_id, run.generation);
+                Clicked::Observed(click) => {
+                    lifecycle.open_observed_notice(click.run.observation_id, click.run.generation);
                 }
             }
         }
@@ -1194,6 +1213,15 @@ pub(crate) mod tests {
         _scratch: crate::ipc_tests::Scratch,
     }
 
+    /// A click on the notice this launch showed for `run`.
+    fn open_run(desk: &Desk, run: ObservedRunView) {
+        let notices = desk.app.state::<AgentNotices>();
+        activate_click(
+            desk.app.handle(),
+            notices.click(&NoticeTarget::Observed(run)),
+        );
+    }
+
     /// The desk and the runtime with the paused clock. Agents are opened
     /// before the runtime is entered, as their helpers block on the app's.
     fn desk(name: &str) -> (Desk, tokio::runtime::Runtime) {
@@ -1288,7 +1316,7 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        /// As [fter](Self::after), with the project each notice names.
+        /// As [`after`](Self::after), with the project each notice names.
         async fn told(&mut self, ms: u64) -> Vec<Told> {
             self.pump().await;
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1550,12 +1578,12 @@ pub(crate) mod tests {
                 let NoticeTarget::Observed(run) = target else {
                     unreachable!()
                 };
-                activate_observed(desk.app.handle(), run.clone());
+                open_run(&desk, run.clone());
                 assert!(desk.app.state::<LifecycleState>().in_tray());
                 if !matches!(case, Replaced) {
                     desk.producer.found(session, next, "codex", pid).unwrap();
                 }
-                activate_observed(desk.app.handle(), run);
+                open_run(&desk, run);
                 assert!(desk.app.state::<LifecycleState>().in_tray());
                 if matches!(case, Exited | CoolingDown | Replaced) {
                     desk.run_says(session, next, 2, StatusState::Blocked(None));
@@ -1915,6 +1943,30 @@ pub(crate) mod tests {
                     }
                 });
                 let told = (seq == 3).then(|| (desk.run(id), Notice::NeedsInput));
+                assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
+            }
+
+            // The first read of another kept pane already shows a different question.
+            desk.local(2);
+            let generation = desk.producer.attach(2);
+            let id = desk.producer.found(2, generation, "gemini-cli", 2).unwrap();
+            for seq in [1, 2] {
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                desk.producer.hub.batch(|b| {
+                    b.screen_report(
+                        SessionId::new(2),
+                        generation,
+                        identity(2),
+                        asks,
+                        stamp,
+                        None,
+                    )
+                    .unwrap();
+                });
+                let told = (seq == 1).then(|| (desk.run(id), Notice::NeedsInput));
                 assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
             }
         });
@@ -3078,7 +3130,7 @@ pub(crate) mod tests {
         for session in [1, 2] {
             let (id, _) = desk.find(session);
             let run = ObservedRunView::from(&observed_run(desk.app.handle(), id).unwrap());
-            activate_observed(desk.app.handle(), run.clone());
+            open_run(&desk, run.clone());
             clicks.push(LifecycleEvent::ObservedNoticeOpened {
                 observation_id: run.observation_id,
                 generation: run.generation,
@@ -3105,11 +3157,18 @@ pub(crate) mod tests {
             generation: 7,
         };
         let target = NoticeTarget::Observed(run.clone());
-        let payload = serde_json::to_string(&Clicked::from(&target)).unwrap();
-        assert_eq!(payload, serde_json::to_string(&run).unwrap());
+        let notices = AgentNotices::default();
+        let payload = serde_json::to_string(&notices.click(&target)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"observationId": "42", "generation": 7, "launch": notices.launch})
+        );
         assert_eq!(
             serde_json::from_str::<Clicked>(&payload).unwrap(),
-            Clicked::Observed(run)
+            Clicked::Observed(ObservedClick {
+                launch: notices.launch,
+                run,
+            })
         );
         let agent = AgentKeyView {
             host_id: None,
@@ -3121,6 +3180,48 @@ pub(crate) mod tests {
             serde_json::from_str::<Clicked>(&old).unwrap(),
             Clicked::Agent(agent)
         );
+    }
+
+    #[test]
+    fn an_observed_notice_opens_only_in_the_launch_that_showed_it() {
+        use crate::lifecycle::LifecycleState;
+
+        let earlier = FakeProducer::new();
+        earlier
+            .found(1, earlier.attach(1), "claude-code", 7)
+            .unwrap();
+        let run = ObservedRunView::from(&earlier.hub.snapshot().rows[0]);
+        assert_eq!(run.observation_id, "o1");
+        assert_eq!(run.generation, 1);
+        let target = NoticeTarget::Observed(run.clone());
+        let old = AgentNotices::default().click(&target);
+
+        let (desk, runtime) = desk("notice-launch");
+        let _entered = runtime.enter();
+        let (id, _) = desk.find(1);
+        assert_eq!(desk.run(id), target);
+        let state = desk.app.state::<LifecycleState>();
+        state.set_in_tray(true);
+        let tap = |payload: serde_json::Value, expected: Option<Clicked>| {
+            let event = serde_json::from_value(serde_json::json!({
+                "actionId": "tap",
+                "notification": { "id": 7, "extra": { "observedRun": payload } },
+            }))
+            .unwrap();
+            let clicked = opened(&event);
+            assert_eq!(clicked, expected);
+            assert_eq!(serde_json::from_value::<Clicked>(payload).ok(), expected);
+            if let Some(clicked) = clicked {
+                activate_click(desk.app.handle(), clicked);
+            }
+        };
+        tap(serde_json::json!(old), Some(old));
+        assert!(state.in_tray());
+        tap(serde_json::json!(run), None);
+        assert!(state.in_tray());
+        let current = desk.app.state::<AgentNotices>().click(&target);
+        tap(serde_json::json!(current), Some(current));
+        assert!(!state.in_tray());
     }
 
     #[test]
@@ -3141,15 +3242,18 @@ pub(crate) mod tests {
                 Ok(())
             }));
         let click = |run: &ObservedRunView| {
+            let target = app
+                .state::<AgentNotices>()
+                .click(&NoticeTarget::Observed(run.clone()));
             let event = serde_json::from_value(serde_json::json!({
                 "actionId": "tap",
-                "notification": { "id": 7, "extra": { "observedRun": run } },
+                "notification": { "id": 7, "extra": { "observedRun": target } },
             }))
             .unwrap();
-            let Some(Clicked::Observed(run)) = opened(&event) else {
-                panic!("an observed run's notice")
-            };
-            activate_observed(app.handle(), run);
+            activate_click(
+                app.handle(),
+                opened(&event).expect("an observed run's notice"),
+            );
             std::mem::take(&mut *seen.lock().unwrap())
         };
         let generation = producer.attach(1);

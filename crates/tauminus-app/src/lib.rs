@@ -8,6 +8,7 @@
 //! commands. Nothing in this crate knows about Tauri or a specific transport
 //! library.
 
+pub mod agent_calls;
 pub mod agent_tokens;
 pub mod agents;
 pub mod avatars;
@@ -47,6 +48,7 @@ mod preview;
 pub mod project_files;
 pub mod project_git;
 mod projects;
+pub mod question;
 pub mod recents;
 pub mod recording;
 pub mod search_path;
@@ -88,7 +90,7 @@ pub use hosts::{
     ConfigState, Duplicated, FileImportRow, ForwardEdit, HostBook, HostBookError, IMPORT_GROUP,
     ImportReport, Reading, config_states_in,
 };
-pub use local::{LocalShells, UnknownShell};
+pub use local::{CallSetup, LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
 pub use preview::{
     Bounds, MAX_PREVIEWS, OpenPreview, PreviewError, PreviewEvent, PreviewEvents, PreviewHost,

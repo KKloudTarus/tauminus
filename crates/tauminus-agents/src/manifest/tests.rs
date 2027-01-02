@@ -372,11 +372,25 @@ contains = ["active"]
 }
 
 #[test]
+fn a_declared_engine_must_support_starting() {
+    let rule = r#"
+[[rules]]
+id = "restart"
+state = "starting"
+contains = ["restarting"]
+"#;
+    let error = refused(&format!("min_engine_version = 3\n{rule}"));
+    assert_eq!((error.line, error.problem), (2, Problem::StartingEngine));
+    manifest(&format!("min_engine_version = 4\n{rule}"));
+    manifest(rule);
+}
+
+#[test]
 fn unknown_fields_regions_and_regexes_are_refused() {
     for rules in [
         "[[rules]]\nid = \"typo\"\nstate = \"working\"\ncontain = [\"Working\"]\n",
         "[[rules]]\nid = \"empty\"\nstate = \"working\"\n",
-        "[[rules]]\nid = \"bad_region\"\nregion = \"after_last_promt_marker\"\ncontains = [\"x\"]\n",
+        "[[rules]]\nid = \"bad_region\"\nregion = \"after_last_prompt\"\ncontains = [\"x\"]\n",
         "[[rules]]\nid = \"bad_regex\"\nstate = \"working\"\nregex = [\"[\"]\n",
         "[[rules]]\nid = \"nested\"\nstate = \"working\"\nany = [{ line_regex = [\"[\"] }]\n",
         "[[rules]]\nid = \"bare\"\nnot = [{ contains = [\"x\"] }]\n",
@@ -533,6 +547,6 @@ fn versions_are_bounded_and_compared_as_numbers() {
         (error.line, error.problem),
         (2, Problem::Version("x".into()))
     );
-    let error = Manifest::parse("id = \"a\"\nmin_engine_version = 4\n").unwrap_err();
-    assert_eq!((error.line, error.problem), (2, Problem::Engine(4)));
+    let error = Manifest::parse("id = \"a\"\nmin_engine_version = 5\n").unwrap_err();
+    assert_eq!((error.line, error.problem), (2, Problem::Engine(5)));
 }

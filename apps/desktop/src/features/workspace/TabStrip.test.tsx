@@ -24,6 +24,7 @@ import {
   type LocalShellView,
   type ProjectView,
   type SessionClient,
+  type SessionEvents,
   type SessionSpec,
   type SettingsClient,
 } from "@/ipc/index.ts";
@@ -51,12 +52,14 @@ async function setup({
   projectPath = "/srv/api",
   settings,
   holdOpen,
+  onSessionEvents,
 }: {
   localShells?: () => Promise<LocalShellView[]>;
   projectPath?: string;
   settings?: SettingsClient;
   /** Opens wait for it before they reach the fake. */
   holdOpen?: Promise<void>;
+  onSessionEvents?: (events: SessionEvents) => void;
 } = {}): Promise<Setup> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -87,10 +90,11 @@ async function setup({
     sessions: {
       ...sessions,
       ...(localShells ? { localShells } : {}),
-      ...(holdOpen
+      ...(holdOpen || onSessionEvents
         ? {
             open: async (...args: Parameters<SessionClient["open"]>) => {
               await holdOpen;
+              onSessionEvents?.(args[2]);
               return sessions.open(...args);
             },
           }
@@ -172,6 +176,14 @@ const focusedOf = (app: Workbench, tabId: string) => {
   const terminal = tab && app.workspace.terminal(tab.focused);
   if (!terminal) throw new Error("no terminal");
   return terminal;
+};
+/**
+ * Gives `tabId`'s tab the keyboard. Its pane takes the keyboard in a later frame
+ * than the one that shows it, which would take it from the tab.
+ */
+const focusTab = async (app: Workbench, tabId: string) => {
+  await expect.poll(() => document.activeElement).toBe(focusedOf(app, tabId).terminal.textarea);
+  tabEl(tabId)!.focus();
 };
 /** Connects to the saved host `label` in a new tab and returns the tab's id. */
 function connect(app: Workbench, label: string): string {
@@ -536,7 +548,7 @@ describe("TabStrip", () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
     const menu = page.getByRole("menu", { name: "Actions for Terminal" });
     await expect.element(menu).toBeVisible();
@@ -990,6 +1002,10 @@ describe("TabStrip", () => {
     await close.click();
     await expect.element(dialog).not.toBeInTheDocument();
 
+    // The dialog gives the keyboard back to the pane in a later frame,
+    // which would take it from the tab.
+    await expect.poll(() => document.activeElement).toBe(focusedOf(app, a!).terminal.textarea);
+
     // Reachable and closable by keyboard from the tab menu, returning focus to the active pane.
     tabEl(a!)!.focus();
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
@@ -1007,6 +1023,254 @@ describe("TabStrip", () => {
     await expect
       .poll(() => document.activeElement?.closest("[data-pane-id]")?.getAttribute("data-pane-id"))
       .toBe(app.workspace.activeTab?.focused);
+  });
+
+  it.each(["another tab", "another pane"])(
+    "hands the keyboard from an existing prompt to %s when explicitly chosen",
+    async (destination) => {
+      const events: SessionEvents[] = [];
+      const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+      const [a] = open(app, home, 1);
+      await show(app, WIDE);
+      await running(app, a!);
+      const source = focusedOf(app, a!);
+      if (destination === "another tab") {
+        const [b] = open(app, home, 1);
+        await running(app, b!);
+        app.tabs.showTab(a!);
+      } else {
+        const divided = app.tabs.splitPane("row");
+        if (!divided.ok) throw new Error(divided.reason);
+        await running(app, a!);
+        app.tabs.focusNeighbor("left");
+      }
+      await expect.poll(() => document.activeElement).toBe(source.terminal.textarea);
+      void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      const password = page.getByRole("dialog").getByLabelText("Password");
+      await expect.element(password).toHaveFocus();
+      if (destination === "another tab") app.tabs.cycleTab(1);
+      else app.tabs.focusNeighbor("right");
+      const target = app.activeController()!;
+      expect(target).not.toBe(source);
+      await expect.poll(() => target.getStatus().kind).toBe("running");
+      await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+      const typed: string[] = [];
+      const stop = target.terminal.onData((data) => typed.push(data));
+      try {
+        await userEvent.keyboard("j");
+        expect(typed).toEqual(["j"]);
+        if (destination === "another tab") app.tabs.cycleTab(-1);
+        else app.tabs.focusNeighbor("left");
+        await expect.element(password).toHaveFocus();
+        await userEvent.keyboard("q");
+        await expect.element(password).toHaveValue("q");
+        expect(typed).toEqual(["j"]);
+      } finally {
+        stop.dispose();
+      }
+    },
+  );
+
+  it("selects a new split made while a prompt has the keyboard and keeps the prompt", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    const target = app.activeController()!;
+    expect(target).not.toBe(source);
+    await expect.poll(() => target.getStatus().kind).toBe("running");
+    await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+    expect(app.activeController()).toBe(target);
+    const typed: string[] = [];
+    const leaked: string[] = [];
+    const stops = [
+      target.terminal.onData((data) => typed.push(data)),
+      source.terminal.onData((data) => leaked.push(data)),
+    ];
+    try {
+      await userEvent.keyboard("j");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+      await expect.element(password).toHaveValue("");
+      app.tabs.focusNeighbor("left");
+      await expect.element(password).toHaveFocus();
+      expect(app.activeController()).toBe(source);
+      await userEvent.keyboard("q");
+      await expect.element(password).toHaveValue("q");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const stop of stops) stop.dispose();
+    }
+  });
+
+  it("keeps what was typed into a prompt through a split until it is answered", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    const answered = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    await userEvent.keyboard("d");
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    const target = app.activeController()!;
+    await expect.poll(() => target.getStatus().kind).toBe("running");
+    await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+    const typed: string[] = [];
+    const leaked: string[] = [];
+    const stops = [
+      target.terminal.onData((data) => typed.push(data)),
+      source.terminal.onData((data) => leaked.push(data)),
+    ];
+    try {
+      await userEvent.keyboard("j");
+      await expect.element(password).toHaveValue("d");
+      app.tabs.focusNeighbor("left");
+      await expect.element(password).toHaveFocus();
+      await userEvent.keyboard("q{Enter}");
+      expect(await answered).toEqual({ kind: "secret", value: "dq" });
+      // The next question, also for the same login, starts empty.
+      void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      await expect.element(password).toHaveFocus();
+      await expect.element(password).toHaveValue("");
+      expect(typed).toEqual(["j"]);
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const stop of stops) stop.dispose();
+    }
+  });
+
+  it.each(["cancel", "withdraw"])(
+    "starts a queued question empty after %s and keeps its own draft across a split",
+    async (end) => {
+      const events: SessionEvents[] = [];
+      const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+      const [a] = open(app, home, 1);
+      await show(app, WIDE);
+      await running(app, a!);
+      const source = focusedOf(app, a!);
+      const withdrawn = new AbortController();
+      const first = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" }, withdrawn.signal);
+      const password = page.getByRole("dialog").getByLabelText("Password");
+      await expect.element(password).toHaveFocus();
+      await userEvent.keyboard("d");
+      const second = events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+      if (end === "cancel") await userEvent.keyboard("{Escape}");
+      else withdrawn.abort();
+      expect(await first).toEqual({ kind: "cancel" });
+      await expect.element(password).toHaveFocus();
+      await expect.element(password).toHaveValue("");
+      await userEvent.keyboard("q");
+      const divided = app.tabs.splitPane("row");
+      if (!divided.ok) throw new Error(divided.reason);
+      const target = app.activeController()!;
+      await expect.poll(() => target.getStatus().kind).toBe("running");
+      await expect.poll(() => document.activeElement).toBe(target.terminal.textarea);
+      const typed: string[] = [];
+      const leaked: string[] = [];
+      const stops = [
+        target.terminal.onData((data) => typed.push(data)),
+        source.terminal.onData((data) => leaked.push(data)),
+      ];
+      try {
+        await userEvent.keyboard("j");
+        app.tabs.focusNeighbor("left");
+        await expect.element(password).toHaveFocus();
+        await expect.element(password).toHaveValue("q");
+        await userEvent.keyboard("r{Enter}");
+        expect(await second).toEqual({ kind: "secret", value: "qr" });
+        expect(typed).toEqual(["j"]);
+        expect(leaked).toEqual([]);
+      } finally {
+        for (const stop of stops) stop.dispose();
+      }
+    },
+  );
+
+  it("gives a prompt the keyboard again when its selected pane is drawn anew", async () => {
+    const events: SessionEvents[] = [];
+    const { app, home } = await setup({ onSessionEvents: (opened) => events.push(opened) });
+    const [a] = open(app, home, 1);
+    await show(app, WIDE);
+    await running(app, a!);
+    const source = focusedOf(app, a!);
+    const divided = app.tabs.splitPane("row");
+    if (!divided.ok) throw new Error(divided.reason);
+    await running(app, a!);
+    const sibling = app.workspace.activeTab!.focused;
+    app.tabs.focusNeighbor("left");
+    await expect.poll(() => document.activeElement).toBe(source.terminal.textarea);
+    void events[0]!.onPrompt!({ kind: "password", endpoint: "dev" });
+    const password = page.getByRole("dialog").getByLabelText("Password");
+    await expect.element(password).toHaveFocus();
+    const before = password.element();
+    app.workspace.closePane(sibling);
+    await expect.poll(() => before.isConnected).toBe(false);
+    await expect.element(password).toHaveFocus();
+    expect(app.activeController()).toBe(source);
+  });
+
+  it("keeps a reopened tab menu ahead of a pending Session info focus return", async () => {
+    const { app, home } = await setup();
+    const [a] = open(app, home, 1);
+    await show(app);
+    await running(app, a!);
+    await expect.poll(() => document.activeElement).toBe(focusedOf(app, a!).terminal.textarea);
+    app.tabs.showSessionInfo(a);
+    const dialog = page.getByRole("dialog", { name: "Terminal", exact: true });
+    const close = dialog.getByRole("button", { name: "Close", exact: true }).last();
+    await expect.element(close).toHaveFocus();
+
+    // Hold just the pane-focus frame scheduled by closing the dialog.
+    // Layout and the new menu's own work keep using real animation frames.
+    const nativeFrame = window.requestAnimationFrame.bind(window);
+    const returnFocus = app.focusActivePane.bind(app);
+    let returning: FrameRequestCallback | undefined;
+    const delayed = vi.spyOn(app, "focusActivePane").mockImplementationOnce((mayFocus) => {
+      const frame = vi.spyOn(window, "requestAnimationFrame").mockImplementationOnce((callback) => {
+        returning = callback;
+        return nativeFrame(() => undefined);
+      });
+      try {
+        returnFocus(mayFocus);
+      } finally {
+        frame.mockRestore();
+      }
+    });
+    try {
+      await close.click();
+      await expect.element(dialog).not.toBeInTheDocument();
+      expect(returning).toBeDefined();
+      tabEl(a!)!.focus();
+      await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+      const menu = page.getByRole("menu", { name: "Actions for Terminal" });
+      await expect
+        .element(menu.getByRole("menuitem", { name: "Close", exact: true }))
+        .toHaveFocus();
+      returning!(performance.now());
+      expect(menu.element().contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{End}{ArrowRight}");
+      await expect
+        .element(
+          page
+            .getByRole("menu", { name: "Session", exact: true })
+            .getByRole("menuitem", { name: /Session Info/u }),
+        )
+        .toHaveFocus();
+    } finally {
+      delayed.mockRestore();
+    }
   });
 
   it("renames by double click and by F2, and Escape keeps the name", async () => {
@@ -1289,7 +1553,7 @@ describe("TabStrip", () => {
     await running(app, a!);
     focusedOf(app, a!).terminal.write("\u001b]0;vim notes\u0007");
     await expect.poll(tabNames).toEqual(["vim notes"]);
-    tabEl(a!)!.focus();
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     const field = page.getByRole("textbox", { name: "Tab name" });
     await expect.element(field).toHaveFocus();
@@ -1306,7 +1570,8 @@ describe("TabStrip", () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
     await show(app);
-    tabEl(a!)!.focus();
+    await running(app, a!);
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
@@ -1323,7 +1588,8 @@ describe("TabStrip", () => {
     app.workspace.renameTab(a!, "build");
     await show(app);
     await expect.poll(tabNames).toEqual(["build"]);
-    tabEl(a!)!.focus();
+    await running(app, a!);
+    await focusTab(app, a!);
     await userEvent.keyboard("{F2}");
     await expect.element(page.getByRole("textbox", { name: "Tab name" })).toHaveFocus();
     await userEvent.keyboard("{Backspace}{Enter}");

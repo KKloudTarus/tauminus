@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::{AgentLinkRecord, MAX_AGENT_LINKS, check_agent_session};
 use super::{
     DeviceClass, InventoryCacheRecord, MAX_INVENTORY_HOSTS, MAX_RECENT_KINDS, MAX_RECENTS_PER_KIND,
     MAX_SEEN_MARKS, MAX_SESSIONS, MAX_SETTINGS, MAX_TABS, MAX_WORKSPACES, ProjectSelectionRecord,
@@ -36,6 +37,7 @@ struct Inner {
     seen: BTreeMap<String, u64>,
     inventory: BTreeMap<String, InventoryCacheRecord>,
     recents: BTreeMap<String, Vec<RecentRecord>>,
+    agent_links: BTreeMap<String, AgentLinkRecord>,
     diff_notes: BTreeMap<String, BTreeMap<String, DiffNoteRecord>>,
     notice: Option<QuarantineNotice>,
     /// Test hooks: calls to these fail with `Unavailable` while set.
@@ -607,6 +609,48 @@ impl StateStore for MemoryStateStore {
         self.run(|s| {
             check_lookup("key", &session_id)?;
             Ok(s.seen.remove(&session_id).is_some())
+        })
+    }
+
+    fn put_agent_link(&self, link: AgentLinkRecord) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(|s| {
+            link.check()?;
+            full(
+                &s.agent_links,
+                &link.session,
+                MAX_AGENT_LINKS,
+                "agent links",
+            )?;
+            s.agent_links.insert(link.session.clone(), link);
+            Ok(())
+        })
+    }
+
+    fn agent_links(&self) -> BoxFuture<'_, Result<Vec<AgentLinkRecord>, StateError>> {
+        self.run(|s| Ok(s.agent_links.values().cloned().collect()))
+    }
+
+    fn move_agent_link(&self, from: String, to: String) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(|s| {
+            check_agent_session(&from)?;
+            check_agent_session(&to)?;
+            if let Some(mut link) = s.agent_links.remove(&from) {
+                link.session.clone_from(&to);
+                s.agent_links.insert(to.clone(), link);
+            }
+            for link in s.agent_links.values_mut() {
+                if link.parent.as_ref() == Some(&from) {
+                    link.parent = Some(to.clone());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_agent_link(&self, session: String) -> BoxFuture<'_, Result<bool, StateError>> {
+        self.run(|s| {
+            check_lookup("key", &session)?;
+            Ok(s.agent_links.remove(&session).is_some())
         })
     }
 

@@ -31,7 +31,7 @@ use tauminus_app::ports::{
     TerminalStream, Terminator, Unavailable,
 };
 use tauminus_app::{SessionConfig, SessionManager};
-use tauminus_domain::agent_gate::{Refusal, check};
+use tauminus_domain::agent_gate::{Refusal, check, check_user_send};
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, TurnResult,
 };
@@ -663,10 +663,10 @@ fn reports_of(agent: &str) -> PaneStatus {
 /// Applies the evidence in `signals`, in order.
 fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
     signals.iter().fold(state, |state, signal| match signal {
-        PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-            state.apply(*evidence)
-        }
-        PaneSignal::StillWorking(evidence) => state.apply(*evidence),
+        PaneSignal::Evidence { evidence, .. }
+        | PaneSignal::Question { evidence, .. }
+        | PaneSignal::AnotherQuestion { evidence, .. }
+        | PaneSignal::StillWorking(evidence) => state.apply(*evidence),
         PaneSignal::Gap
         | PaneSignal::ReportsLost
         | PaneSignal::Redrawn
@@ -921,6 +921,10 @@ impl OutputTap for Counted {
 }
 
 impl ScreenModel for Watched {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        self.screens.screen_hash(size, contents)
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -1098,6 +1102,403 @@ const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
 const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
 
 #[tokio::test(start_paused = true)]
+async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
+    const KEPT: &str = "│ Allow execution of: ping?\r\n│ ● 1. Yes, allow once\r\n│   2. No (esc)\x1b[24;1HElapsed: 01";
+    const PING: &str = "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+    const DATE: &str = "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once";
+    let outputs = [
+        ("\x1b[24;1HElapsed: 02", true),
+        (
+            "\x1b[H\n\x1b[2K│   1. Yes, allow once\r\n│ ● 2. No (esc)",
+            true,
+        ),
+        ("", true),
+        ("\x1b[?25h", true),
+        ("\x1b]2;Gemini\x07", true),
+        (PING, true),
+        (DATE, false),
+    ];
+    // The first view asks for the same picture again before the first screen read.
+    let cases = outputs.map(|case| (case, false)).into_iter();
+    for ((output, restored), replayed) in cases.chain(outputs.map(|case| (case, true))) {
+        let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+        assert_eq!(
+            typed.hub.snapshot().rows,
+            [] as [tauminus_app::observer::Observation; 0]
+        );
+        typed.probe.set(
+            ProbeRoot::new(1),
+            ForegroundRead::Candidate(candidate("gemini-cli")),
+        );
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed.draws(&format!("\x1b[?1049h{KEPT}")).await;
+        typed.paints(Repaint::End { same: false }).await;
+        if !output.is_empty() {
+            typed.output(output.as_bytes()).await;
+        }
+        if replayed {
+            typed.paints(Repaint::Start { fresh: true }).await;
+            typed.draws(&format!("\x1b[?1049h{KEPT}{output}")).await;
+            typed.paints(Repaint::End { same: true }).await;
+        }
+        wait(3000).await;
+        let mark = || typed.hub.snapshot().rows[0].restored;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 1),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
+        typed.shows(GEMINI_WORKING).await;
+        wait(500).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed.shows(GEMINI_ASKS).await;
+        wait(500).await;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 2),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_gemini_question_under_the_same_rule_is_a_new_request() {
+    let ask = |command: &str, yes: &str, no: &str, seconds: u32| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ {yes} 1. Yes, allow once\r\n│ {no} 2. No (esc)\x1b[24;1HElapsed: {seconds}"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    for (screen, request) in [
+        (ask("ping", "●", " ", 1), 1),
+        (ask("ping", "●", " ", 2), 1),
+        (ask("ping", " ", "●", 3), 1),
+        // Half a box, then the whole one.
+        (
+            "\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into(),
+            1,
+        ),
+        (ask("date", "●", " ", 4), 1),
+        (ask("date", " ", "●", 5), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("date", "●", " ", 6), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("whoami", "●", " ", 7), 2),
+    ] {
+        typed.shows(&screen).await;
+        wait(250).await;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, request),
+            "{screen}"
+        );
+    }
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
+    wait(60_000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_space_after_a_resize_is_a_new_request_live_and_restored() {
+    let ask = |command: &str, yes: &str, no: &str, seconds: u32| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ {yes} 1. Yes, allow once\r\n│ {no} 2. No (esc)\x1b[24;1HElapsed: {seconds}"
+        )
+    };
+    let first = ask("printf 'a b'", "●", " ", 1);
+    for restored in [false, true] {
+        let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+        if restored {
+            typed.probe.set(
+                ProbeRoot::new(1),
+                ForegroundRead::Candidate(candidate("gemini-cli")),
+            );
+            typed.paints(Repaint::Start { fresh: true }).await;
+            typed.draws(&format!("\x1b[?1049h{first}")).await;
+            typed.paints(Repaint::End { same: false }).await;
+        } else {
+            typed
+                .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+                .await;
+            typed.output(format!("\x1b[?1049h{first}").as_bytes()).await;
+        }
+        wait(3000).await;
+        let mark = || typed.hub.snapshot().rows[0].restored;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{restored}");
+        assert_eq!(mark(), restored.then_some((1, 0)));
+
+        let narrow = TerminalSize::new(60, 24).unwrap();
+        typed
+            .events
+            .send(TerminalEvent::Resized(narrow))
+            .await
+            .unwrap();
+        for (screen, request) in [
+            ("\x1b[?25h".into(), 1),
+            (ask("printf 'a b'", "●", " ", 2), 1),
+            (ask("printf 'a b'", " ", "●", 3), 1),
+        ] {
+            typed.output(screen.as_bytes()).await;
+            wait(1000).await;
+            assert_eq!(
+                asked(&typed),
+                (Activity::NeedsInput, 0, request),
+                "{restored} {screen}"
+            );
+            assert_eq!(mark(), restored.then_some((1, 0)), "{restored} {screen}");
+        }
+
+        let narrower = TerminalSize::new(50, 24).unwrap();
+        typed
+            .events
+            .send(TerminalEvent::Resized(narrower))
+            .await
+            .unwrap();
+        typed
+            .output(ask("printf 'ab'", "●", " ", 4).as_bytes())
+            .await;
+        wait(6200).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{restored}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_after_a_silence_is_one_request() {
+    let ask = |command: &str| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    typed.shows(&ask("ping")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1));
+    typed.shows("\x1b[2J\x1b[HReady").await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+    typed.shows(&ask("date")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed).2, 2);
+}
+
+/// Gemini CLI 0.74.1 at 60 columns, with a truncated folder name.
+const GEMINI_TRUST: &str = "ℹ Skipping project agents due to untrusted folder. To
+  enable, ensure that the project root is trusted.
+
+ ╭────────────────────────────────────────────────────────╮
+ │                                                        │
+ │ Do you trust the files in this folder?                 │
+ │                                                        │
+ │ Trusting a folder allows Gemini CLI to load its local  │
+ │ configurations, including custom commands, hooks, MCP  │
+ │ servers, agent skills, and settings. These             │
+ │ configurations could execute code on your behalf or    │
+ │ change the behavior of the CLI.                        │
+ │                                                        │
+ │                                                        │
+ │   1. Trust folder (long-folder-0123456789-abcdefghijk… │
+ │ ● 2. Trust parent folder (home)                        │
+ │   3. Don't trust                                       │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯";
+
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_needs_a_live_choice_and_survives_silence() {
+    let dialog = GEMINI_TRUST.replace('\n', "\r\n");
+    let typed = Typed::open(TerminalSize::new(60, 37).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{dialog}")).await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+
+    let first = asked(&typed);
+    let unselected = dialog.replace('●', " ");
+    for option in [1, 3] {
+        let moved = unselected.replace(&format!("  {option}."), &format!("● {option}."));
+        typed.shows(&moved).await;
+        wait(500).await;
+        assert_eq!(asked(&typed), first);
+    }
+
+    let (_, boxed) = dialog.split_once("\r\n\r\n").unwrap();
+    typed
+        .shows(&format!(
+            "4. Be specific for the best results\r\n\r\n{boxed}"
+        ))
+        .await;
+    wait(5000).await;
+    assert_eq!(asked(&typed), first);
+
+    typed.enter().await;
+    typed
+        .output(b"\r\nGemini CLI is restarting to apply the trust changes...\r\n")
+        .await;
+    wait(13_000).await;
+    assert_eq!(typed.activity(), Some(Activity::Starting));
+    typed.shows("Type your message").await;
+    wait(2000).await;
+    assert_eq!(typed.activity(), Some(Activity::Starting));
+    wait(2000).await;
+    let ready = typed.row().unwrap();
+    assert_eq!((ready.activity, ready.result), (Activity::Idle, None));
+    for quote in [
+        unselected,
+        format!("✦ The dialog reads:\r\n{boxed}"),
+        format!("{dialog}\r\n> Type your message"),
+    ] {
+        typed.shows(&quote).await;
+        wait(500).await;
+        assert_eq!(typed.activity(), Some(Activity::Idle));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_in_a_short_pane_keeps_the_choices_but_hides_the_title() {
+    let cropped = " │ Trusting a folder allows Gemini CLI to load its local  │
+ │ configurations, including custom commands, hooks, MCP  │
+ │ servers, agent skills, and settings. These             │
+ │ ... last 3 lines hidden (Ctrl+O to show) ...           │
+ │                                                        │
+ │   1. Trust folder (long-folder-0123456789-abcdefghijk… │
+ │   2. Trust parent folder (home)                        │
+ │ ● 3. Don't trust                                       │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯
+   Press Ctrl+O to show more lines";
+    let typed = Typed::open(TerminalSize::new(60, 14).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed
+        .shows(&format!("\x1b[?1049h{}", cropped.replace('\n', "\r\n")))
+        .await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+    typed.shows("Type your message").await;
+    wait(5000).await;
+    typed
+        .shows(&format!("✦ Example:\r\n{}", cropped.replace('\n', "\r\n")))
+        .await;
+    wait(500).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_folder_trust_in_a_narrow_pane_wraps_the_title() {
+    let dialog = " \
+4. Be specific for the best results
+
+ℹ Skipping project agents due to
+  untrusted folder. To enable, ensure
+  that the project root is trusted.
+
+ ╭────────────────────────────────────╮
+ │                                    │
+ │ Do you trust the files in this     │
+ │ folder?                            │
+ │                                    │
+ │ Trusting a folder allows Gemini    │
+ │ CLI to load its local              │
+ │ configurations.                    │
+ │                                    │
+ │ ● 1. Trust folder (g45)            │
+ │   2. Trust parent folder (opw)     │
+ │   3. Don't trust                   │
+ │                                    │
+ ╰────────────────────────────────────╯";
+    let typed = Typed::open(TerminalSize::new(40, 37).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed
+        .shows(&format!("\x1b[?1049h{}", dialog.replace('\n', "\r\n")))
+        .await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.rule().as_deref(), Some("folder_trust"));
+}
+
+#[test]
+fn gemini_folder_trust_blocks_both_sends_during_a_working_report() {
+    let agent = "gemini-cli";
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, agent)
+        .unwrap();
+    let mut pane = PaneScreen::new(
+        TerminalSize::new(60, 37).unwrap(),
+        agent,
+        Arc::new(Sequence::new(1)),
+    );
+    let mut out = Vec::new();
+    let reports = reports_of(agent);
+    read(
+        &mut pane,
+        &reports,
+        GEMINI_TRUST.replace('\n', "\r\n").as_bytes(),
+        HostTime(1),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(1), Some(&rules)));
+    let state = applied(AgentState::launched(HostTime(0)), &out);
+    assert_eq!(state.activity(), Activity::NeedsInput);
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\x1b]7501;state=working:app=gemini-cli\x1b\\",
+        HostTime(2),
+        &mut out,
+    );
+    let state = applied(state, &out);
+    assert_eq!(state.osc_report(), Some(StatusState::Working));
+    assert_eq!(check(&state), Err(Refusal::NeedsInput));
+    assert_eq!(check_user_send(&state), Err(Refusal::NeedsInput));
+
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\r\nGemini CLI is restarting to apply the trust changes...\r\n",
+        HostTime(3),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(3), Some(&rules)));
+    let restarting = applied(state, &out);
+    assert_eq!(check_user_send(&restarting), Err(Refusal::Starting));
+    assert_eq!(check(&restarting), Err(Refusal::Starting));
+
+    out.clear();
+    read(
+        &mut pane,
+        &reports,
+        b"\x1b[2J\x1b[HThinking (esc to cancel, 3s)",
+        HostTime(4),
+        &mut out,
+    );
+    out.extend(pane.evaluate(tokio::time::Instant::now(), HostTime(4), Some(&rules)));
+    let running = applied(restarting, &out);
+    assert_eq!(check_user_send(&running), Ok(()));
+    assert_eq!(check(&running), Err(Refusal::Advisory));
+}
+
+#[tokio::test(start_paused = true)]
 async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
     for cols in [80, 60] {
         let typed = Typed::open(TerminalSize::new(cols, 24).unwrap()).await;
@@ -1180,7 +1581,7 @@ async fn a_cli_typed_by_hand_is_read_from_the_screen_it_already_shows() {
     assert_eq!(row.source, Some(Source::Screen));
     let rule = row.rule.unwrap();
     assert_eq!(rule.rule, "esc_cancel_working");
-    assert_eq!(rule.version, "2026.06.10.1");
+    assert_eq!(rule.version, "2027.01.01.1");
     assert_eq!(typed.started(), 1);
     typed.shows(GEMINI_ASKS).await;
     wait(200).await;
@@ -1237,7 +1638,7 @@ async fn the_screen_is_not_read_while_the_cli_reports_itself() {
     typed
         .output(b"\x1b]7501;app=gemini-cli:state=clear\x07")
         .await;
-    wait(500).await;
+    wait(1500).await;
     assert_eq!(typed.started(), 2);
     assert_eq!(typed.activity(), Some(Activity::NeedsInput));
     assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
@@ -1353,7 +1754,7 @@ async fn a_release_of_nothing_does_not_move_the_silence_deadline() {
         let typed = running("gemini-cli", GEMINI_WORKING).await;
         if released {
             typed.output(format!("{REPORT}{NAMED}").as_bytes()).await;
-            wait(500).await;
+            wait(1500).await;
         }
         assert_eq!(typed.activity(), Some(Activity::Working));
         assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
@@ -1892,4 +2293,191 @@ async fn the_seven_recordings_without_reports_follow_the_truth() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+enum Then {
+    Shows(String),
+    Resized(u16),
+    RulesOff,
+}
+
+/// How many other questions a Gemini pane tells of after its first, each step
+/// taken so many ms after the one before.
+fn other_questions(steps: Vec<(u64, Then)>) -> usize {
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, "gemini-cli")
+        .unwrap();
+    let size = |cols| TerminalSize::new(cols, 24).unwrap();
+    let mut pane = PaneScreen::new(size(80), "gemini-cli", Arc::new(Sequence::new(1)));
+    let mut now = tokio::time::Instant::now();
+    let mut told = Vec::new();
+    let end = (5000, Then::Shows(String::new()));
+    for (after, then) in steps.into_iter().chain([end]) {
+        let until = now + Duration::from_millis(after);
+        while let Some(due) = pane.due(now).filter(|due| *due <= until) {
+            now = now.max(due);
+            told.extend(pane.evaluate(now, HostTime(1), Some(&rules)));
+        }
+        now = until;
+        match then {
+            Then::Shows(screen) => pane.feed(screen.as_bytes(), HostTime(1), &mut told),
+            Then::Resized(cols) => pane.resize(size(cols)),
+            Then::RulesOff => {
+                told.extend(pane.evaluate(now, HostTime(1), None));
+                pane.rules_changed();
+            }
+        }
+    }
+    assert!(matches!(
+        told[0],
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(_, ScreenReport::NeedsInput(_)),
+            ..
+        }
+    ));
+    told.iter()
+        .filter(|signal| matches!(signal, PaneSignal::AnotherQuestion { .. }))
+        .count()
+}
+
+fn ask(command: &str) -> Then {
+    Then::Shows(format!(
+        "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+    ))
+}
+
+#[test]
+fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
+    use Then::{Resized, RulesOff, Shows};
+    let half = || Shows("\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into());
+    let cut = || Shows("\x1b[2J\x1b[H│ Allow execu…\r\n│ ● 1. Yes\r\n│   2. No".into());
+    let wrapped = |yes: &str, no: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ {yes} Yes, allow it now and for\r\n\
+             │   the rest of this session\r\n│ {no} No, cancel"
+        ))
+    };
+    let unnumbered = |command: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Do you want to proceed?\r\n│ Allow execution of: {command}\r\n\
+             │ ● Yes, allow once\r\n│   No"
+        ))
+    };
+    let cases = [
+        (
+            "a command that looks like an answer",
+            vec![(0, unnumbered("ping")), (900, unnumbered("date"))],
+            1,
+        ),
+        (
+            "replaced early",
+            vec![(0, ask("ping")), (150, ask("date"))],
+            1,
+        ),
+        (
+            "replaced late",
+            vec![(0, ask("ping")), (900, ask("date"))],
+            1,
+        ),
+        ("drawn in parts", vec![(0, half()), (150, ask("date"))], 0),
+        (
+            "replaced after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("date"))],
+            1,
+        ),
+        (
+            "the same after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("ping"))],
+            0,
+        ),
+        (
+            "cut shorter by a resize",
+            vec![(0, ask("ping")), (900, Resized(20)), (0, cut())],
+            0,
+        ),
+        (
+            "a selection that moves past a wrapped answer",
+            vec![(0, wrapped("●", " ")), (900, wrapped(" ", "●"))],
+            0,
+        ),
+        // The rules ask anew once they are back: that is the new request.
+        (
+            "replaced while the rules were off",
+            vec![(0, ask("ping")), (900, RulesOff), (0, ask("date"))],
+            0,
+        ),
+    ];
+    for (how, steps, others) in cases {
+        assert_eq!(other_questions(steps), others, "{how}");
+    }
+}
+
+#[test]
+fn a_changed_space_is_another_question_unless_a_row_ends_there() {
+    use Then::Resized;
+    let cases = [
+        (
+            "a space taken out after a resize",
+            vec![
+                (0, ask("printf 'a b'")),
+                (900, Resized(60)),
+                (0, ask("printf 'ab'")),
+            ],
+            1,
+        ),
+        (
+            "a space put in after a resize",
+            vec![
+                (0, ask("printf 'ab'")),
+                (900, Resized(60)),
+                (0, ask("printf 'a b'")),
+            ],
+            1,
+        ),
+        (
+            "a space taken out early",
+            vec![(0, ask("printf 'a b'")), (150, ask("printf 'ab'"))],
+            1,
+        ),
+        // A new width wraps between words, or inside a long one.
+        (
+            "wrapped at a space by a resize",
+            vec![
+                (0, ask("printf 'a b'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ b'")),
+            ],
+            0,
+        ),
+        (
+            "wrapped inside a word by a resize",
+            vec![
+                (0, ask("printf 'ab'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ b'")),
+            ],
+            0,
+        ),
+        (
+            "unwrapped by a resize",
+            vec![
+                (0, ask("printf 'a\r\n│ b c'")),
+                (900, Resized(120)),
+                (0, ask("printf 'ab c'")),
+            ],
+            0,
+        ),
+        (
+            "a space taken out beside a wrap",
+            vec![
+                (0, ask("printf 'a b c'")),
+                (900, Resized(40)),
+                (0, ask("printf 'a\r\n│ bc'")),
+            ],
+            1,
+        ),
+    ];
+    for (how, steps, others) in cases {
+        assert_eq!(other_questions(steps), others, "{how}");
+    }
 }

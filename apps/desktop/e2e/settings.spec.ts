@@ -335,6 +335,19 @@ test("the Terminal group checks This computer and chooses its default shell", as
   await expect(dialog.getByText("Chosen")).toBeVisible();
 });
 
+test("the tauminus command installs and removes from Agents & sessions", async ({ page }) => {
+  await page.goto("/");
+  await expect(frame(page).tabs.first()).toBeVisible();
+  await settings(page).open();
+  await settings(page).group("Agents & sessions");
+  const row = settings(page).dialog.getByRole("region", { name: "Command line" });
+  await expect(row.getByText("Not installed")).toBeVisible();
+  await row.getByRole("button", { name: "Install", exact: true }).click();
+  await expect(row.getByText("Installed", { exact: true })).toBeVisible();
+  await row.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(row.getByText("Not installed")).toBeVisible();
+});
+
 test("a font size chosen in Terminal settings resizes the open terminal and survives a reload", async ({
   page,
 }) => {

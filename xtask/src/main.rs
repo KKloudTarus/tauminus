@@ -356,21 +356,24 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "toml",
             "tracing",
             "url",
+            // yaml_serde decodes the text of `.tauminus/agents.yaml`, read elsewhere (#1187).
+            "yaml_serde",
             "zeroize",
         ],
     ),
     // The helper that keeps terminals running without the app, here and on a
-    // host (ADR 0045, ADR 0053): a binary of its own that depends on no adapter,
-    // the app crate or an async runtime. avt: the screen of a held session. nix:
-    // peer credentials, flock, umask, signals and the terminal through safe
-    // wrappers. rustix: socket messages and terminal control with owned
-    // descriptors. serde and serde_json: what a holder hands
-    // to its next build and what it lists. sha2: the digest of that build. On
-    // Windows only: windows-sys for the pseudo console, the job object, the
-    // stop event, the socket folder's access list and the pinned image,
-    // uds_windows for the holder's AF_UNIX socket, and getrandom for its
-    // secrets and names. embed-resource, a Windows build dependency, compiles
-    // the helper's version information (ADR 0033).
+    // host, and is the `tauminus` command (ADR 0045, ADR 0053, #1187): a binary
+    // of its own that depends on no adapter, the app crate or an async runtime.
+    // avt: the screen of a held session. nix: peer credentials, flock, umask,
+    // signals and the terminal through safe wrappers. rustix: socket messages
+    // and terminal control with owned descriptors. serde and serde_json: what a
+    // holder hands to its next build and what it lists, and the requests and
+    // replies of the command. sha2: the digest of that build. On Windows only:
+    // windows-sys for the pseudo console, the job object, the stop event, the
+    // socket folder's access list, the pinned image and the command's pipe,
+    // uds_windows for the holder's AF_UNIX socket, and getrandom for its secrets
+    // and names. embed-resource, a Windows build dependency, compiles the
+    // helper's version information (ADR 0033).
     (
         "tauminus-guard",
         &[

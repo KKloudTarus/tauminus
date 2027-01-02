@@ -14,6 +14,13 @@ and this project adheres to
   checkout after interrupted cleanup, or the private branch and commit if the
   checkout is gone
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
+- The `tauminus` command for agents. Install it on your `PATH` in **Settings →
+  Agents & sessions → Command line**; every terminal on this computer is told how
+  to reach Tauminus with it. Tauminus does not answer agent calls yet, so only
+  `tauminus guide` works. A `tauminus` file, or a link to anything else,
+  where Install would put its own is refused and never replaced, and Remove
+  leaves a link you made yourself
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Windows New tab offers installed user WSL distributions without starting
   them during discovery. Explicit WSL shells keep report-only agent tracking
   when reattached after an app restart.
@@ -54,8 +61,7 @@ and this project adheres to
 - An agent CLI typed into a local terminal on macOS now gets a row in the agent
   list, as on Windows and Linux, and it goes when the CLI ends. One that first
   asks for a sign-in or a setup has no row until it is past that, at most the
-  mark on its tab. Pi, Oh My Pi from npm and Hermes from Homebrew lose the mark
-  their tab had by name
+  mark on its tab. Pi and Oh My Pi from npm lose the mark their tab had by name
   ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052),
   [#1175](https://github.com/KKloudTarus/tauminus/issues/1175)).
 
@@ -108,9 +114,11 @@ and this project adheres to
   - Tauminus no longer finds, attaches to, creates or installs tmux or Herdr
     sessions. An SSH terminal or remote agent on a host without the guard helper
     now ends with its connection.
-  - Agents can no longer create worktrees or start workers. Task worktrees you
-    create stay. The guard helper no longer has the modes for this, nor for
-    supervised Codex and the status hook
+  - Agents can no longer create worktrees or start workers through these
+    integrations. On this computer the `tauminus` command will do that, once
+    Tauminus answers its calls. Task
+    worktrees you create stay. The guard helper no longer has the modes the
+    integrations used, nor those for supervised Codex and the status hook
     ([#1169](https://github.com/KKloudTarus/tauminus/issues/1169)).
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
@@ -121,6 +129,32 @@ and this project adheres to
     ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).
 
 ### Fixed
+
+- Opening the file filter of the Inspector no longer takes the keyboard back
+  from a file or folder chosen right after it.
+- A queued SSH question starts with empty fields instead of showing what was
+  typed into the previous question, also for the same endpoint.
+- What you typed into a password question stays in the field when you split its
+  pane. It is kept in memory only, until you answer or cancel the question
+  ([#1314](https://github.com/KKloudTarus/tauminus/issues/1314)).
+- A new split made while a password or host key question has the keyboard is
+  selected and gets the keyboard. The question stays in its own pane, and
+  selecting that pane gives it the keyboard again, so an answer typed there no
+  longer goes to another session
+  ([#1312](https://github.com/KKloudTarus/tauminus/issues/1312)).
+- Closing a dialog no longer takes the keyboard from a menu or another dialog
+  opened right after it.
+- On Windows, the app uses less memory while several terminals receive much
+  output ([#1028](https://github.com/KKloudTarus/tauminus/issues/1028)).
+- On Windows, a program that fails to start no longer puts its command line,
+  which can hold a password or a token, in the log and the error, and the most
+  detailed log names the environment a terminal starts with but no longer
+  holds its values
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
+- Homebrew inventory scans keep links to package helpers unconfirmed, even
+  beside a real agent command. Cursor CLI detection accepts only its launcher's
+  supported Node switches before the script, so inline evaluation, report
+  filenames and syntax checks do not create a Cursor badge or row.
 
 - A host session whose folder confirmation was lost during a restart stops
   retrying after repeated complete but inconclusive lists spanning a minute.

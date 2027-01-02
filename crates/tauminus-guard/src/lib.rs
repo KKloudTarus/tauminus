@@ -3,13 +3,19 @@
 
 //! `tauminus-guard`: the helper the desktop starts on this computer and
 //! installs on a host (ADR 0045). It keeps terminals running without the app
-//! (ADR 0053).
+//! (ADR 0053). Installed as `tauminus`, it is also the command agents call the
+//! app with.
 //!
+//! - `ls`, `start`, `wait`, `read`, `send`, `stop`, `guide` and `hook`: the
+//!   agent calls of a terminal (#1187, see `call`). Exit codes 0, 1, 64 and 69;
+//!   `hook` always exits 0 and prints nothing but the app's reply.
 //! - `hold` and the other `hold-*` modes: see [`hold`].
 //! - `version`: prints the helper version and the protocol number.
 //!
 //! No mode prints a caller's command, working directory or frame.
 
+#[cfg(any(unix, windows))]
+mod call;
 #[cfg(windows)]
 pub mod console_host;
 #[cfg(any(unix, windows))]
@@ -29,6 +35,7 @@ mod winsys;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use tauminus_domain::agent_helper::HELPER_PROTOCOL;
@@ -40,6 +47,9 @@ const USAGE: u8 = 64;
 enum Mode {
     #[cfg(any(unix, windows))]
     Hold(hold::Task),
+    /// A command of the agent calls.
+    #[cfg(any(unix, windows))]
+    Call(call::Command),
     Version,
 }
 
@@ -47,6 +57,10 @@ enum Mode {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     let mut args = args.into_iter();
     let mode = args.next()?;
+    #[cfg(any(unix, windows))]
+    if let Some(name) = mode.to_str().filter(|name| call::knows(name)) {
+        return Some(Mode::Call(call::parse(name, args)));
+    }
     #[cfg(any(unix, windows))]
     if hold::Task::knows(mode.to_str()?) {
         return hold::Task::parse(mode.to_str()?, args).map(Mode::Hold);
@@ -77,6 +91,15 @@ pub fn main_entry() -> ExitCode {
         );
     }));
     let Some(mode) = parse(std::env::args_os().skip(1)) else {
+        #[cfg(any(unix, windows))]
+        if std::env::args_os().next().is_some_and(|name| {
+            Path::new(&name)
+                .file_stem()
+                .is_some_and(|n| n == "tauminus")
+        }) {
+            say(io::stderr(), format_args!("{}", call::USAGE_ALL));
+            return ExitCode::from(USAGE);
+        }
         say(io::stderr(), format_args!("usage: tauminus-guard {MODES}"));
         return ExitCode::from(USAGE);
     };
@@ -87,6 +110,8 @@ fn run(mode: Mode) -> ExitCode {
     match mode {
         #[cfg(any(unix, windows))]
         Mode::Hold(task) => task.run(),
+        #[cfg(any(unix, windows))]
+        Mode::Call(command) => call::run(command),
         Mode::Version => {
             say(
                 io::stdout(),
@@ -162,6 +187,7 @@ mod tests {
             &["codex-supervised", "--codex", "/bin/codex"],
             &["status"],
             &["journal"],
+            &["run-parent", "c", "--", "/bin/true"],
             &["run-receiver"],
             &["worker", "codex"],
             &["worktree", "fix", "setup"],

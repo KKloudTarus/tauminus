@@ -74,6 +74,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use tauminus_app::ports::BoxFuture;
+use tauminus_app::state::{AgentLinkRecord, MAX_AGENT_LINKS, check_agent_session};
 use tauminus_app::state::{
     DeviceClass, InventoryCacheRecord, MAX_ID_BYTES, MAX_INVENTORY_BYTES, MAX_INVENTORY_HOSTS,
     MAX_LAYOUT_BYTES, MAX_NAME_BYTES, MAX_NAMED_TABS, MAX_PANE_TREE_BYTES, MAX_PATH_BYTES,
@@ -2047,6 +2048,80 @@ impl StateStore for SqliteStateStore {
                 "DELETE FROM seen_marks WHERE session_id = ?1",
                 &session_id,
             )
+        })
+    }
+
+    fn put_agent_link(&self, link: AgentLinkRecord) -> BoxFuture<'_, Result<(), StateError>> {
+        early!(link.check());
+        let bytes =
+            len(&link.session) + opt(link.parent.as_deref()) + opt(link.conversation.as_deref());
+        self.run_sized(bytes, move |conn| {
+            write(conn, |tx| {
+                if !exists(
+                    tx,
+                    "SELECT 1 FROM agent_links WHERE session = ?1",
+                    &link.session,
+                )? {
+                    room(tx, "agent_links", MAX_AGENT_LINKS, "agent links")?;
+                }
+                db(tx.execute(
+                    "INSERT INTO agent_links (session, parent, conversation) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session) DO UPDATE SET
+                        parent = excluded.parent, conversation = excluded.conversation",
+                    params![link.session, link.parent, link.conversation],
+                ))?;
+                Ok(())
+            })
+        })
+    }
+
+    fn agent_links(&self) -> BoxFuture<'_, Result<Vec<AgentLinkRecord>, StateError>> {
+        self.run(|conn| {
+            let sql = format!(
+                "SELECT session, parent, conversation, {} FROM agent_links
+                 ORDER BY session LIMIT {}",
+                over(&[
+                    ("session", MAX_ID_BYTES),
+                    ("parent", MAX_ID_BYTES),
+                    ("conversation", MAX_ID_BYTES)
+                ]),
+                MAX_AGENT_LINKS + 1
+            );
+            let mut statement = db(conn.prepare_cached(&sql))?;
+            let rows = db(statement.query_map([], |r| {
+                check_over(r, 3)?;
+                Ok(AgentLinkRecord {
+                    session: r.get(0)?,
+                    parent: r.get(1)?,
+                    conversation: r.get(2)?,
+                })
+            }))?;
+            capped(rows, MAX_AGENT_LINKS, "agent links")
+        })
+    }
+
+    fn move_agent_link(&self, from: String, to: String) -> BoxFuture<'_, Result<(), StateError>> {
+        early!(check_agent_session(&from));
+        early!(check_agent_session(&to));
+        self.run_sized(len(&from) + len(&to), move |conn| {
+            write(conn, |tx| {
+                db(tx.execute(
+                    "UPDATE OR REPLACE agent_links SET session = ?2 WHERE session = ?1",
+                    params![from, to],
+                ))?;
+                db(tx.execute(
+                    "UPDATE agent_links SET parent = ?2 WHERE parent = ?1",
+                    params![from, to],
+                ))?;
+                Ok(())
+            })
+        })
+    }
+
+    fn delete_agent_link(&self, session: String) -> BoxFuture<'_, Result<bool, StateError>> {
+        early!(check_lookup("key", &session));
+        self.run_sized(len(&session), move |conn| {
+            delete_by_key(conn, "DELETE FROM agent_links WHERE session = ?1", &session)
         })
     }
 

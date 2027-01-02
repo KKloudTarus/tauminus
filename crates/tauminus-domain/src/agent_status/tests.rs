@@ -922,6 +922,22 @@ fn a_prompt_the_screen_shows_stays_needs_input_whatever_the_stream_reports() {
 }
 
 #[test]
+fn clearing_a_visible_restart_invalidates_the_question_received_during_it() {
+    let state = AgentState::launched(HostTime(0))
+        .apply(screen(1, ScreenReport::Starting))
+        .apply(osc(1, StatusState::Blocked(Some(InputKind::Question))));
+    assert!(state.screen_starting());
+    for cleared in [state.screen_redrawn(), state.forget_screen()] {
+        assert!(!cleared.screen_starting());
+        assert_ne!(cleared.prompt_revision(), state.prompt_revision());
+        assert_eq!(
+            cleared.screen_redrawn().prompt_revision(),
+            cleared.prompt_revision()
+        );
+    }
+}
+
+#[test]
 fn the_override_ends_when_the_screen_stops_showing_the_prompt() {
     let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
     for leaves in [

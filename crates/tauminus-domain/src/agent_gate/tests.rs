@@ -363,3 +363,36 @@ fn across_two_clocks_no_time_opens_the_gate() {
     let answered = asked.apply(says(2, 101, StatusState::Working));
     assert_eq!(check_user_send(&answered), Ok(()));
 }
+
+/// The user's own CLI takes their snippets and broadcasts, but no automatic
+/// answer to its question, nor input while a question may be hidden.
+#[test]
+fn an_agent_typed_by_hand_refuses_a_question_and_an_unsure_status() {
+    let found = || AgentState::discovered(HostTime(0));
+    let osc = |seq, state| Evidence::Osc7501(stamp(seq), state);
+    let screen = |seq, report| Evidence::Screen(stamp(seq), report);
+    let asks = StatusState::Blocked(Some(InputKind::Permission));
+    for (seen, verdict) in [
+        (vec![], Err(Refusal::Unknown)),
+        (vec![osc(1, StatusState::Idle)], Ok(())),
+        (vec![osc(1, StatusState::Working)], Ok(())),
+        (vec![osc(1, asks)], Err(Refusal::NeedsInput)),
+        (vec![osc(1, asks), osc(2, StatusState::Working)], Ok(())),
+        (
+            vec![osc(1, StatusState::Idle), osc(2, StatusState::Clear)],
+            Err(Refusal::Unknown),
+        ),
+        (vec![screen(1, ScreenReport::Idle)], Ok(())),
+        (
+            vec![screen(1, ScreenReport::NeedsInput(None))],
+            Err(Refusal::NeedsInput),
+        ),
+    ] {
+        assert_eq!(check_observed(&after(found(), &seen)), verdict, "{seen:?}");
+    }
+    let idle = after(found(), &[osc(1, StatusState::Idle)]);
+    assert_eq!(
+        check_observed(&idle.mark_gap(Source::Osc7501)),
+        Err(Refusal::Stale)
+    );
+}

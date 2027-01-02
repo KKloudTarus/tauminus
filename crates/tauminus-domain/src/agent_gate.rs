@@ -12,17 +12,19 @@
 //!
 //! Refused, in this order, so the reason names the strongest one:
 //!
-//! 1. Needs input, also when only weak evidence suggests it and also when
+//! 1. A visible restart. Even a live question cannot be confirmed or answered
+//!    until the screen clears the restart.
+//! 2. Needs input, also when only weak evidence suggests it and also when
 //!    the status is stale: an unattended keystroke must never answer a
 //!    permission request. For an explicit send also while a hook or OSC 7501
 //!    holds a question the activity no longer shows: each moves the activity
 //!    over the other, and must not open the gate over the other's question
 //!    until something received after it answers
 //!    ([`AgentState::hook_waits`], [`AgentState::osc_waits`]; #1181).
-//! 2. A stale status: a lost link or a journal gap, so the status may be
+//! 3. A stale status: a lost link or a journal gap, so the status may be
 //!    cached.
-//! 3. Starting and Unknown: nothing reliable says what the agent does.
-//! 4. A status only screen rules gave: screen inference explains a status
+//! 4. Starting and Unknown: nothing reliable says what the agent does.
+//! 5. A status only screen rules gave: screen inference explains a status
 //!    but carries no authority to send input (ADR 0038).
 //!
 //! O(1).
@@ -110,6 +112,7 @@ impl Refusal {
 /// The [`Refusal`] the module's order gives first.
 pub const fn check(state: &AgentState) -> Result<(), Refusal> {
     match state.activity() {
+        _ if state.screen_starting() => return Err(Refusal::Starting),
         Activity::NeedsInput => return Err(Refusal::NeedsInput),
         _ if state.is_stale() => return Err(Refusal::Stale),
         Activity::Starting => return Err(Refusal::Starting),
@@ -125,15 +128,31 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
     }
 }
 
+/// Checks automatic input into an agent the user typed by hand, which
+/// Tauminus only watches. The order is [`check`]'s and a held question
+/// refuses as in [`check_user_send`], but a known Working or Idle lets the
+/// input through: the pane is the user's own shell, and a snippet or a
+/// broadcast goes where they sent it.
+///
+/// # Errors
+/// The first applicable refusal: a question, or a status that may hide one.
+pub const fn check_observed(state: &AgentState) -> Result<(), Refusal> {
+    match check(state) {
+        Err(Refusal::Starting) => Err(Refusal::Starting),
+        _ if state.hook_waits() || state.osc_waits() => Err(Refusal::NeedsInput),
+        Err(Refusal::Advisory | Refusal::Inferred) => Ok(()),
+        verdict => verdict,
+    }
+}
+
 /// Checks an explicit user send into an identified agent.
 ///
 /// # Errors
 /// The first applicable refusal in the same order as the automatic gate.
 pub const fn check_user_send(state: &AgentState) -> Result<(), Refusal> {
-    if state.hook_waits() || state.osc_waits() {
-        return Err(Refusal::NeedsInput);
-    }
     match check(state) {
+        Err(Refusal::Starting) => Err(Refusal::Starting),
+        _ if state.hook_waits() || state.osc_waits() => Err(Refusal::NeedsInput),
         Err(Refusal::Advisory) => Ok(()),
         verdict => verdict,
     }

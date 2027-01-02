@@ -20,6 +20,7 @@ import { serverText } from "./server-text.ts";
 const ACTIONS = "flex flex-col-reverse gap-2 @xs:flex-row @xs:flex-wrap @xs:justify-end";
 
 interface PromptDialogProps {
+  /** Keep this object while the question is pending; a new object starts a new question. */
   prompt: PromptKind;
   onAnswer: (answer: AnswerSpec) => void;
 }
@@ -31,7 +32,17 @@ const CANCEL: AnswerSpec = { kind: "cancel" };
  * other panes stay usable while one connect waits. Escape cancels. Focus goes
  * back to where it was once the question closes.
  */
-export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
+export function PromptDialog({ prompt, onAnswer: answer }: PromptDialogProps) {
+  // A queued question may replace another without closing the dialog. Its body starts fresh;
+  // drawing the same pending question again after a split restores its own cached draft.
+  const [question, setQuestion] = useState({ prompt, generation: 0 });
+  if (question.prompt !== prompt) {
+    setQuestion({ prompt, generation: question.generation + 1 });
+  }
+  const onAnswer = (given: AnswerSpec) => {
+    drafts.delete(prompt);
+    answer(given);
+  };
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   return (
@@ -50,17 +61,33 @@ export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
         className="rounded-xl border border-line-strong bg-surface-3 text-sm text-foreground shadow-elev-3 static m-0 max-h-full w-[min(520px,100%)] overflow-y-auto p-3 @xs:p-4"
       >
         <ReturnFocus panel={dialog} />
-        <PromptBody prompt={prompt} titleId={titleId} onAnswer={onAnswer} />
+        <PromptBody
+          key={question.generation}
+          prompt={prompt}
+          titleId={titleId}
+          onAnswer={onAnswer}
+        />
       </dialog>
     </div>
   );
 }
 
-/** Moves focus to `ref` once, when the prompt appears. */
-function useInitialFocus(ref: RefObject<HTMLElement | null>) {
+/** The questions that took the keyboard when they appeared. */
+const asked = new WeakSet<PromptKind>();
+
+/**
+ * Moves focus to `ref` when the prompt appears. A split draws its pane anew: then the prompt takes
+ * the keyboard again only while its pane is still the selected one, so it does not undo a choice
+ * of another pane.
+ */
+function useInitialFocus(ref: RefObject<HTMLElement | null>, prompt: PromptKind) {
   useEffect(() => {
+    const again = asked.has(prompt);
+    asked.add(prompt);
+    const pane = ref.current?.closest<HTMLElement>("[data-pane-id]");
+    if (again && pane?.dataset["focused"] === "false") return;
     ref.current?.focus();
-  }, [ref]);
+  }, [ref, prompt]);
 }
 
 function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId: string }) {
@@ -70,7 +97,7 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
     case "password":
       return (
         <SecretsForm
-          key={`password-${prompt.endpoint}`}
+          prompt={prompt}
           title={`Password for ${prompt.endpoint}`}
           titleId={titleId}
           fields={[{ text: "Password", echo: false }]}
@@ -81,7 +108,7 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
     case "passphrase":
       return (
         <SecretsForm
-          key={`passphrase-${prompt.keyPath}`}
+          prompt={prompt}
           title="Passphrase for key"
           titleId={titleId}
           detail={<code className="break-all">{prompt.keyPath}</code>}
@@ -93,7 +120,7 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
     case "securityKeyPin":
       return (
         <SecretsForm
-          key={`security-key-pin-${prompt.keyPath}`}
+          prompt={prompt}
           title="PIN for the security key"
           titleId={titleId}
           detail={<code className="break-all">{prompt.keyPath}</code>}
@@ -109,6 +136,7 @@ function PromptBody({ prompt, titleId, onAnswer }: PromptDialogProps & { titleId
       const instructions = serverText(prompt.instructions);
       return (
         <SecretsForm
+          prompt={prompt}
           title={name || `Sign in to ${prompt.endpoint}`}
           titleId={titleId}
           detail={
@@ -144,12 +172,12 @@ function TouchPrompt({
   titleId,
   onCancel,
 }: {
-  prompt: { keyPath: string };
+  prompt: Extract<PromptKind, { kind: "securityKeyTouch" }>;
   titleId: string;
   onCancel: () => void;
 }) {
   const cancel = useRef<HTMLButtonElement>(null);
-  useInitialFocus(cancel);
+  useInitialFocus(cancel, prompt);
   return (
     <div data-testid="security-key-touch">
       <h2 id={titleId} className="text-sm font-semibold">
@@ -160,7 +188,13 @@ function TouchPrompt({
         <code className="break-all">{prompt.keyPath}</code>.
       </p>
       <div className={`mt-4 ${ACTIONS}`}>
-        <button ref={cancel} type="button" className="tm-btn" onClick={onCancel}>
+        <button
+          ref={cancel}
+          data-prompt-focus=""
+          type="button"
+          className="tm-btn"
+          onClick={onCancel}
+        >
           Cancel
         </button>
       </div>
@@ -180,7 +214,7 @@ function HostKeyPrompt({
   const host = prompt.port === 22 ? prompt.host : `[${prompt.host}]:${prompt.port}`;
   // Cancel takes focus, so a stray Enter never trusts a key.
   const cancelRef = useRef<HTMLButtonElement>(null);
-  useInitialFocus(cancelRef);
+  useInitialFocus(cancelRef, prompt);
   return (
     <>
       <h2 id={titleId} className="mb-2 font-semibold">
@@ -233,7 +267,14 @@ interface Field {
   echo: boolean;
 }
 
+/**
+ * What is typed into a question that waits, for a pane that is drawn anew. Only in memory: it goes
+ * when the question is answered or cancelled, and with the question itself.
+ */
+const drafts = new WeakMap<PromptKind, string[]>();
+
 function SecretsForm({
+  prompt,
   title,
   titleId,
   detail,
@@ -241,6 +282,7 @@ function SecretsForm({
   onAnswer,
   onCancel,
 }: {
+  prompt: PromptKind;
   title: string;
   titleId: string;
   detail?: ReactNode;
@@ -248,10 +290,10 @@ function SecretsForm({
   onAnswer: (values: string[]) => void;
   onCancel: () => void;
 }) {
-  const [values, setValues] = useState(() => fields.map(() => ""));
+  const [values, setValues] = useState(() => drafts.get(prompt) ?? fields.map(() => ""));
   const baseId = useId();
   const firstRef = useRef<HTMLInputElement>(null);
-  useInitialFocus(firstRef);
+  useInitialFocus(firstRef, prompt);
   const form = useRef<HTMLFormElement>(null);
   // What was typed goes with the question, also from a field that something still holds: the
   // Inspector remembers where the keyboard was, and React the text field that had it.
@@ -283,6 +325,7 @@ function SecretsForm({
           <span className="mb-1 block whitespace-pre-wrap opacity-80">{field.text}</span>
           <input
             ref={index === 0 ? firstRef : undefined}
+            data-prompt-focus={index === 0 ? "" : undefined}
             type={field.echo ? "text" : "password"}
             autoComplete="off"
             spellCheck={false}
@@ -290,6 +333,7 @@ function SecretsForm({
             onChange={(event) => {
               const next = [...values];
               next[index] = event.target.value;
+              drafts.set(prompt, next);
               setValues(next);
             }}
             className="tm-input"
@@ -322,6 +366,7 @@ function Button({
   return (
     <button
       ref={buttonRef}
+      data-prompt-focus={buttonRef ? "" : undefined}
       type={type}
       onClick={onClick}
       className={primary ? "tm-btn tm-btn-primary" : "tm-btn"}

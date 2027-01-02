@@ -8,8 +8,10 @@ mod agent_tokens;
 mod agents;
 #[cfg(feature = "bench-terminal-trace")]
 mod bench_echo;
+mod call_setup;
 mod clipboard;
 mod cloud;
+mod command_line;
 mod command_outputs;
 mod commands;
 mod config_import;
@@ -114,6 +116,9 @@ macro_rules! registered_commands {
             held::kept_releases,
             held::kept_renew,
             held::terminal_looks,
+            command_line::command_line_status,
+            command_line::command_line_install,
+            command_line::command_line_remove,
             commands::session_take_control,
             commands::session_acknowledge,
             commands::session_close,
@@ -1003,6 +1008,7 @@ fn manage_agents<R: tauri::Runtime>(
         observed_agents::OBSERVER_MODE,
         agents::now,
     ));
+    agent_sessions.guard_observed(Arc::clone(&hub));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
         let probe = tauminus_pty::local_probe();
         #[cfg(test)]

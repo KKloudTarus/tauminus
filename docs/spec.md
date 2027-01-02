@@ -147,7 +147,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 
 | Status | Meaning | Never inferred from |
 |---|---|---|
-| Starting | Launch requested, readiness not confirmed. | |
+| Starting | The agent is launching or restarting and has not confirmed readiness. | |
 | Working | The agent confirmed it is processing. | A process that is merely alive. |
 | Needs input | The agent waits for the user, with its kind (*permission*, *question* or *sign-in*) when the source gives one. | A screen that does not clearly match an interaction request. |
 | Idle | The session is alive and waits for a new task. | Silent output, but for a CLI typed by hand (2.3). |
@@ -201,7 +201,10 @@ Sources, which hold the status as the rules after them say:
   precedence ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - A report older than one already applied from the same source is ignored.
 - Screen rules may set the activity, never a Completed or Failed result: a turn
-  they see end is Unconfirmed. They report Idle only once the same rule has
+  they see end is Unconfirmed. A visible restart can set Starting without
+  starting or ending a turn. While the screen reports a restart, Tauminus
+  refuses both automatic and manual sends even if the CLI reports Working.
+  Screen rules report Idle only once the same rule has
   matched for 0.3 s. OSC 9, OSC 777 and BEL count only as weak evidence of
   Needs input.
 - A CLI typed into a local terminal is read while it runs interactively and
@@ -220,8 +223,9 @@ Sources, which hold the status as the rules after them say:
   SSH, never over Telnet, serial or Mosh. A `clear` makes the status Unknown,
   and the row goes 3 s later unless a report follows, or at the next prompt
   with shell integration. Any program that prints a valid report can make such
-  a row and one notification for each cooldown; a report opens no gate, sends
-  nothing and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
+  a row and one notification for each cooldown, and hold back or let through
+  automatic input in that pane; it sends nothing and starts nothing
+  ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
@@ -792,7 +796,12 @@ rebound.
 - No automatic input (snippet, broadcast, a prompt from another device, a
   startup command) goes into an agent in **Needs input** without a separate
   confirmation for that session, so a permission request is never answered by
-  accident ([ADR 0038](adr/0038-agents-on-guarded-hosts.md)).
+  accident ([ADR 0038](adr/0038-agents-on-guarded-hosts.md)). It counts once,
+  and only while the terminal still shows what was confirmed. Check the
+  complete display again before sending the first byte. Moving the selection
+  in a recognized answer list keeps the confirmation. A changed command,
+  including literal spaces or lines that resemble controls, requires a new
+  one. Send nothing while the display is incomplete.
 - Check the target and its current status at the point of sending. Skip an
   agent whose status is Unknown or cached and report the reason.
 
@@ -1226,7 +1235,13 @@ What a session survives (the expected defaults):
   sign-in prompt, input including interrupts stays local. A destination at
   such a prompt is skipped, and the app reports the skipped input.
 - Snippets and broadcast skip agent sessions in **Needs input** and report the
-  skipped sessions, unless the user confirms that session separately.
+  skipped sessions, unless the user confirms that session separately. An agent
+  typed by hand has no such confirmation: answer it in its pane.
+- A broadcast target that refuses one key gets nothing more of that line. One
+  that already holds a part of it stays out until Ctrl+C, or Enter in its pane.
+  What is typed in that pane until then stays there, but for Ctrl+C. Panes that
+  still hold the line it missed get none of its next lines until theirs ends.
+  Enter ends a line: the later lines of a here-document are lines of their own.
 
 ## 16 History, logs, recording
 
@@ -1263,6 +1278,8 @@ Triggers cannot request YOLO or inherit local launch grants.
   Unconfirmed is a Done; an Interrupted one is a Failed, with its setting.
   There is one notification for each request and each result. A click focuses
   its pane, and does nothing when the run ended or another one holds the pane.
+  On Windows a click counts only while the notification is on the screen, not
+  from the notification centre. Only macOS starts the app from an old one.
 - **Against noise:**
   - Wait a short time (about 1.5 s) before reporting that an agent is Done,
     so an agent that flips between done and working raises nothing.
@@ -1401,7 +1418,7 @@ The device-local Agent CLIs selection is excluded from sync and import.
 | Workspace & navigation | Restore last workspace or open a new local terminal at launch, layout and reset, tree state, rail, Agents, Close and Minimize behaviour. |
 | Terminal | Monospace font, size, regular and bold weights, line height, character spacing, ligatures, colour scheme, cursor, scroll speed, scrollback, copy and paste, bell, shell integration, default shell per host, clipboard access. |
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
-| Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27). |
+| Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27), and installing the `tauminus` command on this computer's `PATH`. |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
 | Notifications | Needs input, done, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
 | Keyboard shortcuts | Search commands, view and edit, conflict detection naming the clashing command, reset; keys for the app told apart from keys passed to the terminal. |

@@ -8,6 +8,7 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tauminus_domain::agent_call_wire::valid_task_name as task_name;
 use tauminus_domain::git_status::{DiffScope, FileDiff};
 use tauminus_domain::{HostPath, HostRef, Project, ProjectId};
 use thiserror::Error;
@@ -414,18 +415,6 @@ pub enum TaskWorktreeError {
         #[source]
         source: ExecError,
     },
-}
-
-/// Task names are single Git branch and directory components.
-fn task_name(name: &str) -> bool {
-    name.len() <= 64
-        && name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn location(root: &HostPath, name: &str) -> Option<HostPath> {

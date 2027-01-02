@@ -11,6 +11,7 @@ use std::time::Duration;
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta, TerminalSize};
 use tokio::sync::mpsc;
 
+use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::agent_status::{
     Activity, Evidence, HostTime, ScreenReport, Source, Stamp, TurnResult,
 };
@@ -1383,6 +1384,7 @@ fn pump(pane: &PaneFeed) {
     if let Some((number, make)) = pane.screen().take_wanted() {
         let from = ScreenCheckpoint {
             size: TerminalSize::default(),
+            restored_text: None,
             contents: Vec::new(),
             title: String::new(),
             progress: String::new(),
@@ -1460,9 +1462,29 @@ async fn a_run_that_reports_itself_is_not_read() {
         (Activity::Working, Some(Source::Osc7501), None)
     );
     pane.output(b"\x1b]7501;state=clear\x07");
-    wait(10).await;
+    wait(1100).await;
     pump(&pane);
     assert_eq!(readers.made(), 2);
+}
+
+/// Claude Code's `/exit`: its own lines go, and the trust question answered
+/// before them is the last thing on the screen until the exit is heard.
+#[tokio::test(start_paused = true)]
+async fn a_screen_is_not_read_while_the_program_that_said_clear_exits() {
+    let (world, readers, pane) = read_world().await;
+    pane.output(b"\x1b]7501;state=idle:app=claude-code\x07");
+    wait(10).await;
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(900).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 1);
+    assert_eq!(row(&world).activity, Activity::Unknown);
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    world.probe.exit(identity(CLAUDE));
+    wait(3000).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 1);
+    assert_eq!(world.shown(1), None);
 }
 
 /// The two reports reach the task in one turn or in two: the prompt still on
@@ -1482,6 +1504,7 @@ async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
             pane.output(chunk.as_bytes());
             wait(10).await;
         }
+        wait(1100).await;
         pump(&pane);
         assert_eq!((readers.made(), readers.ended(0)), (2, 1), "{chunks:?}");
         readers.says(1, 2, prompt).await;
@@ -1517,10 +1540,35 @@ async fn a_reader_that_lost_output_is_replaced_after_a_wait() {
     readers.loses_output(0).await;
     wait(900).await;
     pump(&pane);
-    assert_eq!((readers.made(), readers.ended(0)), (1, 0));
+    assert_eq!((readers.made(), readers.ended(0)), (1, 1));
     wait(200).await;
     pump(&pane);
     assert_eq!((readers.made(), readers.ended(0)), (2, 1));
+}
+
+/// The lost output may hold a question, so the status from before it lets no
+/// automatic input through until the screen is read again.
+#[tokio::test(start_paused = true)]
+async fn a_screen_that_lost_output_takes_no_automatic_input_until_read_again() {
+    let (world, readers, pane) = read_world().await;
+    let gate = || world.hub.gate_input(SessionId::new(1));
+    assert_eq!(gate(), Err(Refusal::Unknown));
+    readers.says(0, 1, ScreenReport::Working).await;
+    assert_eq!(gate(), Ok(()));
+    readers.loses_output(0).await;
+    wait(10).await;
+    assert_eq!(gate(), Err(Refusal::Stale));
+    wait(1100).await;
+    pump(&pane);
+    assert_eq!(gate(), Err(Refusal::Stale));
+    readers.says(1, 2, ScreenReport::Working).await;
+    assert_eq!(gate(), Ok(()));
+    // A program that reports itself needs its screen no more.
+    readers.loses_output(1).await;
+    wait(10).await;
+    pane.output(b"\x1b]7501;state=idle:app=claude-code\x07");
+    wait(10).await;
+    assert_eq!(gate(), Ok(()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1810,6 +1858,84 @@ fn two_prompt_returns_keep_each_commands_reports_with_its_own_run() {
             [(first.id, Activity::Working), (removed[1], Activity::Idle)]
         );
     }
+}
+
+#[test]
+fn three_prompt_returns_keep_the_middle_commands_result() {
+    use crate::observer::{ChangeKind, StreamItem};
+
+    for drain_between in [false, true] {
+        let mut steps = Steps::new(8);
+        let pane = steps
+            .feed
+            .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+            .unwrap();
+        let mut changes = steps.hub.subscribe();
+        for state in ["working", "done", "idle"] {
+            says(&pane, &format!("state={state}:app=codex"));
+            pane.output(b"\x1b]133;D\x07");
+            if drain_between {
+                steps.driver.catch_up(None);
+            }
+        }
+        steps.driver.catch_up(None);
+        let mut rows = Vec::new();
+        while let Some(StreamItem::Change(change)) = changes.try_next() {
+            if let ChangeKind::Upsert(row) = change.kind {
+                rows.push((row.id.get(), row.status.activity, row.status.result));
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                (1, Activity::Working, None),
+                (2, Activity::Idle, Some(TurnResult::Completed)),
+                (3, Activity::Idle, None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_full_list_of_ended_commands_marks_the_gap_before_the_latest() {
+    use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
+
+    use crate::observer::feed::Observed;
+
+    let mut steps = Steps::new(8);
+    let pane = steps
+        .feed
+        .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    let mut changes = steps.hub.subscribe();
+    for command in 0..=MAX_CHANGES {
+        let state = if command == MAX_CHANGES - 1 {
+            "done"
+        } else {
+            "working"
+        };
+        says(&pane, &format!("state={state}:app=codex"));
+        pane.output(b"\x1b]133;D\x07");
+    }
+    let items = steps.driver.waiting(None);
+    let mut commands = Vec::new();
+    for item in items {
+        if let Observed::Cleared {
+            command, changes, ..
+        } = &item
+        {
+            commands.push((*command, matches!(changes.first(), Some(StatusChange::Gap))));
+        }
+        steps.driver.observed(item);
+    }
+    steps.driver.finish_drain();
+    assert_eq!(commands.len(), MAX_CHANGES);
+    assert_eq!(commands[0], (0, false));
+    assert_eq!(commands[MAX_CHANGES - 1], (MAX_CHANGES as u64, true));
+    assert_eq!(
+        results(&mut changes),
+        vec![(Activity::Working, None); MAX_CHANGES]
+    );
 }
 
 /// The queue was full at the return to the prompt: the return and the notice
@@ -2121,6 +2247,32 @@ async fn only_the_first_question_on_a_kept_gemini_screen_is_restored() {
     readers.says(0, 3, asks).await;
     let new = world.row(1).unwrap();
     assert_eq!((new.request, new.restored), (2, Some((1, 0))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_submitted_line_makes_the_same_question_new_before_the_first_screen_read() {
+    use tauminus_domain::agent_status::InputKind;
+
+    for lines in [0, 1] {
+        let readers = Arc::new(Readers::default());
+        let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+        let pane = world.attach(1);
+        world.probe.set(root(1), agent("gemini-cli", 30));
+        let question = "Allow this command?";
+        pane.status().await_restore(true);
+        holder_paints(&pane, format!("{MODES}{question}").as_bytes());
+        pane.status().set_restored_text(1);
+        wait(3000).await;
+        pane.accepted_input(lines, false);
+        pane.status().live_output();
+        pane.output(question.as_bytes());
+        pump(&pane);
+        let asks = ScreenReport::NeedsInput(Some(InputKind::Permission));
+        readers.says(0, 1, asks).await;
+        let row = world.row(1).unwrap();
+        assert_eq!(row.request, 1);
+        assert_eq!(row.restored, (lines == 0).then_some((1, 0)));
+    }
 }
 
 /// The app starts again while an agent runs in a shell its holder kept.

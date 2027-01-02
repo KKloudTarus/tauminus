@@ -105,6 +105,7 @@ path = [
   "crates/tauminus-agents/tests/fixtures/**",
   "fuzz/Cargo.lock",
   "fuzz/corpus/**",
+  "ci/fixtures/terminal/*.jsonl",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tauminus contributors"
@@ -230,7 +231,8 @@ SPDX-FileCopyrightText = ["2023 Catppuccin", "2023 thang-nm"]
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = ["crates/tauminus-guard/tests/fixtures/*.state"]
+# The guide is printed as it is, so it has no header.
+path = ["crates/tauminus-guard/src/guide.txt", "crates/tauminus-guard/tests/fixtures/*.state"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tauminus contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"

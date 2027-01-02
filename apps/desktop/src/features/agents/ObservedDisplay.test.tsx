@@ -814,6 +814,29 @@ it("shows Idle while seen is pending and restores Done if the mark fails", async
   expect(seen).toHaveBeenCalledTimes(1);
 });
 
+it("keeps a watched run Idle when the previous result's seen call fails", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [front] = await sessions(shell, 1);
+  let fail!: (error: Error) => void;
+  const pending = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  const seen = vi.spyOn(source, "seen").mockReturnValueOnce(pending);
+  const done = { sessionId: front!, activity: "idle", result: "completed", unseen: true } as const;
+  source.put(observed({ ...done, resultSerial: "1" }));
+  await expect.element(observedRows()).toHaveAccessibleName(/Idle$/);
+  source.put(observed({ ...done, resultSerial: "2", revision: 2 }));
+  expect(shell.observedRuns.getSnapshot().runs[0]?.row.unseen).toBe(false);
+  await expect.element(observedRows()).toHaveAccessibleName(/Idle$/);
+  expect(agents().getByRole("heading", { name: "Done (1)" }).elements()).toHaveLength(0);
+  expect(seen.mock.calls).toEqual([[`o${front}`, "1"]]);
+  fail(new Error("offline"));
+  await vi.waitFor(() => expect(seen).toHaveBeenCalledTimes(2));
+  expect(seen.mock.calls[1]).toEqual([`o${front}`, "2"]);
+  await expect.element(observedRows()).toHaveAccessibleName(/Idle$/);
+});
+
 it("marks a found run's result seen once its pane is on show, and not before", async () => {
   const shell = await boot();
   shell.workspace.newTab(HOME_TERMINAL);

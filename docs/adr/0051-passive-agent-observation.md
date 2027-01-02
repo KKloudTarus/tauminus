@@ -427,9 +427,10 @@ counts for the agent that is read next.
 Panes share one bounded queue for their evidence, and the terminal never waits
 for it. A picture, and whatever finds no room, waits beside the queue and wakes
 the observer: for each pane the latest resync, one notice that its records
-changed, and the changes that returns to the prompt cleared from them, of the
-first command to end, which a listed run is in, and of the latest. So nothing
-depends on the pane having more to say. The observer takes all that has come
+changed, and the changes that returns to the prompt cleared from them, for up to
+eight ended commands in order. When more end, the first seven stay, and the
+latest takes the last place with a gap before its changes. So nothing depends
+on the pane having more to say. The observer takes all that has come
 before a read decides on a run. A resync stands for all older evidence of
 its pane, also for what is still queued. It says when the shell last came back
 to its prompt, so an agent that was stopped there turns stale behind the next
@@ -508,8 +509,9 @@ or Mosh.
 
 **Known limit.** Without a readable process, any program that prints a valid
 report can create a row, such as a file printed with `cat`. It can add a wrong
-row and one notice for each cooldown. It opens no gate, sends nothing and
-starts nothing. The wrong row goes at the next prompt when shell integration
+row and one notice for each cooldown, and hold back or let through automatic
+input in that pane (ADR 0038). It sends nothing and starts nothing, and it opens
+no gate of an agent Tauminus started. The wrong row goes at the next prompt when shell integration
 is on, otherwise when the pane closes.
 
 ### Evidence slots
@@ -657,7 +659,28 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
 A program in a Homebrew keg or cask is its product when the catalog names
 that formula or cask, the prefix is one Homebrew uses and the file is the
 product's command (`agent_inventory::homebrew_program`): the inventory's
-rule, read for a running program on macOS and Linux alike.
+rule, read for a running program on macOS and Linux alike. It holds for a
+script of that name that Python runs too, as the `aider` and `hermes-agent`
+formulas have in their kegs. The command of the `cursor-cli` cask is a shell
+script that execs the Node beside it, so Cursor CLI is told by that Node and the
+script it runs, each at its own path in the cask
+(`agent_inventory::homebrew_file`). Before the script operand, only the
+launcher's valueless `--disable-sigusr1` and `--use-system-ca` switches are
+accepted. Evaluation, report options and `--check` are rejected by this
+recognition rule, even with the cask's own Node. This restriction is local
+to the Homebrew launcher.
+
+The inventory checks each Homebrew target against the product's commands or
+catalog entry points before confirming it or grouping it by package. A link
+to `litellm`, `hermes-acp` or the cask's Node stays unconfirmed, including
+beside a real command. Cursor's `agent` and `cursor-agent` links to the same
+launcher remain one install. A version folder must be a nonempty component
+other than `.` or `..`.
+
+Hermes's formula used separate numbering through `0.22.4_1`, measured on
+2026-12-28. Homebrew switched to upstream `1.1.2` with `version_scheme 1` on
+2026-12-29. Inventory still leaves the product version unknown for this
+formula so old `0.22.4` kegs are not reported as Hermes product versions.
 
 Installed another way than with Homebrew, the same products are found on macOS as
 on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
@@ -670,9 +693,8 @@ release's `index.js` on the Node beside it, and Linux does not tell the program
 of its process.
 
 Not found on macOS: Pi, which retitles itself, and Oh My Pi's npm package, which
-runs under Bun, both as on Linux; and three from Homebrew, which run a script in
-their keg or cask with an interpreter: the `cursor-cli` cask and the `aider` and
-`hermes-agent` formulas. None of the three was measured.
+runs under Bun, both as on Linux. The `aider` and `hermes-agent` formulas and the
+`cursor-cli` cask were measured on macOS alone, not with Homebrew on Linux.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with
@@ -703,6 +725,10 @@ The screen rules of ADR 0037 read the screen of a bound run, so that a CLI
 with no status reports shows a status. Only a confirmed interactive run is
 read: a badge, and so every one-shot command, is not.
 
+When Gemini CLI asks about folder trust, its selected choice identifies a
+permission request. Its restart message then sets Starting. Neither step
+starts a turn, so reaching the first prompt produces no Done notice.
+
 The producer asks the session for a reader when a run is bound. The session's
 pump makes it between two batches of output, from a checkpoint of its screen
 model (size, what draws the screen, and the title and progress the running
@@ -727,7 +753,10 @@ marks, submitting a line starts that record, even if the reader starts before
 the command prints anything. The terminal view keeps its last title.
 
 There is no reader while the run's records hold an OSC 7501 report, and what
-the screen said before goes with the first report. A `clear` with no report to
+the screen said before goes with the first report. For 1 s after a `clear`
+(`CLEAR_READ_MS`) there is none either: Claude Code sends one on its way out and
+takes its own screen away, so a question answered before it would show as open
+until its exit is heard. A `clear` with no report to
 release changes nothing, the reader included. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,
 IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.

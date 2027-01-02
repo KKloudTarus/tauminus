@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use tauminus_domain::agent_call_wire::{ENDPOINT_VARIABLE, HELPER_VARIABLE, SESSION_VARIABLE};
 use tauminus_domain::{LocalShell, SessionId, SessionMeta, TerminalSize};
 
 use crate::agents::AgentSessions;
@@ -17,12 +19,31 @@ use crate::session::{SessionEnd, SessionError, SessionManager};
 #[error("{0} is not a shell found on this computer")]
 pub struct UnknownShell(pub String);
 
+/// What a local terminal is told so that `tauminus` works in it (#1187).
+pub struct CallSetup {
+    /// Where the app listens, when it can.
+    pub endpoint: Option<String>,
+    /// The verified helper, when this build has one. Blocks.
+    pub helper: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Where a terminal starts that no folder is asked for.
+    pub home: Option<String>,
+}
+
+impl std::fmt::Debug for CallSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallSetup").finish_non_exhaustive()
+    }
+}
+
 /// Opens local shell sessions.
 #[derive(Clone)]
 pub struct LocalShells {
     launcher: Arc<dyn PtyLauncher>,
     sessions: Arc<SessionManager>,
     finder: Option<Arc<dyn ShellFinder>>,
+    calls: Option<Arc<CallSetup>>,
+    /// The folder each terminal of this run was started in.
+    folders: Arc<Mutex<HashMap<SessionId, String>>>,
 }
 
 impl std::fmt::Debug for LocalShells {
@@ -37,6 +58,50 @@ impl LocalShells {
             launcher,
             sessions,
             finder: None,
+            calls: None,
+            folders: Arc::default(),
+        }
+    }
+
+    /// Tells every terminal it starts what `tauminus` needs.
+    #[must_use]
+    pub fn with_calls(mut self, calls: CallSetup) -> Self {
+        self.calls = Some(Arc::new(calls));
+        self
+    }
+
+    /// The folder session `id` was started in, if this run of the app started
+    /// it. Calls read their limits there, wherever the program went since.
+    pub fn launch_folder(&self, id: SessionId) -> Option<String> {
+        let folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        folders.get(&id).cloned()
+    }
+
+    /// `shell` with the variables that name session `id` and the app.
+    fn told(&self, id: SessionId, shell: &LocalShell) -> LocalShell {
+        let mut shell = shell.clone();
+        let Some(calls) = &self.calls else {
+            return shell;
+        };
+        let mut tell = |name: &str, value: String| shell.env.push((name.to_owned(), value));
+        tell(SESSION_VARIABLE, id.hex());
+        if let Some(endpoint) = &calls.endpoint {
+            tell(ENDPOINT_VARIABLE, endpoint.clone());
+        }
+        if let Some(helper) = (calls.helper)() {
+            tell(HELPER_VARIABLE, helper);
+        }
+        shell
+    }
+
+    fn remember(&self, id: SessionId, shell: &LocalShell) {
+        let folder = match &shell.cwd {
+            Some(cwd) => cwd.to_str().map(str::to_owned),
+            None => self.calls.as_ref().and_then(|calls| calls.home.clone()),
+        };
+        if let Some(folder) = folder {
+            let mut folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+            folders.insert(id, folder);
         }
     }
 
@@ -91,9 +156,12 @@ impl LocalShells {
         size: TerminalSize,
         note: &HeldNote,
     ) -> Result<crate::ports::TerminalStream, SessionError> {
-        self.launcher
-            .launch_kept(id, process, size, note)
-            .map_err(SessionError::Launch)
+        let stream = self
+            .launcher
+            .launch_kept(id, &self.told(id, process), size, note)
+            .map_err(SessionError::Launch)?;
+        self.remember(id, process);
+        Ok(stream)
     }
 
     /// Where its sessions are.
@@ -245,10 +313,12 @@ impl LocalShells {
         sink: impl OutputSink,
     ) -> Result<SessionId, SessionError> {
         let slot = self.sessions.reserve()?;
+        let told = self.told(slot.id(), shell);
         let stream = self
             .launcher
-            .launch_kept(slot.id(), shell, size, &HeldNote::default())
+            .launch_kept(slot.id(), &told, size, &HeldNote::default())
             .map_err(SessionError::Launch)?;
+        self.remember(slot.id(), shell);
         Ok(self
             .sessions
             .attach(slot.with_size(size), stream, sink, SessionMeta::local()))
@@ -573,7 +643,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_record_says_the_program_may_still_run() {
-        struct WarningView(Arc<std::sync::Mutex<Option<String>>>);
+        struct WarningView(Arc<Mutex<Option<String>>>);
         impl OutputSink for WarningView {
             fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
                 Ok(())
@@ -590,7 +660,7 @@ mod tests {
             Arc::new(RawRecord(std::sync::atomic::AtomicBool::new(true)));
         let app = shells();
         assert!(app.restore(&record, None));
-        let words = Arc::new(std::sync::Mutex::new(None));
+        let words = Arc::new(Mutex::new(None));
         app.sessions
             .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
             .await
@@ -604,7 +674,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restored_local_loss_reports_its_generated_warning_separately() {
-        struct WarningView(Arc<std::sync::Mutex<Option<String>>>);
+        struct WarningView(Arc<Mutex<Option<String>>>);
         impl OutputSink for WarningView {
             fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
                 Ok(())
@@ -624,7 +694,7 @@ mod tests {
             ));
             let app = shells();
             assert!(app.restore(&record, None));
-            let words = Arc::new(std::sync::Mutex::new(None));
+            let words = Arc::new(Mutex::new(None));
             app.sessions
                 .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
                 .await
@@ -646,7 +716,7 @@ mod tests {
         lost: usize,
         exited: Vec<Option<u32>>,
     }
-    impl OutputSink for Arc<std::sync::Mutex<RecordedWarning>> {
+    impl OutputSink for Arc<Mutex<RecordedWarning>> {
         fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
             Ok(())
         }
@@ -674,7 +744,7 @@ mod tests {
         let app = shells();
         assert!(app.restore(&record, None));
         let id = SessionId::new(4711);
-        let view = Arc::new(std::sync::Mutex::new(RecordedWarning {
+        let view = Arc::new(Mutex::new(RecordedWarning {
             warnings: Vec::new(),
             lost: 0,
             exited: Vec::new(),
@@ -897,6 +967,115 @@ mod tests {
         assert_eq!(
             shells().with_shell(in_folder(), Some("/bin/zsh")).unwrap(),
             in_folder()
+        );
+    }
+
+    /// Keeps what each launch was given, and starts nothing.
+    #[derive(Default)]
+    struct Record(Mutex<Vec<LocalShell>>);
+
+    impl PtyLauncher for Record {
+        fn launch(
+            &self,
+            shell: &LocalShell,
+            _: TerminalSize,
+        ) -> Result<crate::ports::TerminalStream, crate::ports::LaunchError> {
+            self.0.lock().unwrap().push(shell.clone());
+            let (input, _) = tokio::sync::mpsc::channel(1);
+            let (_, events) = tokio::sync::mpsc::channel(1);
+            Ok(crate::ports::TerminalStream {
+                input,
+                events,
+                terminator: Box::new(Ended),
+            })
+        }
+    }
+
+    struct Ended;
+
+    impl crate::ports::Terminator for Ended {
+        fn terminate(&self) {}
+        fn kill(&self) {}
+    }
+
+    struct Silent;
+
+    impl OutputSink for Silent {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+
+        fn send_exit(&self, _: Option<u32>) {}
+    }
+
+    fn told_shells(
+        endpoint: Option<&str>,
+        helper: Option<&str>,
+    ) -> (LocalShells, Arc<Record>, Arc<SessionManager>) {
+        let record = Arc::new(Record::default());
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let helper = helper.map(str::to_owned);
+        let shells = LocalShells::new(
+            Arc::clone(&record) as Arc<dyn PtyLauncher>,
+            Arc::clone(&sessions),
+        )
+        .with_calls(CallSetup {
+            endpoint: endpoint.map(str::to_owned),
+            helper: Arc::new(move || helper.clone()),
+            home: Some("/home/me".into()),
+        });
+        (shells, record, sessions)
+    }
+
+    fn pairs(env: &[(&str, &str)]) -> Vec<(String, String)> {
+        env.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_terminal_is_told_its_session_the_endpoint_and_the_helper() {
+        let (shells, record, sessions) = told_shells(Some("/run/a.sock"), Some("/bin/tauminus"));
+        let size = TerminalSize::new(80, 24).unwrap();
+        let shell = LocalShell {
+            env: pairs(&[("OWN", "1"), ("TAUMINUS_SESSION", "old")]),
+            ..in_folder()
+        };
+        let opened = shells.open(&shell, size, Silent).unwrap();
+        let slot = sessions.reserve().unwrap();
+        let agent = slot.id();
+        shells
+            .launch_agent(agent, &LocalShell::default(), size, &HeldNote::default())
+            .unwrap();
+        let given = record.0.lock().unwrap();
+        // The session is named as a holder names it, and ours come last.
+        let held = tauminus_domain::hold::HeldId::from_bytes(opened.get().to_be_bytes());
+        assert_eq!(held.to_string(), opened.hex());
+        let mut want = shell.env.clone();
+        want.extend(pairs(&[
+            ("TAUMINUS_SESSION", &opened.hex()),
+            ("TAUMINUS_ENDPOINT", "/run/a.sock"),
+            ("TAUMINUS_HELPER", "/bin/tauminus"),
+        ]));
+        assert_eq!(given[0].env, want);
+        assert_eq!(given[0].cwd, shell.cwd);
+        assert_eq!(
+            given[1].env[0],
+            ("TAUMINUS_SESSION".to_owned(), agent.hex())
+        );
+        assert_eq!(shells.launch_folder(opened).as_deref(), Some("/srv/api"));
+        assert_eq!(shells.launch_folder(agent).as_deref(), Some("/home/me"));
+        assert_eq!(shells.launch_folder(SessionId::new(1)), None);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_opens_without_an_endpoint_or_a_helper() {
+        let (shells, record, _) = told_shells(None, None);
+        let size = TerminalSize::new(80, 24).unwrap();
+        let id = shells.open(&in_folder(), size, Silent).unwrap();
+        assert_eq!(
+            record.0.lock().unwrap()[0].env,
+            pairs(&[("TAUMINUS_SESSION", &id.hex())])
         );
     }
 

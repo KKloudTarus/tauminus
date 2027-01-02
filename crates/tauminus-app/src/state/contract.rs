@@ -15,9 +15,10 @@
 use std::sync::Arc;
 
 use super::{
-    DeviceClass, InventoryCacheRecord, MAX_LAYOUT_BYTES, MAX_PANE_TREE_BYTES, MAX_RECENT_KINDS,
-    MAX_RECENTS_PER_KIND, MAX_TABS, MAX_WORKSPACES, ProjectSelectionRecord, RecentRecord,
-    SessionRecord, StateError, StateStore, TabRecord, WorkspaceRecord, WorkspaceSet,
+    AgentLinkRecord, DeviceClass, InventoryCacheRecord, MAX_AGENT_LINKS, MAX_LAYOUT_BYTES,
+    MAX_PANE_TREE_BYTES, MAX_RECENT_KINDS, MAX_RECENTS_PER_KIND, MAX_TABS, MAX_WORKSPACES,
+    ProjectSelectionRecord, RecentRecord, SessionRecord, StateError, StateStore, TabRecord,
+    WorkspaceRecord, WorkspaceSet,
 };
 
 /// A store and whatever must outlive it (a temporary folder).
@@ -44,6 +45,7 @@ macro_rules! state_store_contract_tests {
             sessions_round_trip,
             seen_marks_never_decrease,
             inventory_round_trip,
+            agent_links_keep_ids_and_follow_a_new_session,
             recents_move_to_front_and_keep_the_newest,
             diff_notes_consume_only_the_prepared_revisions,
             diff_notes_keep_project_scope_and_allow_updates_at_capacity,
@@ -946,6 +948,98 @@ pub async fn inventory_round_trip(store: Arc<dyn StateStore>) {
     assert_eq!(store.inventory("h1".into()).await.unwrap(), Some(second));
 }
 
+/// The id of session `n`.
+fn session_hex(n: usize) -> String {
+    format!("{n:032x}")
+}
+
+fn link(session: usize, parent: Option<usize>, conversation: Option<&str>) -> AgentLinkRecord {
+    AgentLinkRecord {
+        session: session_hex(session),
+        parent: parent.map(session_hex),
+        conversation: conversation.map(str::to_owned),
+    }
+}
+
+/// # Panics
+/// When the store breaks the contract.
+pub async fn agent_links_keep_ids_and_follow_a_new_session(store: Arc<dyn StateStore>) {
+    assert!(store.agent_links().await.unwrap().is_empty());
+    store.put_agent_link(link(2, Some(1), None)).await.unwrap();
+    store.put_agent_link(link(1, None, None)).await.unwrap();
+    store.put_agent_link(link(3, Some(2), None)).await.unwrap();
+    store
+        .put_agent_link(link(2, Some(1), Some("conv-2")))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent_links().await.unwrap(),
+        [
+            link(1, None, None),
+            link(2, Some(1), Some("conv-2")),
+            link(3, Some(2), None)
+        ]
+    );
+
+    store
+        .move_agent_link(session_hex(2), session_hex(9))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent_links().await.unwrap(),
+        [
+            link(1, None, None),
+            link(3, Some(9), None),
+            link(9, Some(1), Some("conv-2"))
+        ]
+    );
+    // A session with no row of its own still has the rows it opened.
+    assert!(store.delete_agent_link(session_hex(9)).await.unwrap());
+    store
+        .move_agent_link(session_hex(9), session_hex(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent_links().await.unwrap(),
+        [link(1, None, None), link(3, Some(4), None)]
+    );
+    assert!(!store.delete_agent_link(session_hex(9)).await.unwrap());
+
+    let good = link(5, Some(1), Some("c"));
+    for bad in [
+        AgentLinkRecord {
+            session: "Review cart.js".into(),
+            ..good.clone()
+        },
+        AgentLinkRecord {
+            parent: Some(String::new()),
+            ..good.clone()
+        },
+        AgentLinkRecord {
+            conversation: Some("two\nlines".into()),
+            ..good.clone()
+        },
+        AgentLinkRecord {
+            conversation: Some("x".repeat(257)),
+            ..good.clone()
+        },
+        AgentLinkRecord {
+            conversation: Some(String::new()),
+            ..good.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.put_agent_link(bad).await,
+            Err(StateError::Invalid { .. })
+        ));
+    }
+    assert!(matches!(
+        store.move_agent_link(session_hex(1), "x".into()).await,
+        Err(StateError::Invalid { .. })
+    ));
+    assert_eq!(store.agent_links().await.unwrap().len(), 2);
+}
+
 fn recent(kind: &str, item: &str, used_ms: i64) -> RecentRecord {
     RecentRecord {
         kind: kind.into(),
@@ -1101,6 +1195,24 @@ pub async fn the_other_tables_refuse_rows_over_their_bounds(store: Arc<dyn State
     assert!(store.delete_session("s00001".into()).await.unwrap());
     store.put_session(session("extra")).await.unwrap();
 
+    for i in 0..MAX_AGENT_LINKS {
+        store.put_agent_link(link(i, None, None)).await.unwrap();
+    }
+    assert!(is_limit(
+        store
+            .put_agent_link(link(MAX_AGENT_LINKS, None, None))
+            .await
+    ));
+    store
+        .put_agent_link(link(0, None, Some("again")))
+        .await
+        .unwrap();
+    assert!(store.delete_agent_link(session_hex(1)).await.unwrap());
+    store
+        .put_agent_link(link(MAX_AGENT_LINKS, None, None))
+        .await
+        .unwrap();
+
     for i in 0..MAX_SEEN_MARKS {
         store.note_seen(format!("s{i:05}"), 1).await.unwrap();
     }
@@ -1179,6 +1291,7 @@ pub async fn oversized_lookup_keys_are_refused(store: Arc<dyn StateStore>) {
     limit(store.forget_seen(long()).await.map(drop));
     limit(store.inventory(long()).await.map(drop));
     limit(store.delete_install_runs(long()).await.map(drop));
+    limit(store.delete_agent_link(long()).await.map(drop));
     limit(store.recents(long()).await.map(drop));
     limit(store.list_diff_notes(long()).await.map(drop));
     limit(

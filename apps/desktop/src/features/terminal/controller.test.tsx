@@ -146,6 +146,42 @@ async function openWithLines() {
 }
 
 describe("TerminalController with TerminalView", () => {
+  it("coalesces full-history scroll events on Windows while preserving selection and screen reader updates", async ({
+    onTestFinished,
+  }) => {
+    const userAgent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0",
+      );
+    onTestFinished(() => userAgent.mockRestore());
+    const { controller } = setup({ renderer: "dom" });
+    await mount(controller);
+    const terminal = controller.terminal;
+    terminal.options.scrollback = 10;
+    const write = (text: string) => new Promise<void>((resolve) => terminal.write(text, resolve));
+    await write("line\r\n".repeat(terminal.rows + 20));
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    let scrolls = 0;
+    const listener = terminal.onScroll(() => scrolls++);
+    try {
+      await write("line\r\n".repeat(40));
+      expect(scrolls).toBe(0);
+      terminal.select(0, terminal.buffer.active.baseY + 1, 1);
+      await write("line\r\n");
+      expect(scrolls).toBeGreaterThan(0);
+      terminal.clearSelection();
+      scrolls = 0;
+      terminal.options.screenReaderMode = true;
+      await write("line\r\n".repeat(4));
+      expect(scrolls).toBeGreaterThan(0);
+    } finally {
+      listener.dispose();
+    }
+  });
+
   it("keeps a watching terminal read-only until the host confirms Take control", async () => {
     const { sessions, controller } = setup();
     const view = await mount(controller);

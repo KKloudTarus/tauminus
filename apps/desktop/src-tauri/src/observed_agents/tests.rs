@@ -646,6 +646,14 @@ fn an_agent_from_the_last_run_shows_as_soon_as_its_terminal_is_back() {
     let row = hub.snapshot().rows.remove(0);
     assert_eq!(row.session, tauminus_domain::SessionId::new(7));
     assert_eq!(row.status.cli.as_str(), "codex");
+    // The send gate asks this app's observer, and it knows no status yet.
+    let gate = crate::ipc_tests::call(
+        &app,
+        "agent_gate_input",
+        serde_json::json!({"session": row.session.hex(), "confirmed": null}),
+    )
+    .unwrap();
+    assert_eq!(gate["kind"], "skipped", "{gate}");
     wait_until("one exit wait", || probe.waits() == 1);
     probe.exit(identity(10));
     wait_until("no row", || hub.snapshot().rows.is_empty());

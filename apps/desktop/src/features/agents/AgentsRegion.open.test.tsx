@@ -2052,6 +2052,8 @@ describe("opening an Agents row", () => {
         const shell = app.workspace.activeTab!.id;
         lifecycle.openAgentNotice(key);
         await waitFor(() => expect(app.workspace.activeTab?.id).not.toBe(shell));
+        // Search hosts still has the keyboard until then, and going to it would be no move.
+        await focusIn(app.workspace.activeTab!.focused);
         await settle();
         expect(lifecycle.doneClicks).toEqual([]);
         if (newer === "another tab")
@@ -2976,7 +2978,7 @@ describe("the seen watcher", () => {
   });
 
   it("marks a second result that arrives during a pending seen, with exactly two calls", async () => {
-    const { agents, key } = await hostRow();
+    const { app, agents, key } = await hostRow();
     // Hold the seen call open so a second result can land while it is pending.
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -2990,18 +2992,20 @@ describe("the seen watcher", () => {
     agents.now = 1_700_000_000_000;
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
-    // A second result arrives while the first seen is pending: it is skipped.
+    // The second mark waits for the first reply, but the pane is already watched.
     agents.report(key, { activity: "working" });
     agents.report(key, { activity: "idle", result: "completed", unseen: true });
     await settle();
     expect(seen).toHaveBeenCalledTimes(1);
-    // The pending seen settles: the changed result is checked and marked too.
+    expect(app.agentSessions!.getSnapshot().groups[0]?.id).toBe("idle");
+    expect(region().getByRole("heading", { name: "Done (1)" }).elements()).toHaveLength(0);
     release();
     await waitFor(() => expect(seen).toHaveBeenCalledTimes(2));
     expect(agents.seenCalls).toHaveLength(2);
     // It does not loop once nothing more changed.
     await settle();
     expect(seen).toHaveBeenCalledTimes(2);
+    expect(app.agentSessions!.getSnapshot().groups[0]?.id).toBe("idle");
     seen.mockRestore();
   });
 
@@ -4903,6 +4907,8 @@ function holdFirstAnswer(workspace: ReturnType<typeof fakeWorkspace>) {
 async function searchHostsShown() {
   await page.getByRole("button", { name: "More host actions" }).click();
   await page.getByRole("menuitem", { name: "Search hosts" }).click();
+  // The field takes the keyboard a frame later. After a click on a notice that would be a newer choice.
+  await waitFor(() => expect(document.activeElement).toBe(searchHosts().element()));
 }
 
 /** "dev" typed in Search hosts, and every host that was asked to connect. */

@@ -123,9 +123,20 @@ async function pane(
   return { controller, screen, show, bar, field, count, button, sessions, copied };
 }
 
-/** Waits for the pane's grid to keep its size: a reflow after would move what a test wrote. */
+const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+/**
+ * Waits until the pane fits itself no more: a fit after a test set its own grid
+ * would replace that grid. Two fits come late on a busy computer: the one after
+ * the renderer has loaded, and the one a frame after the pane's first size.
+ */
 async function settled(controller: TerminalController): Promise<void> {
   await document.fonts.ready;
+  await import("@xterm/addon-webgl");
+  // The size arrives at the end of the first frame, its fit runs in the second.
+  await nextFrame();
+  await nextFrame();
+  await nextFrame();
   await vi.waitFor(async () => {
     const size = `${controller.terminal.cols}x${controller.terminal.rows}`;
     await new Promise((resolve) => setTimeout(resolve, 100));

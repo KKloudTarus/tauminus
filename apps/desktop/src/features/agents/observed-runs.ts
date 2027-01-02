@@ -15,6 +15,7 @@ import {
   observedRuns,
   resolveObserved,
 } from "./live-runs.ts";
+import { ShownResults } from "./shown-results.ts";
 
 interface ObservedRunsSnapshot {
   readonly runs: readonly ObservedRun[];
@@ -84,7 +85,7 @@ export class ObservedRuns {
   readonly #lastSession = new WeakMap<RunTerminal, string>();
   #stops: (() => void)[] = [];
   #terminals = new Map<RunTerminal, () => void>();
-  readonly #shown = new Map<string, string>();
+  readonly #shown = new ShownResults();
   readonly #seenRows = new WeakMap<ObservedAgentView, ObservedAgentView>();
 
   constructor(source: ObservedAgentSource, workspace: RunWorkspace) {
@@ -96,19 +97,14 @@ export class ObservedRuns {
     return this.#source;
   }
 
-  async markShown(id: string, serial: string): Promise<void> {
-    if (!this.#source.seen) return;
-    this.#shown.set(id, serial);
-    this.#changed();
-    try {
-      await this.#source.seen(id, serial);
-    } catch (error) {
-      if (this.#shown.get(id) === serial) {
-        this.#shown.delete(id);
-        this.#changed();
-      }
-      throw error;
-    }
+  markShown(id: string, serial: string): Promise<void> {
+    if (!this.#source.seen) return Promise.resolve();
+    return this.#shown.mark(
+      id,
+      serial,
+      () => this.#changed(),
+      () => this.#source.seen!(id, serial),
+    );
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -131,7 +127,7 @@ export class ObservedRuns {
     );
     for (const [i, run] of runs.entries()) {
       const { row } = run;
-      if (!row.unseen || this.#shown.get(row.observationId) !== row.resultSerial) continue;
+      if (!row.unseen || this.#shown.serials.get(row.observationId) !== row.resultSerial) continue;
       const seen = this.#seenRows.get(row) ?? { ...row, unseen: false };
       this.#seenRows.set(row, seen);
       runs[i] = { ...run, row: seen };
@@ -213,9 +209,9 @@ export class ObservedRuns {
    * comparison is with the published one, not the last one read.
    */
   #changed(): void {
-    for (const [id, serial] of this.#shown) {
+    for (const [id, serial] of this.#shown.serials) {
       const row = this.#source.getRows().find((one) => one.observationId === id);
-      if (!row?.unseen || row.resultSerial !== serial) this.#shown.delete(id);
+      if (!row?.unseen || row.resultSerial !== serial) this.#shown.serials.delete(id);
     }
     const next = this.getSnapshot();
     if (next === this.#published) return;

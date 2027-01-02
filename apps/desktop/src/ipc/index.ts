@@ -36,6 +36,7 @@ import type { UpdatesClient } from "./updates.ts";
 import type { HostsClient } from "./hosts.ts";
 import type { CloudMachinesClient } from "./cloud-machines.ts";
 import type { LinkOpener } from "./links.ts";
+import type { CommandLineClient } from "./command-line.ts";
 import type { ZmodemClient } from "./zmodem.ts";
 import type { RecordingsClient } from "./recordings.ts";
 import type { ObservedSessionsClient, SessionClient } from "./sessions.ts";
@@ -329,6 +330,14 @@ export async function hostsClient(): Promise<HostsClient> {
     return client;
   }
   return (await import("./hosts.ts")).tauriHosts;
+}
+
+/** The installed command; the `e2e` build keeps it in memory. */
+export async function commandLineClient(): Promise<CommandLineClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-command-line.ts")).sharedFakeCommandLine;
+  }
+  return (await import("./command-line.ts")).tauriCommandLine;
 }
 
 /** Opens links; the `e2e` build records them instead. */

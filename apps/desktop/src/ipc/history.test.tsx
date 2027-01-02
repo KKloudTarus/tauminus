@@ -8,7 +8,7 @@ import { render } from "vitest-browser-react";
 import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
-import { optimizeWebKitScrollback } from "@/features/terminal/webkit-scrollback.ts";
+import { optimizeScrollback } from "@/features/terminal/scrollback-optimization.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeHosts } from "./fake-hosts.ts";
 import { fakeSettings } from "./fake-settings.ts";
@@ -436,7 +436,7 @@ describe("History on session exit", () => {
         prompt,
         1000,
       );
-      if (finish === "filtered") optimizeWebKitScrollback(pane.terminal);
+      if (finish === "filtered") optimizeScrollback(pane.terminal);
       await send("check\r");
       await show("check\r\n\x1b]133;C\x07");
       const lines = Array.from({ length: 1000 + pane.terminal.rows - 2 }, (_, i) => String(i));
@@ -932,6 +932,7 @@ describe("History on session exit", () => {
 
     // #925: keep 200 redraws below 4 KiB so they share one parser batch.
     const redraw = erase ? "\rgo 210s\rnow 1\x1b[X2%" : "\rupdated 1\x1b[0m%";
+    const viewportRows = pane.terminal.rows;
     const getLine = vi.spyOn(pane.terminal.buffer.active, "getLine");
     let reads: number;
     try {
@@ -957,7 +958,8 @@ describe("History on session exit", () => {
       },
     ]);
     // Allow one pass over scrollback plus the editable viewport and local match window.
-    expect(reads).toBeLessThan(rows + (pane.terminal.rows + 16) * redraws);
+    // Use the measured grid: a later fit while the session exits can change it.
+    expect(reads).toBeLessThan(rows + (viewportRows + 16) * redraws);
   });
 
   it.each([

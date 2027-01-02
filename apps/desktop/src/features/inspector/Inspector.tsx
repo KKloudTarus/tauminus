@@ -14,6 +14,7 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { useFrame } from "@/app/Frame.tsx";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
 import { TextInput } from "@/design/Field.tsx";
@@ -673,13 +674,16 @@ function TreePane({
   const filterField = useRef<HTMLInputElement>(null);
   const mobile = !!phone || !!screenTab;
   const toggleFilter = () => {
-    setFilterOpen(!filterOpen);
-    if (filterOpen) setQuery("");
-    else {
-      // An agent still looked for would show another project, and the field would go.
-      shell.workspace.noteChoice();
-      requestAnimationFrame(() => filterField.current?.focus());
+    if (filterOpen) {
+      setFilterOpen(false);
+      setQuery("");
+      return;
     }
+    // An agent still looked for would show another project, and the field would go.
+    shell.workspace.noteChoice();
+    // Drawn now: a focus in a later frame could take the keyboard from a row chosen since.
+    flushSync(() => setFilterOpen(true));
+    filterField.current?.focus();
   };
   useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
   const preferences = shell.settings.fileSettings;

@@ -148,7 +148,7 @@ mod tests {
             check(MANIFEST, &found(real, ["AA", "bb"])),
             Ok(PathBuf::from(real[0]))
         );
-        for digests in [["ab", "bb"], ["aa", "ba"]] {
+        for digests in [["ab", "bb"], ["aa", "cc"]] {
             let refused = check(MANIFEST, &found(real, digests)).unwrap_err();
             let changed = if digests[0] == "aa" { real[1] } else { real[0] };
             assert_eq!(refused, Refusal::Changed(PathBuf::from(changed)));

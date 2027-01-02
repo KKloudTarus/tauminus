@@ -174,6 +174,12 @@ function focusOn(locator: Locator) {
 async function split(app: Workbench, direction: "row" | "column") {
   expect(app.tabs.splitPane(direction).ok).toBe(true);
   await running(app);
+  // The new pane takes the keyboard when it renders and once more a frame after the split, also
+  // from what a test focuses before that.
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  await vi.waitFor(() =>
+    expect(section(tab(app).focused).contains(document.activeElement)).toBe(true),
+  );
 }
 
 /**

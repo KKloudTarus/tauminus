@@ -3275,7 +3275,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         made_now().clear();
-        Launches { _held: held }
+        Launches {
+            held: std::rc::Rc::new(held),
+        }
     }
 
     /// The (letter, share) mappings the test whose turn it is made: with
@@ -3293,7 +3295,8 @@ mod tests {
     /// not make, or that changed hands, stays.
     #[cfg(windows)]
     struct Launches {
-        _held: std::sync::MutexGuard<'static, ()>,
+        // A test can unwind another Launches while keeping the same turn.
+        held: std::rc::Rc<std::sync::MutexGuard<'static, ()>>,
     }
 
     #[cfg(windows)]
@@ -3303,6 +3306,55 @@ mod tests {
             if std::thread::panicking() {
                 remove_made(&std::mem::take(&mut *made_now()));
             }
+        }
+    }
+
+    /// A fixture's attempted mapping, distinct from the mappings cleanup is testing.
+    struct TestMapping {
+        letter: String,
+        share: String,
+        created: bool,
+    }
+
+    impl TestMapping {
+        fn new(letter: &str, share: &str) -> Self {
+            Self {
+                letter: letter.to_owned(),
+                share: share.to_owned(),
+                created: false,
+            }
+        }
+
+        fn create(&mut self, create: impl FnOnce()) {
+            create();
+            self.created = true;
+        }
+
+        fn cleanup(&self, current: &[(String, String)], remove: impl FnOnce(&str)) {
+            if self.created
+                && current
+                    .iter()
+                    .any(|(letter, share)| letter == &self.letter && share == &self.share)
+            {
+                remove(&self.letter);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mapping_is_cleaned_up_only_if_the_fixture_created_it() {
+        let share = r"\\localhost\fixture";
+        let current = [("Z:".to_owned(), share.to_owned())];
+        for created in [true, false] {
+            let mut mapping = TestMapping::new("Z:", share);
+            let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // When it fails, another process has taken the letter for the same share.
+                mapping.create(|| assert!(created, "the fixture could not create its mapping"));
+            }));
+            assert_eq!(setup.is_ok(), created);
+            let mut removed = Vec::new();
+            mapping.cleanup(&current, |letter| removed.push(letter.to_owned()));
+            assert_eq!(removed, if created { vec!["Z:"] } else { Vec::new() });
         }
     }
 
@@ -3340,40 +3392,39 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failing_test_removes_only_the_mapping_it_made() {
-        // A name for the share that only this test uses, its IPv6 loopback
-        // literal: between the failure and the checks, the tests that launch
-        // take their turns, and a launch through `127.0.0.1` would find the
-        // other letter mapped and borrow it.
-        let share = share_of(&unc(&std::env::temp_dir())).replacen(
-            r"\\localhost\",
-            r"\\0--1.ipv6-literal.net\",
-            1,
-        );
-        let letters = std::sync::Mutex::new(Vec::new());
-        let before = std::sync::Mutex::new(Vec::new());
+        const FAILURE: &str = "the test fails with both letters mapped";
+        // Keep the launcher's turn through the unwind and the checks. No later
+        // launch can borrow the foreign letter before this test checks it.
+        let turn = one_launcher();
+        let share = share_of(&unc(&std::env::temp_dir()));
+        let before = mapped();
+        let free = free_letters();
+        let (own, other) = (free[0].clone(), free[1].clone());
+        let mut other_mapping = TestMapping::new(&other, &share);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _launches = one_launcher();
-            *before.lock().unwrap() = mapped();
-            let free = free_letters();
-            let (own, other) = (free[0].clone(), free[1].clone());
+            let _launches = Launches {
+                held: std::rc::Rc::clone(&turn.held),
+            };
             map(&own, &share, false);
-            ps(&format!(
-                "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
-            ));
-            *letters.lock().unwrap() = vec![own, other];
-            panic!("the test fails with both letters mapped");
+            other_mapping.create(|| {
+                ps(&format!(
+                    "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
+                ));
+            });
+            std::panic::panic_any(FAILURE);
         }));
-        let _launches = one_launcher();
-        let [own, other] = <[String; 2]>::try_from(letters.lock().unwrap().clone()).unwrap();
         let after = mapped();
-        if after.contains(&(other.clone(), share.clone())) {
-            unmap(&other, false);
+        // Only the other letter: the cleanup under test removed its own, and a
+        // mapping found there now could be another process's.
+        other_mapping.cleanup(&after, |letter| unmap(letter, false));
+        match failed {
+            Err(error) if error.downcast_ref::<&str>() == Some(&FAILURE) => {}
+            Err(error) => std::panic::resume_unwind(error),
+            Ok(()) => panic!("the fixture did not unwind"),
         }
-        assert!(failed.is_err());
         assert!(!after.contains(&(own, share.clone())), "{after:?}");
         assert!(after.contains(&(other, share)), "{after:?}");
         // Nothing of the test's is left: the drives are as it found them.
-        let before = before.lock().unwrap().clone();
         assert_eq!(settled(&before), before);
     }
 

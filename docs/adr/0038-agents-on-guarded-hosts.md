@@ -93,6 +93,29 @@ Check the target session and its current status again immediately before
 sending. Skip a session when its status is Unknown or cached, and report why.
 Screen inference helps explain status but carries no authority to send input.
 
+An agent the user typed in a terminal is held to the same rule about questions
+and an Unknown status. It offers no confirmation: its question is answered in
+its pane. While it is known to be Idle or Working, a snippet or a broadcast goes
+in as it does in the shell around it, also when only its screen says so: most
+products report nothing else, and with no confirmation to offer they could never
+be typed into. A question that no screen rule knows reads as Idle and is not
+held back. Nothing goes in while lost output may hide a question, nor into a
+product that is in front and has no status yet; one with no screen rules that
+reports nothing stays so, and is typed into in its pane. An Unknown agent last
+known only holds nothing back, since it may be stopped behind the shell's prompt.
+
+A question the terminal's own OSC 7501 reports show holds input back with no
+process to read, as inside an `ssh` or `wsl` typed by hand. An agent there that
+reports nothing is not seen at all. One that dies there while it asks holds
+snippets, broadcast and rules back until a later report, the next prompt with
+shell integration, or the end of the pane; typing is never held back.
+
+Any program in the terminal can print a report, so a false `working` can hide
+that a typed agent waits and a false `blocked` can hold input back. That is no
+more than such a program can already do in the user's own shell. In an agent
+Tauminus started, a prompt the screen shows still wins over a report, and a
+report never lets a send in without the checks above.
+
 When a user confirms Send notes for a selected agent, the write accepts
 caller-supplied text for a Working or Idle agent that reported through its hook
 or OSC 7501. The selection authorizes one bracketed paste without Enter. A

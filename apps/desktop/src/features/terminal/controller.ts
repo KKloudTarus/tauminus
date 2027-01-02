@@ -121,7 +121,7 @@ import { hardenParser } from "./repeat-guard.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
 import { syncViewport } from "./viewport-sync.ts";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
 
 /** What xterm.js sends back for a program's query (DA, DSR, OSC colours, DECRQM). */
@@ -375,7 +375,7 @@ function integratedShell(data: string): string | undefined {
 
 /** Observe each rendered run before the next parser operation can edit it.
  * xterm 6 exposes only a batch-level onWriteParsed. Its buffer service
- * also reports wraps that WebKit viewport sync coalesces. */
+ * also reports wraps that viewport sync coalesces. */
 function observeHistory(
   terminal: Terminal,
   recorder: CommandRecorder,
@@ -4245,8 +4245,9 @@ export class TerminalController {
     } else {
       this.terminal.open(host);
       syncViewport(this.terminal);
-      if (isWebKitGtk(globalThis.navigator?.userAgent ?? "")) {
-        optimizeWebKitScrollback(this.terminal);
+      const userAgent = globalThis.navigator?.userAgent ?? "";
+      if (isWebKitGtk(userAgent) || /\bWindows NT\b/u.test(userAgent)) {
+        optimizeScrollback(this.terminal);
       }
       this.#markLigatures();
       this.#watchPointer();
@@ -4545,15 +4546,27 @@ export class TerminalController {
     if (held && !this.#disposed) this.#waitForFocus();
   }
 
-  /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
+  /** Focuses the terminal, or the prompt that is open in its pane. */
   focus(): void {
     if (!this.#canFocus()) {
       this.#cancelFocusWait();
+      this.#focusPrompt();
       return;
     }
     if (this.#host === undefined) return;
     this.#cancelFocusWait();
     this.terminal.focus();
+  }
+
+  /**
+   * Gives the open prompt of this pane the keyboard. Without it another pane would keep the
+   * keyboard, and get what is typed as the answer. A control of the prompt that has it keeps it.
+   */
+  #focusPrompt(): void {
+    if (this.#disposed || this.#unseen || this.#prompts.length === 0) return;
+    const prompt = this.#host?.parentElement?.querySelector("dialog[data-connect-question]");
+    if (!prompt || prompt.contains(document.activeElement)) return;
+    prompt.querySelector<HTMLElement>("[data-prompt-focus]")?.focus();
   }
 
   #canFocus(): boolean {

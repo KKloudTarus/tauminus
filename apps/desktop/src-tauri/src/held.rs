@@ -345,7 +345,7 @@ fn release(sha256: &str) -> Option<Upgrade> {
     })
 }
 
-/// The colours the page draws terminals with, each as `#rrggbb`.
+/// The colours the page draws terminals with, each as `#rrggbb` or `#rgb`.
 #[derive(Debug, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalLooks {
@@ -358,10 +358,16 @@ pub(crate) struct TerminalLooks {
 
 fn colour(text: &str) -> Option<Rgb> {
     let digits = text.strip_prefix('#')?;
-    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(digits.len(), 3 | 6) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    // The packaged style sheet is minified: white is `#fff` there.
+    let each = if digits.len() == 3 { 2 } else { 1 };
+    let digits: String = digits
+        .chars()
+        .flat_map(|digit| std::iter::repeat_n(digit, each))
+        .collect();
+    let [_, r, g, b] = u32::from_str_radix(&digits, 16).ok()?.to_be_bytes();
     Some(Rgb(r, g, b))
 }
 
@@ -412,8 +418,9 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     #[cfg(test)]
     let launcher = tauri::Manager::try_state::<Arc<dyn PtyLauncher>>(app)
         .map_or(launcher, |injected| Arc::clone(&injected));
-    let shells =
-        LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
+    let shells = LocalShells::new(launcher, Arc::clone(sessions))
+        .with_finder(Arc::new(NativeShellFinder))
+        .with_calls(crate::call_setup::set_up(app, local_data_dir, home));
     let resources = tauri::Manager::path(app).resource_dir().ok();
     let helpers = resources.map(|dir| dir.join(crate::guard::BUNDLE_DIR));
     let kept = Arc::new(Kept::new(kept, key, helpers));
@@ -732,7 +739,7 @@ fn console_host_beside(
 /// copies, and what is cleaned up beside them, would be somewhere else. A
 /// folder on another machine has none.
 #[cfg(windows)]
-fn real_folder(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn real_folder(folder: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     std::fs::create_dir_all(folder).ok()?;
@@ -1088,19 +1095,22 @@ mod tests {
         let text = |text: &str| Some(text.to_owned());
         let looks = Looks::from(TerminalLooks {
             foreground: text("#e8E8e8"),
-            background: text("#121"),
-            cursor: text("#+12345"),
+            background: text("#fFf"),
+            cursor: text("#+12"),
             palette: ["#000000", "#010203", "red", "#ffffff"]
                 .map(Into::into)
                 .into(),
         });
         let expected = Looks {
             foreground: Some(Rgb(0xe8, 0xe8, 0xe8)),
-            background: None,
+            background: Some(Rgb(0xff, 0xff, 0xff)),
             cursor: None,
             palette: vec![Rgb(0, 0, 0), Rgb(1, 2, 3)],
         };
         assert_eq!(looks, expected);
+        for odd in ["#", "#12", "#1234", "#12345", "#12345678"] {
+            assert_eq!(super::colour(odd), None, "{odd}");
+        }
     }
 
     #[test]

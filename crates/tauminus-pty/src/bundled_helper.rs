@@ -49,10 +49,20 @@ pub async fn verified_bundled_helper(path: PathBuf, digest: &str) -> Option<Stri
 ///
 /// Blocks for as long as it takes to read the helper twice.
 pub fn installed_helper(path: &Path, digest: &str, folder: &Path) -> Option<PathBuf> {
+    install_as("tauminus-guard", path, digest, folder)
+}
+
+/// The same under the name of the `tauminus` command (#1187): what a terminal's
+/// `TAUMINUS_HELPER` names.
+pub fn installed_command(path: &Path, digest: &str, folder: &Path) -> Option<PathBuf> {
+    install_as("tauminus", path, digest, folder)
+}
+
+fn install_as(name: &str, path: &Path, digest: &str, folder: &Path) -> Option<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let folder = folder.join(digest.get(..16)?);
-    let copy = folder.join("tauminus-guard");
+    let copy = folder.join(name);
     if let Some((copy, ..)) = verify_resource(copy.clone(), digest) {
         return Some(copy);
     }
@@ -221,6 +231,30 @@ mod tests {
         ] {
             assert!(!deny_only_acl(acl.as_bytes()));
         }
+    }
+
+    #[test]
+    fn the_command_is_a_checked_copy_in_a_folder_of_its_build() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(root.path()).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = dir.join("resource");
+        fs::write(&source, "helper").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"helper");
+        let bin = dir.join("bin");
+        let copy = installed_command(&source, &digest, &bin).unwrap();
+        assert_eq!(copy, bin.join(&digest[..16]).join("tauminus"));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "helper");
+        // One that changed is replaced from the checked resource.
+        fs::write(&copy, "other").unwrap();
+        assert_eq!(
+            installed_command(&source, &digest, &bin),
+            Some(copy.clone())
+        );
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "helper");
+        let wrong = tauminus_app::ports::sha256_hex(b"other");
+        assert_eq!(installed_command(&source, &wrong, &bin), None);
     }
 
     #[tokio::test]

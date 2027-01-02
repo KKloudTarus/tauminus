@@ -242,6 +242,11 @@ test("a stalled terminal fails the frame budget while the webview still receives
   document.body.append(host);
   const terminal = new Terminal({ cols: 32, rows: 12 });
   terminal.open(host);
+  let drawn = 0;
+  let drawnAtStall = 0;
+  const draws = terminal.onRender(() => {
+    drawn += 1;
+  });
   try {
     const result = await frameWindow(async () => {
       await new Promise<void>((resolve) => {
@@ -252,15 +257,21 @@ test("a stalled terminal fails the frame budget while the webview still receives
       });
       // Balanced synchronized-output mode holds redraws on the real renderer.
       await new Promise<void>((resolve) => terminal.write("\x1b[?2026h", resolve));
+      // The terminal reads the mode in a later task, and may draw more than once until then.
+      drawnAtStall = drawn;
       for (let i = 0; i < 12; i++) {
         // oxlint-disable-next-line no-await-in-loop -- keep the webview refreshing during the stall
         await new Promise(requestAnimationFrame);
       }
     }, terminal);
-    expect(result).toMatchObject({ source: "xterm", frames: 1 });
+    expect(drawn).toBe(drawnAtStall);
+    expect(result.source).toBe("xterm");
+    expect(result.frames).toBeGreaterThan(0);
+    expect(result.frames).toBeLessThanOrEqual(drawnAtStall);
     expect(result.emptyRefreshSlots).toBeGreaterThan(0);
     expect(result.droppedShare).toBeGreaterThan(0.05);
   } finally {
+    draws.dispose();
     await new Promise<void>((resolve) => terminal.write("\x1b[?2026l", resolve));
     terminal.dispose();
     host.remove();

@@ -1046,9 +1046,16 @@ fn a_page_that_hangs_holds_a_program_up_only_for_a_moment() {
     let home = Home::new();
     let app = App::start(&home);
     let done = home.0.join("done");
+    // Prepare the same numbered lines before timing; cat writes them in blocks.
+    let file = home.0.join("output");
+    let lines: Vec<String> = (1..=300_000)
+        .map(|n| format!("n{n:06}-abcdefghij\n"))
+        .collect();
+    std::fs::write(&file, lines.concat()).unwrap();
     let (id, view) = app.open(&format!(
-        "stty -echo; echo ready; read a; awk 'BEGIN {{ for (n = 1; n <= 300000; n++) \
-         printf \"n%06d-abcdefghij\\n\", n }}'; touch {}; echo all out; read b; echo got=$b; read c",
+        "stty -echo; echo ready; read a; cat {}; touch {}; \
+         echo all out; read b; echo got=$b; read c",
+        file.display(),
         done.display()
     ));
     view.wait("ready");

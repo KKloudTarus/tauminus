@@ -60,6 +60,7 @@ fn cause_text(cause: ExitCause) -> String {
 
 fn describe(report: Evidence) -> String {
     match report {
+        Evidence::Screen(_, ScreenReport::Starting) => "Starting",
         Evidence::Hook(_, HookReport::Idle)
         | Evidence::Osc7501(_, StatusState::Idle)
         | Evidence::Screen(_, ScreenReport::Idle) => "Idle",

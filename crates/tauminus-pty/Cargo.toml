@@ -48,6 +48,8 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"
 xattr = "1.6.1"
 
 [dev-dependencies]
+# Reads what the vendored portable-pty logs. Already locked through it.
+log = "0.4"
 tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
@@ -68,7 +70,11 @@ getrandom = "=0.4.4"
 # Security Authorization reads who may enter the holders' folder.
 # Threading and Wdk Threading read a process's identity and command line with
 # limited rights and wait for its exit, for the passive observer (ADR 0051).
-windows-sys = { version = "0.101", features = ["Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+# Security: the access list and random name of the `tauminus` command's pipe.
+windows-sys = { version = "0.101", features = ["Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+# The named pipe the `tauminus` command reaches.
+tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 filedescriptor = "0.8.3"

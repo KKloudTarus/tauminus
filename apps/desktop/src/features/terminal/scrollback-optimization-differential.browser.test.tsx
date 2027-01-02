@@ -5,7 +5,7 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { expect, test } from "vitest";
-import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
+import { optimizeScrollback } from "./scrollback-optimization.ts";
 
 async function compare(run: (stock: Terminal, optimized: Terminal) => Promise<void>) {
   const host = document.createElement("div");
@@ -19,7 +19,7 @@ async function compare(run: (stock: Terminal, optimized: Terminal) => Promise<vo
       host.append(pane);
       terminal.open(pane);
     }
-    optimizeWebKitScrollback(optimized);
+    optimizeScrollback(optimized);
     await run(stock, optimized);
   } finally {
     stock.dispose();
