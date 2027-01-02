@@ -36,6 +36,14 @@ mod explanation;
 pub(crate) mod plain;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "joined to WorkerLauncher in the next slice of #1187"
+    )
+)]
+mod worker;
 #[cfg(test)]
 pub(crate) use tests::runtime::{Opened, Quiet, app_with_test_agents, open_agent};
 
