@@ -252,12 +252,83 @@ async fn worker_arguments_keep_gemini_and_opencode_on_the_selected_session() {
         for flag in flags {
             assert_worker_flag_refused(cli, &[flag], flag).await;
             assert!(plan("agent", &request(cli, &[flag])).is_ok());
-            assert!(worker_args(cli, &[], &["--", flag]).await.is_ok());
+            if cli == OpenCode {
+                assert_worker_flag_refused(cli, &["--", flag], "positional argument").await;
+            } else {
+                assert!(worker_args(cli, &[], &["--", flag]).await.is_ok());
+            }
         }
         assert!(worker_args(cli, &[], &["-mworker-session"]).await.is_ok());
     }
     assert_worker_flag_refused(GeminiCli, &["--resume=private"], "--resume").await;
     assert_worker_flag_refused(OpenCode, &["-sprivate"], "-s").await;
+}
+
+#[tokio::test]
+async fn worker_opencode_refuses_operands_but_keeps_option_values() {
+    let cli = AgentCli::OpenCode;
+    for words in [
+        &["/other/private project"][..],
+        &["serve"],
+        &["run"],
+        &[""],
+        &["-"],
+        &["--model", "provider/model", "other"],
+        &["--agent=agent", "other"],
+        &["-mworker", "other"],
+        &["--print-logs", "other"],
+        &["--", "other"],
+        &["--", "--model", "value"],
+    ] {
+        assert_worker_flag_refused(cli, words, "positional argument").await;
+        assert!(plan("opencode", &request(cli, words)).is_ok());
+    }
+    assert_worker_flag_refused(cli, &["--server=private"], "--server").await;
+    assert_worker_flag_refused(cli, &["--model", "--server", "private"], "--server").await;
+    assert!(plan("opencode", &request(cli, &["--server", "private"])).is_ok());
+    assert!(
+        worker_args(cli, &["--"], &["--model", "value"])
+            .await
+            .is_err()
+    );
+    for flag in [
+        "--log-level",
+        "--port",
+        "--hostname",
+        "--mdns-domain",
+        "--cors",
+        "--model",
+        "-m",
+        "--prompt",
+        "--agent",
+        "--replay-limit",
+        "--command",
+        "--format",
+        "--file",
+        "-f",
+        "--title",
+        "--attach",
+        "--password",
+        "-p",
+        "--username",
+        "-u",
+        "--dir",
+        "--variant",
+    ] {
+        let args = [flag, "value"];
+        for (saved, caller) in [(&args[..], &[][..]), (&[][..], &args[..])] {
+            let worker = worker_args(cli, saved, caller)
+                .await
+                .unwrap()
+                .into_request("/work".into());
+            assert_eq!(worker.args, args);
+        }
+    }
+    assert!(
+        worker_args(cli, &["--model=x"], &["-mvalue", "--"])
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

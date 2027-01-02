@@ -19,7 +19,7 @@
 //! Flags that approve tools ahead of time (`--allowedTools`) count as turning
 //! approvals off. The check is conservative: a word that looks like one of
 //! these flags is refused even where it is the value of another flag.
-//! Checking stops at `--`, after which every word is an operand.
+//! After `--` every word is an operand. `OpenCode` workers refuse operands.
 //!
 //! # Environment
 //!
@@ -532,7 +532,7 @@ fn worker_flags(cli: AgentCli) -> Flags {
             ..NONE
         },
         AgentCli::OpenCode => Flags {
-            long: &["--session", "--continue", "--fork"],
+            long: &["--session", "--continue", "--fork", "--server"],
             short: &['s', 'c'],
             takes_value: &['m', 'f', 'p', 'u'],
             ..NONE
@@ -563,16 +563,43 @@ fn codex_value_option(name: &str) -> bool {
     )
 }
 
-/// The first reserved flag or command among the arguments, as the user wrote it.
+// Value options in `opencode --help` and `opencode run --help`.
+fn opencode_value_option(name: &str) -> bool {
+    matches!(
+        name,
+        "--log-level"
+            | "--port"
+            | "--hostname"
+            | "--mdns-domain"
+            | "--cors"
+            | "--model"
+            | "--prompt"
+            | "--agent"
+            | "--replay-limit"
+            | "--command"
+            | "--format"
+            | "--file"
+            | "--title"
+            | "--attach"
+            | "--password"
+            | "--username"
+            | "--dir"
+            | "--variant"
+    )
+}
+
+/// The first reserved flag, command or argument kind. Never echo a project path.
 fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
     let flags = flags(cli);
     let extra = if worker { worker_flags(cli) } else { NONE };
     let codex = worker && cli == AgentCli::Codex;
+    let opencode = worker && cli == AgentCli::OpenCode;
     let mut value_next = false;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         if word == "--" {
-            return None;
+            // OpenCode run appends every word after -- to the message.
+            return (opencode && words.next().is_some()).then(|| "positional argument".into());
         }
         // An option-looking word must still go through the reserved flag checks.
         let is_value = std::mem::take(&mut value_next);
@@ -592,8 +619,10 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                     return Some(name);
                 }
             }
-            value_next = codex && value.is_none() && codex_value_option(&name);
-        } else if let Some(cluster) = word.strip_prefix('-') {
+            value_next = value.is_none()
+                && ((codex && codex_value_option(&name))
+                    || (opencode && opencode_value_option(&name)));
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
             for (at, letter) in cluster.char_indices() {
                 if flags.short.contains(&letter) || extra.short.contains(&letter) {
                     return Some(format!("-{letter}"));
@@ -610,12 +639,17 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                     }
                 }
                 if flags.takes_value.contains(&letter) || extra.takes_value.contains(&letter) {
-                    value_next = codex && at + 1 == cluster.len();
+                    value_next = (codex || opencode) && at + 1 == cluster.len();
                     break;
                 }
             }
-        } else if codex && !is_value && codex_command(word) {
-            return Some(word.clone());
+        } else if !is_value {
+            if opencode {
+                return Some("positional argument".into());
+            }
+            if codex && codex_command(word) {
+                return Some(word.clone());
+            }
         }
     }
     None
