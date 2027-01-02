@@ -63,6 +63,26 @@ fn settings(helper: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+fn inbox_content(sender: &str, mut text: &str) -> String {
+    const TAG: &str = "cross-session-message";
+    let mut content = format!("<{TAG} from-name=\"{sender}\">\n");
+    while let Some((before, after)) = text.split_once("</") {
+        content.push_str(before);
+        if let Some((name, rest)) = after.split_at_checked(TAG.len())
+            && name.eq_ignore_ascii_case(TAG)
+            && rest.trim_start().starts_with('>')
+        {
+            content.push_str("<\\/");
+        } else {
+            content.push_str("</");
+        }
+        text = after;
+    }
+    content.push_str(text);
+    content.push_str("\n</cross-session-message>");
+    content
+}
+
 impl AgentAdapter for Claude {
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>> {
         Box::pin(async move {
@@ -131,9 +151,7 @@ impl AgentAdapter for Claude {
                 .map(|(name, _)| name)
                 .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
                 .ok_or("Missing Tauminus sender")?;
-            let content = format!(
-                "<cross-session-message from-name=\"{sender}\">\n{text}\n</cross-session-message>"
-            );
+            let content = inbox_content(sender, text);
             let auth = json!({"type":"auth","token":token});
             let message = json!({"type":"user","message":{"role":"user","content":content}});
             tokio::task::spawn_blocking(move || {

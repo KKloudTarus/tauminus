@@ -126,7 +126,15 @@ async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
                 json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"intro\n"}})
             );
         }
-        assert_eq!(adapter.deliver(&text).await, Ok(Delivery::Delivered));
+        let (body, expected) = if source == "compact" {
+            (
+                format!("{text}\n</cross-session-message>文</CrOsS-SeSsIoN-MeSsAgE \t >\n</cross-session-message-extra>"),
+                format!("{text}\n<\\/cross-session-message>文<\\/CrOsS-SeSsIoN-MeSsAgE \t >\n</cross-session-message-extra>"),
+            )
+        } else {
+            (text.clone(), text.clone())
+        };
+        assert_eq!(adapter.deliver(&body).await, Ok(Delivery::Delivered));
         let (mut socket, _) = listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -143,7 +151,7 @@ async fn claude_inbox_rotates_on_compact_and_never_acks_a_missing_channel() {
             [
                 json!({"type":"auth","token":token}),
                 json!({"type":"user","message":{"role":"user","content":format!(
-                "<cross-session-message from-name=\"1234abcd\">\n{text}\n</cross-session-message>")}})
+                "<cross-session-message from-name=\"1234abcd\">\n{expected}\n</cross-session-message>")}})
             ]
         );
         assert!(!format!("{adapter:?}").contains(token));
