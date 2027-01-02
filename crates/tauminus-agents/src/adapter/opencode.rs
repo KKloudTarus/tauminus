@@ -236,8 +236,14 @@ impl Api {
                 ..Check::default()
             };
         }
-        let request = self.request(Method::POST, &format!("session/{}/synthetic", self.session))
-            .json(&json!({"id":id,"text":text,"description":format!("Message from {sender}"),"delivery":"queue"}));
+        let request = self
+            .request(Method::POST, &format!("session/{}/synthetic", self.session))
+            .json(&json!({
+                "id": id,
+                "text": text,
+                "description": format!("Message from {sender}"),
+                "delivery": "queue"
+            }));
         let response = Self::send(request.timeout(DEADLINE)).await?;
         if response.status() != StatusCode::OK {
             return Err("OpenCode did not accept the message".into());
@@ -265,6 +271,27 @@ fn client() -> Result<Client, String> {
         .map_err(|_| "Cannot create OpenCode client".to_owned())
 }
 
+async fn greeting(
+    output: impl tokio::io::AsyncRead + Unpin,
+) -> Result<std::net::SocketAddr, String> {
+    let mut line = Vec::new();
+    BufReader::new(output.take(4097))
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|_| REQUIRED)?;
+    if line.len() > 4096 || !line.ends_with(b"\n") {
+        return Err(REQUIRED.into());
+    }
+    let hello: Value = serde_json::from_slice(&line).map_err(|_| REQUIRED)?;
+    let url = hello["url"].as_str().ok_or(REQUIRED)?;
+    let endpoint: std::net::SocketAddr = url
+        .strip_prefix("http://")
+        .and_then(|s| s.trim_end_matches('/').parse().ok())
+        .filter(|addr: &std::net::SocketAddr| addr.ip().is_loopback() && addr.port() != 0)
+        .ok_or("Expected a loopback OpenCode server URL")?;
+    Ok(endpoint)
+}
+
 impl OpenCode {
     async fn terminal(&self, ctx: &LaunchCtx) -> Result<LaunchParts, String> {
         if ctx.host != tauminus_domain::HostRef::Local {
@@ -277,21 +304,7 @@ impl OpenCode {
         let args =
             ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"].map(str::to_owned);
         let (input, output) = (self.start)(&args, &ctx.folder, &password).map_err(|_| REQUIRED)?;
-        let mut line = Vec::new();
-        BufReader::new(output.take(4097))
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|_| REQUIRED)?;
-        if line.len() > 4096 || !line.ends_with(b"\n") {
-            return Err(REQUIRED.into());
-        }
-        let hello: Value = serde_json::from_slice(&line).map_err(|_| REQUIRED)?;
-        let url = hello["url"].as_str().ok_or(REQUIRED)?;
-        let endpoint: std::net::SocketAddr = url
-            .strip_prefix("http://")
-            .and_then(|s| s.trim_end_matches('/').parse().ok())
-            .filter(|addr: &std::net::SocketAddr| addr.ip().is_loopback() && addr.port() != 0)
-            .ok_or("Expected a loopback OpenCode server URL")?;
+        let endpoint = greeting(output).await?;
         let client = client()?;
         let mut api = Api {
             check: Arc::clone(&self.check),
@@ -300,8 +313,10 @@ impl OpenCode {
             password,
             session: String::new(),
         };
-        let request = api.request(Method::POST,"session")
-            .json(&json!({"id":format!("ses_tm{}",ctx.token.as_str()),"location":{"directory":ctx.folder}}));
+        let request = api.request(Method::POST, "session").json(&json!({
+            "id": format!("ses_tm{}", ctx.token.as_str()),
+            "location": {"directory": ctx.folder}
+        }));
         let body = Api::body(request).await?;
         let created: Value =
             serde_json::from_slice(&body).map_err(|_| "Invalid OpenCode session")?;
@@ -381,11 +396,11 @@ struct Execution {
 
 impl Api {
     async fn follow(&self, mut stream: Response, events: AgentEvents) {
+        // The server sends a heartbeat every 15s. Bound a whole frame, even on a slow drip.
+        const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
         let mut execution = Execution::default();
         let mut line = Vec::new();
         let mut frame = Vec::new();
-        // The server sends a heartbeat every 15s. Bound a whole frame, even on a slow drip.
-        const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
         let mut deadline = Instant::now() + FRAME_TIMEOUT;
         while let Ok(Ok(Some(chunk))) = timeout_at(deadline, stream.chunk()).await {
             for part in chunk.split_inclusive(|b| *b == b'\n') {

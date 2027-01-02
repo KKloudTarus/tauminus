@@ -548,7 +548,8 @@ async fn slow_partial_frames_have_a_deadline() {
 async fn simultaneous_sessions_filter_the_same_events_independently() {
     let (mut left, mut right) = tokio::join!(Server::new(), Server::new());
     let ((mut a, first), (mut b, second)) = tokio::join!(left.open(), right.open_as("ses_second"));
-    assert!(first.env[0].1 != second.env[0].1);
+    let reused_password = first.env[0].1 == second.env[0].1;
+    assert!(!reused_password);
     for stream in [&mut a, &mut b] {
         execution(stream, "started", 1).await;
         event(

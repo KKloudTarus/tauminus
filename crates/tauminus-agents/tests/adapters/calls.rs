@@ -690,14 +690,14 @@ async fn opencode_holds_messages_and_rejects_answers_from_another_session() {
         calls.read(shell(), &id).await,
         Ok(Read::Answer("GREEN".into()))
     );
-    let send = calls.send(shell(), &id, "again");
+    let follow_up = calls.send(shell(), &id, "again");
     let resume = async {
         let third = opening(&mut rx).await;
         assert_eq!(third.ctx.resume.as_deref(), Some("ses_one"));
         third.opened.send(()).unwrap();
         third.ctx.session
     };
-    let (sent, session) = tokio::join!(send, resume);
+    let (sent, session) = tokio::join!(follow_up, resume);
     assert_eq!(sent, Ok(Sent::Delivered));
     calls.session_ended(session, Some(0), answer("ses_other", "wrong"));
     let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
