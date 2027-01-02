@@ -244,7 +244,11 @@ impl BoundHostExec for WatchedBound {
     fn git_config_pin<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<PathPin, ExecError>> {
         (self.hook)(&ExecRequest::new(vec!["pin-config".into()]));
         Box::pin(async move {
-            let file = self.inner.inspect_file(path).await?.unwrap();
+            let file = self
+                .inner
+                .inspect_file(path)
+                .await?
+                .ok_or_else(|| ExecError::ScopeChanged("Missing Git config".into()))?;
             Ok(PathPin::RemoteGitConfig {
                 path: path.into(),
                 id: file.id,
@@ -493,7 +497,22 @@ async fn fixture_of(format: &str, hook: impl Fn(&ExecRequest) + Send + Sync + 's
 
 #[tokio::test]
 async fn a_saved_host_runs_approved_setup_only_while_its_commands_stay() {
-    for changed in [false, true] {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Setup {
+        Skipped,
+        Approved,
+        Changed,
+        Invalid,
+        MissingConfig,
+    }
+    use Setup::{Approved, Changed, Invalid, MissingConfig, Skipped};
+
+    let command = if cfg!(windows) {
+        r#"["C:/unused.exe","setup-marker"]"#
+    } else {
+        r#"["/unused","setup-marker"]"#
+    };
+    for case in [Skipped, Approved, Changed, Invalid, MissingConfig] {
         let created = Arc::new(Mutex::new(None::<PathBuf>));
         let ran = Arc::new(AtomicBool::new(false));
         let hook = {
@@ -503,9 +522,24 @@ async fn a_saved_host_runs_approved_setup_only_while_its_commands_stay() {
                     *created.lock().unwrap() = Some(folder_of(request));
                 } else if has(request, "pin-config")
                     && let Some(repo) = created.lock().unwrap().take()
-                    && changed
                 {
-                    git_sync(&repo, &["config", "tauminus.worktreeSetup", "[]"]);
+                    match case {
+                        Skipped => panic!("config refreshed without setup approval"),
+                        Approved => {}
+                        Changed => {
+                            git_sync(
+                                &repo,
+                                &["config", "--add", "tauminus.worktreeSetup", command],
+                            );
+                        }
+                        Invalid => {
+                            git_sync(&repo, &["config", "tauminus.worktreeSetup", "[]"]);
+                        }
+                        MissingConfig => {
+                            std::fs::rename(repo.join(".git/config"), repo.join(".git/saved"))
+                                .unwrap();
+                        }
+                    }
                 }
                 if has(request, "setup-marker") {
                     ran.store(true, Ordering::SeqCst);
@@ -521,11 +555,6 @@ async fn a_saved_host_runs_approved_setup_only_while_its_commands_stay() {
             .await
             .unwrap()
             .project;
-        let command = if cfg!(windows) {
-            r#"["C:/unused.exe","setup-marker"]"#
-        } else {
-            r#"["/unused","setup-marker"]"#
-        };
         git(&f.repo, &["config", "tauminus.worktreeSetup", command]).await;
         git(&f.repo, &["branch", "source"]).await;
         git(&f.repo, &["branch", "--set-upstream-to=source"]).await;
@@ -536,14 +565,23 @@ async fn a_saved_host_runs_approved_setup_only_while_its_commands_stay() {
             .await
             .unwrap();
         let commands = commands.unwrap();
+        let approved = (case != Skipped).then_some(commands.as_slice());
         let (tree, setup) = f
             .projects
-            .create_remote_with_setup(&saved.id, root, &host, "review", &origin, Some(&commands))
+            .create_remote_with_setup(&saved.id, root, &host, "review", &origin, approved)
             .await
             .unwrap();
-        // The command does not exist, so it fails also when it is run.
-        assert!(setup.is_err());
-        assert_eq!(ran.load(Ordering::SeqCst), !changed, "{setup:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), case == Approved, "{setup:?}");
+        match case {
+            Skipped => assert_eq!(setup, Ok(())),
+            Approved => assert!(setup.is_err()), // The command does not exist.
+            Changed => assert_eq!(setup, Err(TaskWorktreeError::SetupChanged.to_string())),
+            Invalid => assert_eq!(setup, Err(TaskWorktreeError::SetupConfig.to_string())),
+            MissingConfig => {
+                assert!(setup.is_err());
+                std::fs::rename(f.repo.join(".git/saved"), f.repo.join(".git/config")).unwrap();
+            }
+        }
         let path = Path::new(tree.path.as_str());
         assert!(registered(&f.repo, path).await);
         assert!(tree.identity.is_some());

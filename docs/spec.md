@@ -1609,6 +1609,12 @@ The app can update itself. It only checks agent CLIs on a host.
   Each starts with an absolute executable path. The desktop displays the exact arguments
   and destination before creation. Choose Create and run setup, Create without setup,
   or Cancel. Setup stops at the first failed command and keeps the checkout.
+  On a saved host, Git may write an upstream to the source repository's
+  config when it registers the checkout. **Create without setup** drops
+  the config pin, checks the remaining source pins and runs no setup.
+  Only **Create and run setup** refreshes the config pin and compares the
+  commands with the ones approved. If the refresh fails or the commands
+  changed, the checkout stays and no setup runs.
 - A worktree is created on the user's action, from New tab, from the palette or
   from an issue (section 29, deferred to #809). It shows in the tree under its
   project.
