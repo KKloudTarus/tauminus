@@ -389,7 +389,9 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
     };
     let host = request.host.clone();
     let mut link = super::launch_link(&hosts, &links, &host).await?;
-    request.mode = super::policy::interactive_mode(agents.state_store.as_ref(), &request).await;
+    request.mode =
+        super::policy::interactive_mode(agents.state_store.as_ref(), &request, parts.is_some())
+            .await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -406,25 +408,26 @@ pub(crate) async fn open_agent<R: tauri::Runtime>(
         tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
             .map_err(launch_error)?
     };
-    let mut plan = Launcher::new(Arc::new(PreflightInventory(
+    let launcher = Launcher::new(Arc::new(PreflightInventory(
         Arc::clone(preflight_book),
         agents.state_store.clone(),
-    )))
-    .plan(
-        &host,
-        match &host {
-            HostRef::Saved(id) => id.as_str(),
-            HostRef::Local => "This computer",
-        },
-        &launch_request(
-            &request,
-            &token,
-            &session_slot,
-            family,
-            conversation.new_id(),
-        ),
-    )
-    .await
+    )));
+    let host_name = match &host {
+        HostRef::Saved(id) => id.as_str(),
+        HostRef::Local => "This computer",
+    };
+    let launch = launch_request(
+        &request,
+        &token,
+        &session_slot,
+        family,
+        conversation.new_id(),
+    );
+    let mut plan = if parts.is_some() {
+        launcher.plan_worker(&host, host_name, &launch).await
+    } else {
+        launcher.plan(&host, host_name, &launch).await
+    }
     .map_err(|error| match error {
         tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
         other => launch_error(other),
