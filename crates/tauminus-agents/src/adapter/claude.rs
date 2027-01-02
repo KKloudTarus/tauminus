@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::fmt;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::json;
+use tauminus_app::ports::{
+    AgentAdapter, BoxFuture, Delivery, Hook, HookReply, LaunchCtx, LaunchParts,
+};
+use tauminus_domain::agent_call::{AgentEvent, Reason};
+use tauminus_domain::agent_launch::AgentCli;
+#[cfg(windows)]
+use uds_windows::UnixStream;
+
+use crate::runtime::plain_conversation;
+
+const SOCKET: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
+const TOKEN: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
+
+/// One Claude Code launch.
+#[derive(Default)]
+pub struct Claude {
+    inbox: Mutex<Option<(String, String)>>,
+}
+
+impl fmt::Debug for Claude {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Claude").finish_non_exhaustive()
+    }
+}
+
+fn settings(helper: &str) -> Vec<u8> {
+    let mut hooks = json!({});
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "Interrupt",
+    ] {
+        hooks[event] = json!([{"hooks":[{
+            "type": "command",
+            "command": helper,
+            "args": ["hook", "claude", event, "--env", SOCKET, "--env", TOKEN]
+        }]}]);
+    }
+    let mut allow = Vec::new();
+    for tool in ["Bash"]
+        .into_iter()
+        .chain(cfg!(windows).then_some("PowerShell"))
+    {
+        for op in ["ls", "wait", "read", "guide"] {
+            allow.push(format!("{tool}(tauminus {op} *)"));
+        }
+    }
+    json!({"permissions": {"allow": allow}, "hooks": hooks})
+        .to_string()
+        .into_bytes()
+}
+
+impl AgentAdapter for Claude {
+    fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>> {
+        Box::pin(async move {
+            let mut args = Vec::new();
+            if ctx.headless {
+                args.push("-p".into());
+            }
+            if let Some(id) = &ctx.resume {
+                if !crate::is_conversation_uuid(id) {
+                    return Err("Invalid Claude Code conversation ID".into());
+                }
+                args.extend(["--resume".into(), id.clone()]);
+            } else if let Some(id) = plain_conversation(AgentCli::ClaudeCode, &ctx.user_args)
+                .map_err(|error| error.to_string())?
+                .new_id()
+            {
+                args.extend(["--session-id".into(), id]);
+            }
+            args.extend(["--settings".into(), "claude.json".into()]);
+            if ctx.headless {
+                args.push(ctx.task.clone().ok_or("Missing headless task")?);
+            }
+            Ok(LaunchParts {
+                task_in_args: ctx.headless,
+                args,
+                files: vec![("claude.json".into(), settings(&ctx.helper))],
+                ..LaunchParts::default()
+            })
+        })
+    }
+
+    fn hook(&self, hook: &Hook, intro: &str, _: &[String]) -> Result<HookReply, String> {
+        let address = hook
+            .env
+            .get(SOCKET)
+            .map(|s| s.strip_prefix("uds:").unwrap_or(s));
+        let credentials = address
+            .zip(hook.env.get(TOKEN))
+            .filter(|(path, token)| !path.is_empty() && !token.is_empty())
+            .map(|(path, token)| (path.to_owned(), token.clone()));
+        *self.inbox.lock().unwrap() = credentials;
+        if hook.event == "StopFailure" {
+            let error = hook.payload["error"]
+                .as_str()
+                .ok_or("Missing Claude Code error")?;
+            return Ok(HookReply {
+                event: Some(AgentEvent::Stopped(Reason::Error(error.into()), None)),
+                turn: super::turn(hook),
+                ..HookReply::default()
+            });
+        }
+        super::reply(hook, intro)
+    }
+
+    fn deliver<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Delivery, String>> {
+        Box::pin(async move {
+            let (path, token) = self
+                .inbox
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("Claude Code inbox is unavailable")?;
+            let sender = text
+                .strip_prefix("[tauminus from ")
+                .and_then(|s| s.split_once("]\n"))
+                .map(|(name, _)| name)
+                .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .ok_or("Missing Tauminus sender")?;
+            let content = format!(
+                "<cross-session-message from-name=\"{sender}\">\n{text}\n</cross-session-message>"
+            );
+            let auth = json!({"type":"auth","token":token});
+            let message = json!({"type":"user","message":{"role":"user","content":content}});
+            tokio::task::spawn_blocking(move || {
+                let mut socket = UnixStream::connect(path)?;
+                socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                write!(socket, "{auth}\n{message}\n")
+            })
+            .await
+            .map_err(|_| "Claude Code inbox worker stopped")?
+            .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
+            Ok(Delivery::Delivered)
+        })
+    }
+}

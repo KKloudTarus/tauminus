@@ -6,6 +6,7 @@
 //! plans and capability matrix of each agent CLI, and the identity and
 //! conversation of a launch.
 
+pub mod adapter;
 pub mod capability;
 pub mod config_entry;
 pub mod launch;

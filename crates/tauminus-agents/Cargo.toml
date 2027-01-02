@@ -26,6 +26,10 @@ tracing.workspace = true
 unicode-width.workspace = true
 vte.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Same MIT implementation of AF_UNIX used by the holder.
+uds_windows = "=1.2.1"
+
 [dev-dependencies]
 tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
