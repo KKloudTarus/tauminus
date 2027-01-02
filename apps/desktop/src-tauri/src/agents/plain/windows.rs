@@ -2770,7 +2770,10 @@ mod tests {
                 TerminalSize::new(80, 24).unwrap(),
                 (
                     tauminus_domain::SessionId::new(1),
-                    tauminus_app::ports::HeldNote::default(),
+                    tauminus_app::ports::HeldNote {
+                        full_access: true,
+                        ..Default::default()
+                    },
                 ),
             )
             .await
