@@ -569,6 +569,39 @@ async fn opencode_headless_decodes_at_exit_and_resumes_the_same_worker() {
 }
 
 #[tokio::test]
+async fn opencode_headless_error_discards_partial_text_even_on_successful_exit() {
+    let partial = json!({"type":"text","sessionID":"ses_one","part":{"text":"partial"}});
+    let fallback = "OpenCode execution failed".to_owned();
+    for (error, expected) in [
+        (
+            json!({"type":"unknown","message":"model unavailable","data":"private"}),
+            "model unavailable".into(),
+        ),
+        (json!({"message":"文".repeat(2001)}), "文".repeat(2000)),
+        (json!({"data":{"message":"private"}}), fallback.clone()),
+        (json!({"message":"  "}), fallback),
+    ] {
+        let (calls, id, mut rx) = start("opencode", true).await;
+        let first = opening(&mut rx).await;
+        first.opened.send(()).unwrap();
+        let event = json!({"type":"error","sessionID":"ses_one","message":"private","error":error});
+        calls.session_ended(
+            first.ctx.session,
+            Some(0),
+            Some(format!("{partial}\n{event}")),
+        );
+        let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+            panic!()
+        };
+        let report = status.report.unwrap();
+        assert_eq!(report.reason, "error");
+        assert_eq!(report.answer, None);
+        assert_eq!(report.detail, Some(expected));
+        assert!(calls.read(shell(), &id).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn opencode_never_uses_broken_json_as_a_headless_answer() {
     let valid = json!({"type":"text","sessionID":"ses_one","part":{"text":"secret"}}).to_string();
     for output in [

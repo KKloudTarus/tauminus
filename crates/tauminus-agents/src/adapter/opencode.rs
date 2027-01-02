@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
-use tauminus_domain::agent_call::{AgentEvent, Reason};
+use tauminus_domain::agent_call::{AgentEvent, MAX_REPORT_CHARS, Reason};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -115,8 +115,16 @@ impl AgentAdapter for OpenCode {
                 return Err(INVALID.into());
             }
             let event: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
-            if event["type"].as_str().ok_or(INVALID)? != "text" {
-                continue;
+            match event["type"].as_str().ok_or(INVALID)? {
+                "error" => {
+                    let message = event["error"]["message"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or(FAILED);
+                    return Err(message.chars().take(MAX_REPORT_CHARS).collect());
+                }
+                "text" => {}
+                _ => continue,
             }
             let id = event["sessionID"]
                 .as_str()
@@ -159,6 +167,7 @@ impl AgentAdapter for OpenCode {
 const DEADLINE: Duration = Duration::from_secs(10);
 const REQUIRED: &str = "OpenCode 2.6.3 with serve --stdio is required";
 const LOST: &str = "OpenCode server connection lost";
+const FAILED: &str = "OpenCode execution failed";
 
 #[derive(Default)]
 struct Check {
@@ -488,7 +497,7 @@ impl Api {
             }
             "session.execution.succeeded" => Reason::Finished,
             "session.execution.interrupted" => Reason::Esc,
-            "session.execution.failed" => Reason::Error("OpenCode execution failed".into()),
+            "session.execution.failed" => Reason::Error(FAILED.into()),
             _ => return,
         };
         let Some(turn) = run.turn.take() else {
@@ -533,7 +542,9 @@ impl Api {
             let detail = idle["error"]["message"]
                 .as_str()
                 .filter(|s| !s.is_empty() && !s.contains(&self.password))
-                .map_or(reason, |s| Reason::Error(s.chars().take(2000).collect()));
+                .map_or(reason, |s| {
+                    Reason::Error(s.chars().take(MAX_REPORT_CHARS).collect())
+                });
             return AgentEvent::Stopped(detail, None);
         }
         let answer = items
