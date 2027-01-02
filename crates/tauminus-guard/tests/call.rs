@@ -596,3 +596,63 @@ async fn a_process_started_from_the_terminals_shell_is_the_same_caller() {
         SessionId::parse(SESSION).unwrap()
     );
 }
+
+#[tokio::test]
+async fn opencode_headless_launch_preserves_the_helper_request() {
+    use tauminus_agents::adapter::OpenCode;
+    use tauminus_app::ports::{AgentAdapter, LaunchCtx};
+    use tauminus_domain::HostRef;
+    use tauminus_domain::agent_call::marked;
+    use tauminus_domain::agent_launch::LaunchToken;
+
+    let app = Listening::new();
+    let task = "Review \"文\".\nThen stop.";
+    let words = [
+        "start",
+        "opencode",
+        "--headless",
+        task,
+        "--",
+        "--model",
+        "a b",
+        "",
+    ];
+    assert_eq!(app.run(&words).await, printed("78ef105c opening\n"));
+    let Call::Start(start) = app.app.last() else {
+        panic!()
+    };
+    assert_eq!(start.cli, "opencode");
+    let ctx = LaunchCtx {
+        session: SessionId::new(1),
+        token: LaunchToken::from_bytes([1; 16]),
+        host: HostRef::Local,
+        folder: start.folder,
+        program: start.cli,
+        helper: HELPER.into(),
+        user_args: start.args,
+        intro: String::new(),
+        task: Some(marked(&SESSION[..8], &start.task)),
+        headless: start.headless,
+        resume: None,
+    };
+    let adapter = OpenCode::new(Arc::new(|_, _| panic!()), |_, _, _| panic!());
+    let parts = adapter.launch(&ctx).await.unwrap();
+    assert!(parts.task_in_args && parts.env.is_empty() && parts.files.is_empty());
+    let args = parts
+        .args
+        .into_iter()
+        .chain(ctx.user_args)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        args,
+        [
+            "run",
+            "--format",
+            "json",
+            &format!("[tauminus from 4f1c09a2]\n{task}"),
+            "--model",
+            "a b",
+            ""
+        ]
+    );
+}

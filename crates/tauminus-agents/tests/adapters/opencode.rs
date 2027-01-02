@@ -90,16 +90,21 @@ pub(super) async fn respond(mut socket: TcpStream, status: u16, body: &str) {
     socket.write_all(response.as_bytes()).await.unwrap();
 }
 
-pub(super) async fn handshake(http: &TcpListener, token: &str, intro: Option<&str>) -> TcpStream {
+pub(super) async fn handshake(
+    http: &TcpListener,
+    token: &str,
+    intro: Option<&str>,
+    session: &str,
+) -> TcpStream {
     let (socket, body) = request(http, "POST /api/session").await;
     assert_eq!(
         body,
         json!({"id":format!("ses_tm{token}"),"location":{"directory":context().folder}})
     );
-    respond(socket, 200, &json!({"data":{"id":SESSION}}).to_string()).await;
+    respond(socket, 200, &json!({"data":{"id":session}}).to_string()).await;
     let (socket, body) = request(
         http,
-        &format!("PUT /api/experimental/session/{SESSION}/instructions/entries/tauminus"),
+        &format!("PUT /api/experimental/session/{session}/instructions/entries/tauminus"),
     )
     .await;
     if let Some(intro) = intro {
@@ -112,6 +117,7 @@ pub(super) async fn handshake(http: &TcpListener, token: &str, intro: Option<&st
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: hello\n\n").await.unwrap();
     stream
 }
+
 impl Server {
     async fn new() -> Self {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -131,9 +137,13 @@ impl Server {
     }
 
     async fn open(&mut self) -> (TcpStream, LaunchParts) {
+        self.open_as(SESSION).await
+    }
+
+    async fn open_as(&mut self, session: &str) -> (TcpStream, LaunchParts) {
         let ctx = context();
         let launch = self.adapter.launch(&ctx);
-        let replies = handshake(&self.http, ctx.token.as_str(), Some(&ctx.intro));
+        let replies = handshake(&self.http, ctx.token.as_str(), Some(&ctx.intro), session);
         let (parts, stream) = tokio::join!(launch, replies);
         let parts = parts.unwrap();
         assert_eq!(
@@ -142,7 +152,7 @@ impl Server {
                 "--server",
                 &format!("http://{}", self.http.local_addr().unwrap()),
                 "--session",
-                SESSION
+                session
             ]
         );
         assert!(parts.files.is_empty() && !parts.task_in_args);
@@ -154,7 +164,7 @@ impl Server {
         assert!(!parts.args.iter().any(|arg| arg.contains(password)));
         assert_eq!(
             self.next().await,
-            (AgentEvent::Started(SESSION.into()), None)
+            (AgentEvent::Started(session.into()), None)
         );
         (stream, parts)
     }
@@ -255,7 +265,7 @@ async fn opencode_refuses_untrusted_or_missing_greetings() {
 }
 
 async fn event(stream: &mut TcpStream, kind: &str, seq: u64, data: Value) {
-    let payload = json!({"id":format!("evt_{seq}"),"type":kind,"data":data,"durable":{"seq":seq,"aggregateID":SESSION,"version":1}});
+    let payload = json!({"id":format!("evt_{seq}"),"type":kind,"data":data,"durable":{"seq":seq,"aggregateID":data["sessionID"],"version":1}});
     stream
         .write_all(format!("data: {payload}\r\n\r\n").as_bytes())
         .await
@@ -406,10 +416,7 @@ async fn an_oversized_stream_cannot_deliver_again() {
     server.lost(&mut stream).await;
 }
 
-#[tokio::test]
-async fn only_the_checked_inbox_and_its_answer_count_as_settings_evidence() {
-    let mut server = Server::new().await;
-    let (mut stream, _) = server.open().await;
+async fn send_check(server: &Server) -> Value {
     let task = "[tauminus from Settings]\nReply with the word OK. Do not use any tools.";
     let post = async {
         let (socket, body) = request(
@@ -423,6 +430,14 @@ async fn only_the_checked_inbox_and_its_answer_count_as_settings_evidence() {
     let (id, result) = tokio::join!(post, server.adapter.deliver(task));
     assert_eq!(result, Ok(Delivery::Delivered));
     assert_eq!(server.adapter.check(), (false, false));
+    id
+}
+
+#[tokio::test]
+async fn only_the_checked_inbox_and_its_answer_count_as_settings_evidence() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let id = send_check(&server).await;
     event(
         &mut stream,
         "session.inbox.delivered",
@@ -527,4 +542,75 @@ async fn slow_partial_frames_have_a_deadline() {
     }
     tokio::time::resume();
     server.lost(&mut stream).await;
+}
+
+#[tokio::test]
+async fn simultaneous_sessions_filter_the_same_events_independently() {
+    let (mut left, mut right) = tokio::join!(Server::new(), Server::new());
+    let ((mut a, first), (mut b, second)) = tokio::join!(left.open(), right.open_as("ses_second"));
+    assert!(first.env[0].1 != second.env[0].1);
+    for stream in [&mut a, &mut b] {
+        execution(stream, "started", 1).await;
+        event(
+            stream,
+            "session.execution.started",
+            2,
+            json!({"sessionID":"ses_second"}),
+        )
+        .await;
+        execution(stream, "interrupted", 3).await;
+        event(
+            stream,
+            "session.execution.interrupted",
+            4,
+            json!({"sessionID":"ses_second"}),
+        )
+        .await;
+    }
+    for (server, id) in [(&mut left, "evt_1"), (&mut right, "evt_2")] {
+        assert_eq!(server.next().await, working(id));
+        assert_eq!(
+            server.next().await,
+            (AgentEvent::Stopped(Reason::Esc, None), Some(id.into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_in_a_later_turn_cannot_complete_a_settings_check() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    let id = send_check(&server).await;
+    event(
+        &mut stream,
+        "session.inbox.delivered",
+        1,
+        json!({"sessionID":SESSION,"inboxID":id}),
+    )
+    .await;
+    assert_eq!(server.next().await, working("evt_1"));
+    execution(&mut stream, "interrupted", 2).await;
+    assert_eq!(
+        server.next().await,
+        (AgentEvent::Stopped(Reason::Esc, None), Some("evt_1".into()))
+    );
+    execution(&mut stream, "started", 3).await;
+    assert_eq!(server.next().await, working("evt_3"));
+    execution(&mut stream, "succeeded", 4).await;
+    messages(
+        &server,
+        json!([
+            {"type":"idle","id":"msg_4","outcome":"succeeded"},
+            {"type":"assistant","finish":"stop","content":[{"type":"text","text":"OK"}]}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        server.next().await,
+        (
+            AgentEvent::Stopped(Reason::Finished, Some("OK".into())),
+            Some("evt_3".into())
+        )
+    );
+    assert_eq!(server.adapter.check(), (true, false));
 }

@@ -607,7 +607,7 @@ async fn opencode_refused_first_task_and_sending_during_permission() {
         let expected = job.args.clone();
         let id = calls.start(shell(), job).await.unwrap();
         let token = LaunchToken::from_bytes([1; 16]);
-        let mut stream = handshake(&http, token.as_str(), None).await;
+        let mut stream = handshake(&http, token.as_str(), None, SESSION).await;
         let launch = opening(&mut rx).await;
         let session = launch.ctx.session;
         assert_eq!(launch.ctx.user_args, expected);
