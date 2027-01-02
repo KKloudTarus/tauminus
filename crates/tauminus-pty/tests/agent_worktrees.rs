@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
-    ExecRequest, FolderProblem, FolderScan, GitIndexFingerprint, HostExec, HostFolders, HostStore,
-    LocalSetupDispatch, PathPin, PinnedFile, ProjectStore, StoreError, StoreLock, StoreVersion,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutOutcome, CheckoutRemoval, DirIdentity,
+    ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, GitIndexFingerprint, HostExec,
+    HostFolders, HostStore, LocalSetupDispatch, PathPin, PinnedFile, ProjectStore, StoreError,
+    StoreLock, StoreVersion,
 };
 use tauminus_app::{AgentWorktree, AgentWorktreeEnd, HostBook, Projects, TaskWorktreeError};
 use tauminus_domain::{
@@ -27,6 +28,7 @@ use tokio::sync::watch;
 struct MemoryProjects {
     saved: Mutex<ProjectList>,
     next: AtomicUsize,
+    writers: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ProjectStore for MemoryProjects {
@@ -39,7 +41,12 @@ impl ProjectStore for MemoryProjects {
         id: &'a ProjectId,
     ) -> BoxFuture<'a, Result<(StoreLock, Option<Project>), StoreError>> {
         let project = self.saved.lock().unwrap().get(id).cloned();
-        Box::pin(async move { Ok((Box::new(()) as _, project)) })
+        Box::pin(async move {
+            Ok((
+                Box::new(Arc::clone(&self.writers).lock_owned().await) as _,
+                project,
+            ))
+        })
     }
 
     fn hold_membership<'a>(
@@ -134,6 +141,7 @@ impl HostFolders for AnyFolder {
 }
 
 type Hook = Arc<dyn Fn(&ExecRequest) + Send + Sync>;
+type Recovery = Arc<Mutex<Option<BoxFuture<'static, Result<(), ExecError>>>>>;
 
 const REMOVING: &str = "remove-checkout";
 const LOCKED: &str = "lock-index";
@@ -141,6 +149,7 @@ const LOCKED: &str = "lock-index";
 struct Watched {
     inner: LocalHost,
     hook: Hook,
+    recovery: Recovery,
 }
 
 impl HostExec for Watched {
@@ -166,6 +175,7 @@ impl HostExec for Watched {
                 generation,
                 inner,
                 hook,
+                recovery: Arc::clone(&self.recovery),
             }) as Arc<dyn BoundHostExec>)
         })
     }
@@ -189,6 +199,7 @@ struct WatchedBound {
     generation: Option<u64>,
     inner: Arc<dyn BoundHostExec>,
     hook: Hook,
+    recovery: Recovery,
 }
 
 impl BoundHostExec for WatchedBound {
@@ -291,7 +302,10 @@ impl BoundHostExec for WatchedBound {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
+        if let Some(recover) = self.recovery.lock().unwrap().take() {
+            return Box::pin(async move { (0, Ok(CheckoutOutcome::Recover(recover))) });
+        }
         (self.hook)(&ExecRequest::new(vec![
             REMOVING.into(),
             removal.folder.into(),
@@ -396,6 +410,7 @@ fn deleting_private(request: &ExecRequest) -> Option<&str> {
 }
 
 struct Fixture {
+    recovery: Recovery,
     _scratch: tempfile::TempDir,
     scratch: PathBuf,
     repo: PathBuf,
@@ -439,12 +454,14 @@ async fn fixture_of(format: &str, hook: impl Fn(&ExecRequest) + Send + Sync + 's
     git(&repo, &["add", "."]).await;
     git(&repo, &["commit", "-qm", "base"]).await;
     let hosts = Arc::new(HostBook::open(Arc::new(SavedHost)).await.unwrap());
+    let recovery = Recovery::default();
     let projects = Projects::open(
         Arc::new(MemoryProjects::default()),
         Arc::new(AnyFolder),
         Arc::new(Watched {
             inner: LocalHost::new(),
             hook: Arc::new(hook),
+            recovery: Arc::clone(&recovery),
         }),
         hosts,
         None,
@@ -462,6 +479,7 @@ async fn fixture_of(format: &str, hook: impl Fn(&ExecRequest) + Send + Sync + 's
         .await
         .unwrap();
     Fixture {
+        recovery,
         _scratch: tmp,
         scratch,
         repo,
@@ -1034,7 +1052,7 @@ async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
     let file = deeper.join("late");
     std::fs::write(&file, "late").unwrap();
     let held = remove(&pins(identity).await).await;
-    assert!(!held.unwrap());
+    assert!(matches!(held.unwrap(), CheckoutOutcome::Kept));
     assert!(whole() && file.is_file());
     std::fs::remove_file(&file).unwrap();
 
@@ -1042,7 +1060,7 @@ async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
     let link = folder.join("link");
     link_folder(&target, &link);
     let held = remove(&pins(identity).await).await;
-    assert!(!held.unwrap());
+    assert!(matches!(held.unwrap(), CheckoutOutcome::Kept));
     assert!(whole() && target.join("inside").is_dir());
     assert!(admin.join("index.lock").is_file() && !aside.exists());
     #[cfg(unix)]
@@ -1050,7 +1068,10 @@ async fn the_host_removes_a_checkout_and_no_file_it_was_not_given() {
     #[cfg(windows)]
     std::fs::remove_dir(&link).unwrap();
 
-    assert!(remove(&pins(identity).await).await.unwrap());
+    assert!(matches!(
+        remove(&pins(identity).await).await.unwrap(),
+        CheckoutOutcome::Removed
+    ));
     assert!(!folder.exists());
 }
 
@@ -2254,6 +2275,39 @@ async fn a_checkout_switched_as_its_settings_are_read_is_not_reported_made() {
     let kept = Path::new(&path);
     assert!(registered(&f.repo, kept).await);
     assert_eq!(std::fs::read(kept.join(".env")).unwrap(), b"SECRET=1\n");
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "macOS keeps every checkout")]
+async fn waiting_for_a_save_does_not_block_another_checkout() {
+    let f = fixture(|_| {}).await;
+    let made = f.create("late").await;
+    let admin = git(
+        Path::new(made.tree.path.as_str()),
+        &["rev-parse", "--absolute-git-dir"],
+    )
+    .await;
+    let lock = Path::new(&admin).join("index.lock");
+    let (waiting, ready) = tokio::sync::oneshot::channel();
+    let (release, writer) = tokio::sync::oneshot::channel();
+    *f.recovery.lock().unwrap() = Some(Box::pin(async move {
+        waiting.send(()).unwrap();
+        writer.await.unwrap();
+        Ok(())
+    }));
+    let finish = f.projects.finish_agent_worktree(&made);
+    tokio::pin!(finish);
+    tokio::select! {
+        result = &mut finish => panic!("{result:?}"),
+        result = ready => result.unwrap(),
+    }
+    assert!(lock.is_file());
+    let other = tokio::time::timeout(std::time::Duration::from_secs(5), f.create("other")).await;
+    release.send(()).unwrap();
+    let end = finish.await;
+    assert!(matches!(end, AgentWorktreeEnd::Kept { .. }), "{end:?}");
+    assert!(!lock.exists());
+    assert!(other.is_ok(), "waiting for a save blocked another checkout");
 }
 
 #[tokio::test]

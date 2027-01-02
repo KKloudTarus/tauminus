@@ -17,8 +17,8 @@ use super::{Projects, ProjectsError};
 use crate::ProjectScope;
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
-    BoundHostExec, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput, ExecRequest,
-    PathPin, PinnedFile, ProjectFs, ProjectStore, StoreLock, sha256_hex,
+    BoundHostExec, CheckoutFiles, CheckoutOutcome, CheckoutRemoval, DirIdentity, ExecError,
+    ExecOutput, ExecRequest, PathPin, PinnedFile, ProjectFs, ProjectStore, StoreLock, sha256_hex,
 };
 
 /// Bytes of `git ls-files` output for one checkout.
@@ -2017,7 +2017,7 @@ async fn empty_checkout(
     (base, settings): (&str, Option<&str>),
     pins: &[PathPin],
     writers: StoreLock,
-) -> Result<(StoreLock, StoreLock), TaskWorktreeError> {
+) -> Result<(StoreLock, Option<StoreLock>), TaskWorktreeError> {
     let host = Arc::clone(host);
     let place = place.clone();
     let base = base.to_owned();
@@ -2035,6 +2035,7 @@ async fn empty_checkout(
         if owner.is_closed() {
             return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
         }
+        let mut writers = Some(writers);
         let mut deleted = 0;
         let mut result = async {
             same_content(bound, &place, &scratch, &base, &pins).await?;
@@ -2053,8 +2054,16 @@ async fn empty_checkout(
             let (count, gone) = bound.remove_checkout(removal).await;
             deleted = count;
             match gone {
-                Ok(true) => Ok(guard),
-                Ok(false) => {
+                Ok(CheckoutOutcome::Removed) => Ok(guard),
+                Ok(CheckoutOutcome::Recover(recover)) => {
+                    // The checkout must stay. Don't block writes to every project on a late save.
+                    drop(writers.take());
+                    recover.await.map_err(not_removed)?;
+                    drop(guard);
+                    idle_checkout(bound, &admin, (&base, settings.as_deref())).await?;
+                    Err(TaskWorktreeError::Dirty)
+                }
+                Ok(CheckoutOutcome::Kept) => {
                     drop(guard);
                     idle_checkout(bound, &admin, (&base, settings.as_deref())).await?;
                     Err(TaskWorktreeError::Dirty)

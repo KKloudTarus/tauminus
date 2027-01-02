@@ -4293,6 +4293,23 @@ pub type LocalSetupDispatch =
 /// Files as (path relative to the checkout, digest of identity, kind, mode and content).
 pub type CheckoutFiles = Vec<(Vec<u8>, String)>;
 
+pub enum CheckoutOutcome {
+    Removed,
+    Kept,
+    /// The checkout stays. Release shared locks before waiting for the writer's save.
+    Recover(BoxFuture<'static, Result<(), ExecError>>),
+}
+
+impl fmt::Debug for CheckoutOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Removed => "Removed",
+            Self::Kept => "Kept",
+            Self::Recover(_) => "Recover",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CheckoutRemoval<'a> {
     pub folder: &'a str,
@@ -4420,14 +4437,14 @@ pub trait BoundHostExec: Send + Sync + 'static {
     }
 
     /// Removes a checkout with its unchanged files, `.git` link and empty folders, and leaves
-    /// its Git directory under another name, where no other command writes. `false` when a
+    /// its Git directory under another name, where no other command writes. `Kept` when a
     /// file changed, the folder holds any other file or the Git directory an operation: they,
     /// the link and the Git directory stay. Also returns how many of the files it deleted, from
     /// the first on. When the checkout stays, they are the caller's to restore.
     fn remove_checkout<'a>(
         &'a self,
         _removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
         Box::pin(async {
             let error = "guarded checkout removal unavailable".into();
             (0, Err(ExecError::Unresolved(error)))

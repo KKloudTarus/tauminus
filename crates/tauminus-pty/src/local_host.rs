@@ -14,10 +14,10 @@ use std::time::Duration;
 #[cfg(windows)]
 use process_job::Child;
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
-    ExecRequest, FolderProblem, FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec,
-    HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit,
-    PathPin, PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutOutcome, CheckoutRemoval, DirIdentity,
+    ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, GitIndexTransaction,
+    GitReadSnapshot, HostExec, HostFolders, MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES,
+    MAX_SCAN, OutputLimit, PathPin, PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
 };
 use tauminus_app::search_path;
 use tauminus_domain::{HostPath, HostRef, OsFamily};
@@ -260,7 +260,7 @@ impl BoundHostExec for LocalBoundExec {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
         let CheckoutRemoval {
             folder,
             admin,
@@ -546,7 +546,7 @@ fn remove_checkout(
     (files, deleted): (&[(Vec<u8>, String)], &mut usize),
     made: (&str, Option<&str>),
     pins: &[PathPin],
-) -> Result<bool, ExecError> {
+) -> Result<CheckoutOutcome, ExecError> {
     let link = folder.join(".git");
     let changed = || ExecError::ScopeChanged("The checkout link changed.".into());
     let pinned = |folder: &Path| {
@@ -563,8 +563,9 @@ fn remove_checkout(
     }
     verify_pins(pins)?;
     let held = folder.join(aside.file_name().ok_or_else(changed)?);
-    if !removal::remove_files(folder, files, &held, deleted).map_err(not_removed)? {
-        return Ok(false);
+    let outcome = removal::remove_files(folder, files, &held, deleted).map_err(not_removed)?;
+    if !matches!(outcome, CheckoutOutcome::Removed) {
+        return Ok(outcome);
     }
     for entry in std::fs::read_dir(folder).map_err(not_removed)? {
         let entry = entry.map_err(not_removed)?;
@@ -605,7 +606,13 @@ fn remove_checkout(
             ))
         })?;
     }
-    removed
+    removed.map(|gone| {
+        if gone {
+            CheckoutOutcome::Removed
+        } else {
+            CheckoutOutcome::Kept
+        }
+    })
 }
 
 const INDEX_LOCK: &str = "index.lock";

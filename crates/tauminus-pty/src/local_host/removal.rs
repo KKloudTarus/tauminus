@@ -9,7 +9,7 @@ use std::io::{Error, ErrorKind, Read as _, Result};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
-use tauminus_app::ports::{CheckoutFiles, DirIdentity};
+use tauminus_app::ports::{CheckoutFiles, CheckoutOutcome, DirIdentity};
 
 #[cfg(not(target_os = "linux"))]
 use crate::move_local_exclusive as move_exclusive;
@@ -35,111 +35,122 @@ pub(super) fn files(folder: &Path, listed: &[u8]) -> Result<CheckoutFiles> {
     Ok(files)
 }
 
-/// `false` when a file is not as in `files`. It stays, and so do the ones after it. `deleted`
+/// Stop at the first changed file. It stays, and so do the ones after it. `deleted`
 /// counts the ones before it, which are gone.
 pub(super) fn remove_files(
     folder: &Path,
     files: &[(Vec<u8>, String)],
     held: &Path,
     deleted: &mut usize,
-) -> Result<bool> {
+) -> Result<CheckoutOutcome> {
     for (name, checked) in files {
-        if !remove_file(folder, &place(folder, name)?, checked, held)
-            .map_err(|error| named(name, &error))?
-        {
-            return Ok(false);
+        let outcome = remove_file(folder, &place(folder, name)?, checked, held)
+            .map_err(|error| named(name, &error))?;
+        if !matches!(outcome, CheckoutOutcome::Removed) {
+            return Ok(outcome);
         }
         *deleted += 1;
     }
-    Ok(true)
+    Ok(CheckoutOutcome::Removed)
 }
 
-fn remove_file(folder: &Path, path: &Path, checked: &str, held: &Path) -> Result<bool> {
+fn remove_file(folder: &Path, path: &Path, checked: &str, held: &Path) -> Result<CheckoutOutcome> {
     let mut parents = path.ancestors().skip(1).take_while(|at| *at != folder);
     if !parents.all(|at| at.symlink_metadata().is_ok_and(|at| at.is_dir())) {
-        return Ok(false);
+        return Ok(CheckoutOutcome::Kept);
     }
     // A write to the old name makes a new file from here on, which keeps the checkout.
     match move_exclusive(path, held) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CheckoutOutcome::Kept),
         renamed => renamed?,
     }
     // The open file keeps writers away until its name is gone.
     let kept = match state(held) {
         Ok(Some((now, file))) if now == checked && file.as_ref().is_none_or(still_unwritten) => {
             match std::fs::remove_file(held) {
-                Ok(()) => return deleted(file, held, path),
+                Ok(()) => return Ok(deleted(file, held, path)),
                 Err(error) => Err(error),
             }
         }
-        other => other.map(|_| false),
+        other => other.map(|_| CheckoutOutcome::Kept),
     };
     give_back(held, path)?;
     kept
 }
 
-/// `false` when a program came to write to the file just before its deletion. What it wrote is
-/// at `path` then.
+/// Start recovery only when the caller has released the project store.
 #[cfg(target_os = "linux")]
-fn deleted(file: Option<File>, held: &Path, path: &Path) -> Result<bool> {
-    const CHECKS: usize = 600;
+fn deleted(file: Option<File>, held: &Path, path: &Path) -> CheckoutOutcome {
     match file {
         Some(file) if !still_unwritten(&file) => {
-            keep_late_write(file, held, path, CHECKS).map(|()| false)
+            let (held, path) = (held.to_owned(), path.to_owned());
+            CheckoutOutcome::Recover(Box::pin(async move {
+                tokio::task::spawn_blocking(move || keep_late_write(file, &held, &path))
+                    .await
+                    .map_err(|error| {
+                        tauminus_app::ports::ExecError::ScopeChanged(error.to_string())
+                    })?
+                    .map_err(super::not_removed)
+            }))
         }
-        _ => Ok(true),
+        _ => CheckoutOutcome::Removed,
     }
 }
 
 /// Windows refuses the writer instead.
 #[cfg(not(target_os = "linux"))]
-#[expect(clippy::unnecessary_wraps, reason = "it can fail on Linux")]
-fn deleted(file: Option<File>, _: &Path, _: &Path) -> Result<bool> {
+fn deleted(file: Option<File>, _: &Path, _: &Path) -> CheckoutOutcome {
     drop(file);
-    Ok(true)
+    CheckoutOutcome::Removed
 }
 
 /// The writer found the file before it lost its name and waits for the lease. It writes to a
 /// file without a name, which `path` gets a copy of.
-/// shortcut: after `checks` of 50 ms each the copy is made even if the writer still has the
-/// file open. Upgrade once Linux can give a deleted file its name back.
+#[cfg(target_os = "linux")]
+fn keep_late_write(mut file: File, held: &Path, path: &Path) -> Result<()> {
+    use std::os::fd::IntoRawFd as _;
+    let copy = copy_after_close(&mut file, held).map_err(|error| {
+        // This descriptor is the only remaining way to reach the writer's inode.
+        let fd = file.into_raw_fd();
+        let only = format!("/proc/{}/fd/{fd}", std::process::id());
+        let why = format!("{error}. Until Tauminus ends, what a program saved is at {only}");
+        Error::new(error.kind(), why)
+    })?;
+    move_exclusive(&copy, path).map_err(|error| {
+        Error::new(
+            error.kind(),
+            format!("{error}. The saved file is at {}", copy.display()),
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
     reason = "a blocking thread, not an async worker"
 )]
-fn keep_late_write(mut file: File, held: &Path, path: &Path, checks: usize) -> Result<()> {
-    use nix::libc::{F_RDLCK, F_UNLCK};
-    use std::os::fd::IntoRawFd as _;
-    let _ = lease(&file, F_UNLCK);
-    let closed = (0..checks).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        lease(&file, F_RDLCK).is_ok()
-    });
-    let copy = match copy_beside(&mut file, held) {
-        Ok(copy) => copy,
-        Err(error) => {
-            // The handle stays open: it is the only way to the save.
-            let fd = file.into_raw_fd();
-            let only = format!("/proc/{}/fd/{fd}", std::process::id());
-            let why = format!("{error}. Until Tauminus ends, what a program saved is at {only}");
-            return Err(Error::new(error.kind(), why));
+fn copy_after_close(file: &mut File, held: &Path) -> Result<PathBuf> {
+    use nix::libc::{EAGAIN, F_RDLCK, F_UNLCK};
+    loop {
+        if let Err(error) = lease(file, F_UNLCK)
+            && error.raw_os_error() != Some(EAGAIN)
+        {
+            return Err(error);
         }
-    };
-    give_back(&copy, path)?;
-    if closed {
-        return Ok(());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match lease(file, F_RDLCK) {
+            Err(error) if error.raw_os_error() == Some(EAGAIN) => continue,
+            result => result?,
+        }
+        if let Some(copy) = copy_beside(file, held)? {
+            return Ok(copy);
+        }
     }
-    Err(Error::new(
-        ErrorKind::ResourceBusy,
-        "a program still has the deleted file open, and what it saves from now on is not in the \
-         restored copy",
-    ))
 }
 
 /// A whole copy, at `held` or a name after it that nothing has.
 #[cfg(target_os = "linux")]
-fn copy_beside(file: &mut File, held: &Path) -> Result<PathBuf> {
+fn copy_beside(file: &mut File, held: &Path) -> Result<Option<PathBuf>> {
     let mut place = held.to_owned();
     let mut to = loop {
         match File::create_new(&place) {
@@ -154,11 +165,11 @@ fn copy_beside(file: &mut File, held: &Path) -> Result<PathBuf> {
         std::io::copy(file, &mut to)?;
         to.set_permissions(file.metadata()?.permissions())
     })();
-    if let Err(error) = copied {
-        let _ = std::fs::remove_file(&place);
-        return Err(error);
+    if copied.is_err() || !still_unwritten(file) {
+        std::fs::remove_file(&place)?;
+        return copied.map(|()| None);
     }
-    Ok(place)
+    Ok(Some(place))
 }
 
 fn named(name: &[u8], error: &Error) -> Error {
@@ -383,7 +394,10 @@ mod tests {
         let held = folder.join("held");
         write(folder.join("b"), "work");
         let mut deleted = 0;
-        assert!(!remove_files(&folder, &checked, &held, &mut deleted).unwrap());
+        assert!(matches!(
+            remove_files(&folder, &checked, &held, &mut deleted).unwrap(),
+            CheckoutOutcome::Kept
+        ));
         assert_eq!(deleted, 1);
         let mut left: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
@@ -395,7 +409,10 @@ mod tests {
         assert_eq!(std::fs::read(folder.join("sub/c")).unwrap(), b"base");
 
         let rest = files(&folder, b"b\0sub/c\0").unwrap();
-        assert!(remove_files(&folder, &rest, &held, &mut 0).unwrap());
+        assert!(matches!(
+            remove_files(&folder, &rest, &held, &mut 0).unwrap(),
+            CheckoutOutcome::Removed
+        ));
         assert_eq!(std::fs::read_dir(folder.join("sub")).unwrap().count(), 0);
         assert!(files(&folder, b"../outside\0").is_err());
     }
@@ -413,7 +430,10 @@ mod tests {
         let checked = files(&folder, b"sub/c\0").unwrap();
         std::fs::remove_dir_all(folder.join("sub")).unwrap();
         std::os::unix::fs::symlink(&other, folder.join("sub")).unwrap();
-        assert!(!remove_files(&folder, &checked, &folder.join("held"), &mut 0).unwrap());
+        assert!(matches!(
+            remove_files(&folder, &checked, &folder.join("held"), &mut 0).unwrap(),
+            CheckoutOutcome::Kept
+        ));
         assert_eq!(std::fs::read(other.join("c")).unwrap(), b"base");
     }
 
@@ -429,7 +449,10 @@ mod tests {
         let checked = files(&folder, b"sub/c\0").unwrap();
         std::fs::rename(folder.join("sub"), temp.path().join("saved")).unwrap();
         std::fs::rename(&other, folder.join("sub")).unwrap();
-        assert!(!remove_files(&folder, &checked, &folder.join("held"), &mut 0).unwrap());
+        assert!(matches!(
+            remove_files(&folder, &checked, &folder.join("held"), &mut 0).unwrap(),
+            CheckoutOutcome::Kept
+        ));
         assert_eq!(std::fs::read(folder.join("sub/c")).unwrap(), b"base");
     }
 
@@ -468,14 +491,17 @@ mod tests {
         drop(writer);
         write(folder.join("a"), "base");
         // Whoever only reads it loses nothing.
-        assert!(remove_files(folder, &checked, &folder.join("held"), &mut 0).unwrap());
+        assert!(matches!(
+            remove_files(folder, &checked, &folder.join("held"), &mut 0).unwrap(),
+            CheckoutOutcome::Removed
+        ));
         drop(reader);
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_save_that_arrives_during_the_deletion_stays() {
+    #[tokio::test]
+    async fn a_save_that_arrives_during_the_deletion_stays() {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         let temp = tempfile::tempdir().unwrap();
@@ -504,13 +530,62 @@ mod tests {
             if taken {
                 write(&held, "other");
             }
-            assert!(!deleted(Some(file), &held, &path).unwrap());
+            let CheckoutOutcome::Recover(recover) = deleted(Some(file), &held, &path) else {
+                panic!("lost a late writer");
+            };
+            recover.await.unwrap();
             writer.join().unwrap().unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"work");
             assert_eq!(taken, held.exists());
             std::fs::remove_file(&path).unwrap();
         }
         assert_eq!(std::fs::read(&held).unwrap(), b"other");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_broken_lease_discards_the_copy_before_publication() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (path, held) = (temp.path().join("a"), temp.path().join("held"));
+        write(&path, "first");
+        let (mut file, _) = unwritten(&path).unwrap();
+        let refused = File::options()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+        std::fs::remove_file(&path).unwrap();
+        assert!(copy_beside(&mut file, &held).unwrap().is_none());
+        assert!(!held.exists());
+        assert!(!path.exists());
+        keep_late_write(file, &held, &path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_permanent_lease_error_keeps_the_only_descriptor_reachable() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (path, held) = (temp.path().join("a"), temp.path().join("held"));
+        write(&path, "work");
+        let file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH)
+            .open(&path)
+            .unwrap();
+        let mut writer = File::options().append(true).open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let error = keep_late_write(file, &held, &path).unwrap_err();
+        assert!(error.to_string().contains("Bad file descriptor"), "{error}");
+        std::io::Write::write_all(&mut writer, b" again").unwrap();
+        drop(writer);
+        let text = error.to_string();
+        let (_, only) = text.split_once("is at ").unwrap();
+        assert_eq!(std::fs::read(only).unwrap(), b"work again");
+        assert!(!held.exists() && !path.exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -522,7 +597,7 @@ mod tests {
         let file = File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let held = temp.path().join("gone/held");
-        let error = keep_late_write(file, &held, &path, 1).unwrap_err();
+        let error = keep_late_write(file, &held, &path).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
         let text = error.to_string();
         let (_, only) = text.split_once("is at ").unwrap();
@@ -532,7 +607,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_program_that_keeps_a_deleted_file_open_is_told_of() {
+    fn a_second_save_through_a_deleted_file_reaches_the_recovery_path() {
         let temp = tempfile::tempdir().unwrap();
         let (path, held) = (temp.path().join("a"), temp.path().join("held"));
         write(&path, "base");
@@ -540,10 +615,26 @@ mod tests {
         let mut writer = File::options().append(true).open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::io::Write::write_all(&mut writer, b" work").unwrap();
-        let error = keep_late_write(file, &held, &path, 1).unwrap_err();
-        assert!(error.to_string().contains("from now on"), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"base work");
-        drop(writer);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (held, path) = (&held, &path);
+            scope.spawn(move || done.send(keep_late_write(file, held, path)).unwrap());
+            let early = result.recv_timeout(std::time::Duration::from_millis(150));
+            let published = path.exists() || held.exists();
+            std::io::Write::write_all(&mut writer, b" again").unwrap();
+            writer.sync_all().unwrap();
+            drop(writer);
+            assert_eq!(
+                early.unwrap_err(),
+                std::sync::mpsc::RecvTimeoutError::Timeout
+            );
+            assert!(!published);
+            result
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"base work again");
     }
 
     #[cfg(target_os = "linux")]

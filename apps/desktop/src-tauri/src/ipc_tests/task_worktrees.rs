@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use tauminus_app::ports::{
-    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutRemoval, DirIdentity, ExecError, ExecOutput,
-    ExecRequest, HostExec, PinnedFile, ProjectStore, StoreLock,
+    BoundHostExec, BoxFuture, CheckoutFiles, CheckoutOutcome, CheckoutRemoval, DirIdentity,
+    ExecError, ExecOutput, ExecRequest, HostExec, PinnedFile, ProjectStore, StoreLock,
 };
 use tauminus_app::{AgentWorktree, AgentWorktreeEnd, HostBook, Projects, TaskWorktreeError};
 use tauminus_domain::{HostPath, HostRef, OsFamily, ProjectId};
@@ -2631,7 +2631,7 @@ impl BoundHostExec for FaultyCheckout {
     fn remove_checkout<'a>(
         &'a self,
         removal: CheckoutRemoval<'a>,
-    ) -> BoxFuture<'a, (usize, Result<bool, ExecError>)> {
+    ) -> BoxFuture<'a, (usize, Result<CheckoutOutcome, ExecError>)> {
         self.inner.remove_checkout(removal)
     }
 
