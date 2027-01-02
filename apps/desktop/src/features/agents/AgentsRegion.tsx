@@ -353,7 +353,18 @@ const AgentRow = memo(function AgentRow({
   if (headless) nameParts.push("Headless");
   nameParts.push(statusLabel(row));
   if (headless && when) nameParts.push(when);
-  const openedBy = useSyncExternalStore(subscribeTabs, () => {
+  const subscribeOpener = useCallback(
+    (listener: () => void) => {
+      const offTabs = subscribeTabs(listener);
+      const offNames = shell.tabNames.subscribe(listener);
+      return () => {
+        offTabs();
+        offNames();
+      };
+    },
+    [shell, subscribeTabs],
+  );
+  const openedBy = useSyncExternalStore(subscribeOpener, () => {
     if (!opener) return undefined;
     return "pane" in opener ? observedRunName(shell, opener) : agentSessionName(opener, plainNames);
   });
