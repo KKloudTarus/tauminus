@@ -1408,8 +1408,8 @@ pub trait OutputSink: Send + Sync + 'static {
 
 /// Hears once that a session's stream ended, watched or not.
 pub trait StreamFollower: Send + Sync + 'static {
-    /// `lost`: the connection went; what ran may still run on its host.
-    fn ended(&self, lost: bool);
+    /// A lost connection or a close without a status may leave the program running.
+    fn ended(&self, end: crate::SessionEnd);
     /// The program ended by itself with a status that is not 0 or by a
     /// signal, before [`Self::ended`]: no close was asked for and no
     /// connection was lost.

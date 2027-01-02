@@ -1681,7 +1681,8 @@ impl crate::ports::StreamFollower for StreamEnd {
         }
     }
 
-    fn ended(&self, lost: bool) {
+    fn ended(&self, end: crate::SessionEnd) {
+        let lost = end.lost;
         // The flags first: a stream that is registered after this point
         // reads them, and one registered before is found below.
         self.handle

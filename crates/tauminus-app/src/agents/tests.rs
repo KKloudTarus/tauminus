@@ -2834,7 +2834,10 @@ mod streams {
 
     /// The stream's end, as the session's pump tells it.
     fn ended<S: OutputSink>(sink: &StreamSink<S>, lost: bool) {
-        sink.follower().unwrap().ended(lost);
+        sink.follower().unwrap().ended(crate::SessionEnd {
+            lost,
+            ..crate::SessionEnd::default()
+        });
     }
 
     /// Starts an agent whose stream goes through a sink, as the launch does.
