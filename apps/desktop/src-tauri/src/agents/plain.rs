@@ -268,7 +268,7 @@ impl Start {
                     Ok::<_, CommandError>(stream)
                 })
                 .await
-                .map_err(launch_error)??;
+                .map_err(|_| launch_error("Agent launch interrupted"))??;
                 if let Some(pipe) = stop {
                     stream.terminator = Box::new(windows::StopFirst::new(pipe, stream.terminator));
                 }
@@ -416,7 +416,7 @@ async fn plan_launch(
             .0
             .inventory_get(host)
             .await
-            .map_err(launch_error)?;
+            .map_err(|_| launch_error("Worker inventory unavailable"))?;
         let found = super::found_agent(&facts, launch.cli)
             .ok()
             .flatten()
@@ -439,6 +439,9 @@ async fn plan_launch(
             .await
             .map_err(|error| match error {
                 tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
+                tauminus_agents::LaunchError::Inventory(_) if worker => {
+                    launch_error("Worker inventory unavailable")
+                }
                 other => launch_error(other),
             })?;
         let pinned = if launch.mode == AgentMode::Yolo {
@@ -499,9 +502,21 @@ pub(super) async fn prepare<R: tauri::Runtime>(
         .0
         .as_ref()
         .ok_or_else(|| launch_error("host inventory is unavailable"))?;
-    let family = folders.family_live(&host).await.map_err(launch_error)?;
+    let family = folders.family_live(&host).await.map_err(|error| {
+        if worker {
+            launch_error("Cannot determine worker platform")
+        } else {
+            launch_error(error)
+        }
+    })?;
     if let Some(folder) = &request.folder {
-        tauminus_domain::HostPath::parse(family, folder).map_err(launch_error)?;
+        tauminus_domain::HostPath::parse(family, folder).map_err(|error| {
+            if worker {
+                launch_error("Invalid worker folder")
+            } else {
+                launch_error(error)
+            }
+        })?;
     }
     let conversation = if worker {
         // The adapter supplies the conversation switch, including on resume.

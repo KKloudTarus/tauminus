@@ -175,7 +175,7 @@ impl<R: tauri::Runtime> WorkerSlot for Slot<R> {
             };
             let prepared = plain::prepare(&self.app, launch)
                 .await
-                .map_err(|_| "Cannot prepare worker")?;
+                .map_err(|error| error.message)?;
             let pin = prepared.program().ok_or("Missing worker program")?;
             let program = pin.argv.first().ok_or("Missing worker program")?.clone();
             if self.cli == AgentCli::Codex {
@@ -216,7 +216,7 @@ impl<R: tauri::Runtime> WorkerSlot for Slot<R> {
             let opened =
                 plain::open_agent(&self.app, prepared, Some(parts), TerminalSize::default())
                     .await
-                    .map_err(|_| "Cannot start worker")?;
+                    .map_err(|error| error.message)?;
             let sessions = self.app.state::<Arc<SessionManager>>();
             sessions.attach_kept(
                 opened.session_slot,

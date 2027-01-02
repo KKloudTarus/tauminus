@@ -450,12 +450,82 @@ mod launch {
                     events: tx,
                 })
                 .unwrap();
+            if shell.args.iter().any(|s| s == "private-failure") {
+                return Err(LaunchError::Spawn {
+                    program: "private-path".into(),
+                    source: std::io::Error::other("private-task (os error 2)"),
+                });
+            }
             Ok(TerminalStream {
                 input: mpsc::channel(8).0,
                 events,
                 terminator: Box::new(Self(self.0.clone())),
             })
         }
+    }
+
+    #[test]
+    fn failed_worker_keeps_the_os_cause_and_removes_staged_settings() {
+        let (app, _scratch, rx) = capture("worker-spawn-error");
+        tauri::async_runtime::block_on(async {
+            crate::agents::plain::tests::install_cli(&app, "claude").await;
+            let launcher = super::super::launcher::Workers::new(
+                app.handle().clone(),
+                Arc::new(|| Some("/bin/tauminus".into())),
+            );
+            let mut slot = launcher
+                .reserve(&HostRef::Local, AgentCli::ClaudeCode, &[], None)
+                .unwrap();
+            let adapter = slot.adapter(Arc::new(|_, _| {})).unwrap();
+            let program = slot.program("/private-folder").await.unwrap();
+            let ctx = LaunchCtx {
+                session: slot.session(),
+                host: HostRef::Local,
+                folder: "/private-folder".into(),
+                program: program.program,
+                helper: program.helper,
+                user_args: vec![],
+                intro: String::new(),
+                task: Some("private-failure".into()),
+                headless: true,
+                resume: None,
+            };
+            let parts = adapter.launch(&ctx).await.unwrap();
+            let error = slot.open(ctx, parts).await.unwrap_err();
+            let started = rx.try_recv().unwrap();
+            assert!(!Path::new(&started.shell.args[4]).parent().unwrap().exists());
+            assert!(!error.contains("private-"));
+            assert!(error.contains("os error 2"), "{error}");
+            let mut second = launcher
+                .reserve(&HostRef::Local, AgentCli::ClaudeCode, &[], None)
+                .unwrap();
+            let program = second.program("/work").await.unwrap();
+            fs::write(&program.program, b"replaced").unwrap();
+            let ctx = LaunchCtx {
+                session: second.session(),
+                host: HostRef::Local,
+                folder: "/work".into(),
+                program: program.program,
+                helper: program.helper,
+                user_args: vec![],
+                intro: String::new(),
+                task: None,
+                headless: false,
+                resume: None,
+            };
+            assert_eq!(
+                second.open(ctx, LaunchParts::default()).await.unwrap_err(),
+                "Worker program changed"
+            );
+            assert!(rx.try_recv().is_err());
+            let mut third = launcher
+                .reserve(&HostRef::Local, AgentCli::ClaudeCode, &[], None)
+                .unwrap();
+            assert_eq!(
+                third.program("/work").await.unwrap_err(),
+                "Cannot verify worker program"
+            );
+        });
     }
 
     fn fake_server(home: &Path, ctx: &LaunchCtx, token: &str) {
