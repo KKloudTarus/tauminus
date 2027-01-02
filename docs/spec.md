@@ -1644,11 +1644,13 @@ The app can update itself. It only checks agent CLIs on a host.
   still write to a file. Linux and Windows say whether one can on a local
   disk. On Linux that is ext, XFS, Btrfs, F2FS, ZFS, tmpfs or overlayfs.
   Elsewhere, on macOS and, from Windows, in WSL the checkout stays. So does
-  one with a file that has a second name (hard link). On Linux, if a writer
-  arrives just as cleanup unlinks a file, Tauminus keeps the original open
-  and waits for the writer to close before copying its saves back. A writer
-  that never closes keeps this cleanup pending. Quitting Tauminus before
-  the writer closes loses what it saved after unlink. If recovery fails,
+  one with a file that has a second name (hard link). On Linux, Tauminus
+  checks the file lease once just after unlinking the file. If it detects a
+  writer, it keeps the original open until the writer closes, then copies
+  the saves back. A writer that never closes keeps cleanup pending. Quitting
+  before it closes loses saves made after unlink. If a program resolved the
+  path before the rename but opens the file after the check, its save is
+  lost even if Tauminus stays open. If recovery fails,
   the error says where to find the file and how long it remains available.
   Git holds the branch while its log is read for the last time and deletes it
   only if the log names no other commit.
