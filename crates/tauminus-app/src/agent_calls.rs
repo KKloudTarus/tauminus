@@ -1450,7 +1450,11 @@ impl AgentCalls {
         code: Option<u32>,
         output: Option<String>,
     ) -> (Option<Arc<Debt>>, Option<HeldFor>) {
-        let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
+        let Some(entry) = book
+            .agents
+            .get_mut(&session)
+            .filter(|entry| !entry.ended() && !entry.exited)
+        else {
             return (None, None);
         };
         entry.open = false;
@@ -1469,10 +1473,23 @@ impl AgentCalls {
             return (None, None);
         }
         let hook = entry.hook_result.take();
+        let decoded = entry.adapter.headless_output(output);
+        if let Ok((Some(reference), _)) = &decoded {
+            drop(self.apply(book, session, AgentEvent::Started(reference.clone())));
+        }
         let stopped = if code == Some(0) {
-            let said = |answer: &String| !answer.is_empty();
-            let answer = hook.and_then(|(_, answer)| answer).filter(said);
-            AgentEvent::Stopped(Reason::Finished, answer.or_else(|| output.filter(said)))
+            match decoded {
+                Ok((_, output)) => {
+                    let answer = hook
+                        .and_then(|(_, answer)| answer)
+                        .filter(|s| !s.is_empty());
+                    AgentEvent::Stopped(
+                        Reason::Finished,
+                        answer.or_else(|| output.filter(|s| !s.is_empty())),
+                    )
+                }
+                Err(detail) => AgentEvent::Stopped(Reason::Error(detail), None),
+            }
         } else {
             let detail = match hook {
                 Some((Reason::Error(detail), _)) if !detail.is_empty() => detail,
@@ -1843,6 +1860,7 @@ impl AgentCalls {
         let program = program.map_err(Unopened::Terminal)?;
         let ctx = LaunchCtx {
             session,
+            token: slot.token(),
             host: run.host,
             folder: run.folder,
             program: program.program,

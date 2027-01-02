@@ -5317,6 +5317,8 @@ pub async fn submit<F: std::future::Future>(
 #[derive(Clone)]
 pub struct LaunchCtx {
     pub session: tauminus_domain::SessionId,
+    /// Stable across the headless runs of one worker.
+    pub token: tauminus_domain::agent_launch::LaunchToken,
     pub host: HostRef,
     /// The working directory the CLI runs in.
     pub folder: String,
@@ -5406,6 +5408,14 @@ pub enum Delivery {
 
 /// The CLI-specific side of one launch, and the connection to it.
 pub trait AgentAdapter: Send + Sync {
+    /// Decode a finished run into its conversation and answer. No I/O or callbacks.
+    fn headless_output(
+        &self,
+        output: Option<String>,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        Ok((None, output))
+    }
+
     fn launch<'a>(&'a self, ctx: &'a LaunchCtx) -> BoxFuture<'a, Result<LaunchParts, String>>;
     /// `held` are the messages waiting for the end of the turn: a hook that
     /// stops the turn and writes `stdout` has delivered them all. What it

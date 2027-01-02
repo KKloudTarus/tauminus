@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 fn context() -> LaunchCtx {
     LaunchCtx {
         session: SessionId::new(1),
+        token: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
         host: HostRef::Local,
         folder: "/work dir".into(),
         program: "/verified/cli".into(),

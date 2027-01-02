@@ -44,7 +44,7 @@ struct Slot(SessionId, LaunchToken, mpsc::UnboundedSender<Opening>);
 impl WorkerLauncher for Launcher {
     fn worker_clis<'a>(&'a self, _: &'a HostRef) -> BoxFuture<'a, Result<Vec<WorkerCli>, String>> {
         Box::pin(async {
-            Ok([AgentCli::ClaudeCode, AgentCli::Codex]
+            Ok([AgentCli::ClaudeCode, AgentCli::Codex, AgentCli::OpenCode]
                 .map(|cli| WorkerCli {
                     cli,
                     tui: true,
@@ -57,6 +57,10 @@ impl WorkerLauncher for Launcher {
     fn adapter(&self, cli: AgentCli, events: AgentEvents) -> Result<Arc<dyn AgentAdapter>, String> {
         match cli {
             AgentCli::ClaudeCode => Ok(Arc::new(Claude::default())),
+            AgentCli::OpenCode => Ok(Arc::new(tauminus_agents::adapter::OpenCode::new(
+                events,
+                |_, _, _| unreachable!(),
+            ))),
             AgentCli::Codex => {
                 let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
@@ -481,4 +485,86 @@ async fn inbox_message(listener: &UnixListener) -> String {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn opencode_headless_decodes_at_exit_and_resumes_the_same_worker() {
+    let (calls, id, mut rx) = start("opencode", true).await;
+    let first = opening(&mut rx).await;
+    let token = first.ctx.token.clone();
+    assert_eq!(token, LaunchToken::from_bytes([1; 16]));
+    assert!(!format!("{:?}", first.ctx).contains(token.as_str()));
+    assert_eq!(
+        first.parts.args,
+        ["run", "--format", "json", "[tauminus from abcd1234]\nwork"]
+    );
+    assert!(first.parts.task_in_args);
+    first.opened.send(()).unwrap();
+    let output = [
+        json!({"type":"step_start"}),
+        json!({"type":"text","sessionID":"ses_one","part":{"text":"BLUE"}}),
+        json!({"type":"text","sessionID":"ses_one","part":{"text":"文"}}),
+        json!({"type":"step_finish","part":{"reason":"stop"}}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    calls.session_ended(first.ctx.session, Some(0), Some(output.clone()));
+    assert_eq!(
+        calls.read(shell(), &id).await,
+        Ok(Read::Answer("BLUE\n文".into()))
+    );
+    let send = calls.send(shell(), &id, "again");
+    let resume = async {
+        let next = opening(&mut rx).await;
+        assert_eq!(next.ctx.token, token);
+        assert_eq!(
+            next.parts.args,
+            [
+                "run",
+                "--session",
+                "ses_one",
+                "--format",
+                "json",
+                "[tauminus from abcd1234]\nagain"
+            ]
+        );
+        next.opened.send(()).unwrap();
+        next.ctx.session
+    };
+    let (sent, session) = tokio::join!(send, resume);
+    assert_eq!(sent, Ok(Sent::Delivered));
+    let wait = calls.wait(shell(), Some(&id));
+    tokio::pin!(wait);
+    assert!(timeout(Duration::from_millis(20), &mut wait).await.is_err());
+    calls.session_ended(session, Some(7), Some(output));
+    let Waited::Changed(status) = wait.await.unwrap() else {
+        panic!()
+    };
+    let report = status.report.unwrap();
+    assert_eq!(report.reason, "error");
+    assert_eq!(report.answer, None);
+    assert_eq!(report.detail.as_deref(), Some("exit code 7"));
+}
+
+#[tokio::test]
+async fn opencode_never_uses_broken_json_as_a_headless_answer() {
+    let valid = json!({"type":"text","sessionID":"ses_one","part":{"text":"secret"}}).to_string();
+    for output in [
+        format!("{valid}\n{{"),
+        "not JSON".into(),
+        valid.repeat(50_000),
+    ] {
+        let (calls, id, mut rx) = start("opencode", true).await;
+        let first = opening(&mut rx).await;
+        first.opened.send(()).unwrap();
+        calls.session_ended(first.ctx.session, Some(0), Some(output));
+        let Waited::Changed(status) = calls.wait(shell(), Some(&id)).await.unwrap() else {
+            panic!()
+        };
+        let report = status.report.unwrap();
+        assert_eq!(report.reason, "error");
+        assert_eq!(report.answer, None);
+        assert!(!report.detail.unwrap().contains("secret"));
+        assert!(calls.read(shell(), &id).await.is_err());
+    }
 }
