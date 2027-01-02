@@ -424,26 +424,27 @@ async fn plan_launch(
         let pin = super::policy::worker_pin(&facts, launch.cli, &found)
             .await
             .ok_or_else(|| launch_error("Cannot verify worker program"))?;
-        let plan = tauminus_agents::launch::plan(pin.path(), launch).map_err(launch_error)?;
+        let plan =
+            tauminus_agents::launch::plan_worker(pin.path(), launch).map_err(launch_error)?;
         (plan, Some(pin))
     } else {
-        let plan = Launcher::new(Arc::new(inventory))
-            .plan(
-                host,
-                match host {
-                    HostRef::Saved(id) => id.as_str(),
-                    HostRef::Local => "This computer",
-                },
-                launch,
-            )
-            .await
-            .map_err(|error| match error {
-                tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
-                tauminus_agents::LaunchError::Inventory(_) if worker => {
-                    launch_error("Worker inventory unavailable")
-                }
-                other => launch_error(other),
-            })?;
+        let launcher = Launcher::new(Arc::new(inventory));
+        let host_name = match host {
+            HostRef::Saved(id) => id.as_str(),
+            HostRef::Local => "This computer",
+        };
+        let plan = if worker {
+            launcher.plan_worker(host, host_name, launch).await
+        } else {
+            launcher.plan(host, host_name, launch).await
+        }
+        .map_err(|error| match error {
+            tauminus_agents::LaunchError::UnverifiedElevation => unverified_elevation(),
+            tauminus_agents::LaunchError::Inventory(_) if worker => {
+                launch_error("Worker inventory unavailable")
+            }
+            other => launch_error(other),
+        })?;
         let pinned = if launch.mode == AgentMode::Yolo {
             let store = store.as_ref().ok_or_else(unverified_elevation)?;
             let pinned = super::policy::pinned(store, launch.cli)
@@ -497,7 +498,8 @@ pub(super) async fn prepare<R: tauri::Runtime>(
     };
     let host = request.host.clone();
     let link = super::launch_link(&hosts, &links, &host).await?;
-    request.mode = super::policy::interactive_mode(agents.state_store.as_ref(), &request).await;
+    request.mode =
+        super::policy::interactive_mode(agents.state_store.as_ref(), &request, worker).await;
     let (preflight_book, folders) = preflight
         .0
         .as_ref()
@@ -882,6 +884,32 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn pinned_normal_worker_rejects_a_foreground_resume() {
+        let (app, _scratch) = crate::ipc_tests::app("worker-resume");
+        tauri::async_runtime::block_on(async {
+            install_cli(&app, "claude").await;
+            let preflight = app.state::<crate::preflight::PreflightState>();
+            let inventory = PreflightInventory(Arc::clone(&preflight.0.as_ref().unwrap().0), None);
+            let launch = LaunchRequest {
+                cli: AgentCli::ClaudeCode,
+                mode: AgentMode::Normal,
+                args: vec!["--resume".into()],
+                agent: tauminus_agents::runtime::plain_launch_token().unwrap(),
+                session: None,
+                family: OsFamily::Posix,
+                executable: None,
+                conversation: None,
+            };
+            let error = plan_launch(inventory, &HostRef::Local, &launch, true)
+                .await
+                .err()
+                .expect("the adapter owns resume");
+            assert!(error.message.contains("--resume"), "{error:?}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn worker_rechecks_the_target_grant_after_adapter_setup() {
         use serde_json::json;
         let (app, _scratch) = crate::ipc_tests::app("worker-grant");
@@ -923,7 +951,7 @@ pub(super) mod tests {
             let revoked = grant(false);
             store.put_setting(key.into(), grant(true)).await.unwrap();
             prepared.request.mode =
-                super::super::policy::interactive_mode(Some(store), &prepared.request).await;
+                super::super::policy::interactive_mode(Some(store), &prepared.request, true).await;
             assert_eq!(prepared.request.mode, AgentMode::Yolo);
             prepared
                 .add_worker_parts(&agents, LaunchParts::default())

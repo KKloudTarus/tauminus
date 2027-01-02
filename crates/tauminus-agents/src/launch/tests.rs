@@ -164,6 +164,80 @@ async fn worker_arguments_refuse_owned_flags_from_either_source_by_name() {
 }
 
 #[tokio::test]
+async fn worker_codex_keeps_subcommands_out_of_the_prompt() {
+    let cli = AgentCli::Codex;
+    for command in [
+        "resume",
+        "fork",
+        "review",
+        "help",
+        "agents",
+        "exec",
+        "e",
+        "login",
+        "logout",
+        "mcp",
+        "plugin",
+        "app-server",
+        "remote-control",
+        "completion",
+        "update",
+        "doctor",
+        "sandbox",
+        "debug",
+        "queue",
+        "archive",
+        "delete",
+        "migrate-rollouts",
+        "migrate-nfs-db",
+        "unarchive",
+        "exec-server",
+        "features",
+    ] {
+        assert_worker_flag_refused(cli, &["task", command, "private"], command).await;
+    }
+    for args in [
+        &["-m", "resume"][..],
+        &["--model=resume"],
+        &["--model", "fork"],
+        &["-i", "review"],
+        &["--output-schema", "help"],
+        &["--", "resume", "private"],
+    ] {
+        assert!(worker_args(cli, &[], args).await.is_ok(), "{args:?}");
+    }
+    assert_worker_flag_refused(cli, &["-m", "resume", "fork"], "fork").await;
+    assert_worker_flag_refused(cli, &["--model=x", "review"], "review").await;
+}
+
+#[tokio::test]
+async fn worker_arguments_keep_gemini_and_opencode_on_the_selected_session() {
+    use AgentCli::{GeminiCli, OpenCode};
+    for (cli, flags) in [
+        (
+            GeminiCli,
+            [
+                "--resume",
+                "-r",
+                "--worktree",
+                "-w",
+                "--include-directories",
+            ],
+        ),
+        (OpenCode, ["--session", "-s", "--continue", "-c", "--fork"]),
+    ] {
+        for flag in flags {
+            assert_worker_flag_refused(cli, &[flag], flag).await;
+            assert!(plan("agent", &request(cli, &[flag])).is_ok());
+            assert!(worker_args(cli, &[], &["--", flag]).await.is_ok());
+        }
+        assert!(worker_args(cli, &[], &["-mworker-session"]).await.is_ok());
+    }
+    assert_worker_flag_refused(GeminiCli, &["--resume=private"], "--resume").await;
+    assert_worker_flag_refused(OpenCode, &["-sprivate"], "-s").await;
+}
+
+#[tokio::test]
 async fn worker_arguments_cannot_redirect_or_detach_the_session() {
     use AgentCli::{ClaudeCode, Codex};
     for (cli, flag) in [
@@ -1057,4 +1131,34 @@ async fn even_a_verified_local_grant_cannot_enable_yolo_on_a_saved_host() {
             "--dangerously-bypass-approvals-and-sandbox"
         ]
     );
+}
+
+#[tokio::test]
+async fn worker_codex_grant_keeps_model_overrides_and_checks_policy() {
+    let cli = AgentCli::Codex;
+    let mut tool = found("/bin/codex");
+    tool.version = Some("0.180.0".into());
+    let inventory = Arc::new(Inventory {
+        granted: Some(tool.clone()),
+        ..Inventory::default()
+    });
+    inventory.found.lock().unwrap().insert(cli, Some(tool));
+    let launcher = Launcher::new(inventory);
+    let mut req = request(cli, &["-c", "model=o3"]);
+    req.mode = AgentMode::Yolo;
+    assert_eq!(
+        launcher.plan(&HostRef::Local, "local", &req).await,
+        Err(LaunchError::UnsupportedYoloArguments)
+    );
+    let plan = launcher
+        .plan_worker(&HostRef::Local, "local", &req)
+        .await
+        .unwrap();
+    assert_eq!(plan.mode, Some(AgentMode::Yolo));
+    assert!(plan.argv.ends_with(&req.args));
+    req.args = vec!["-c".into(), "approval_policy=never".into()];
+    assert!(matches!(
+        launcher.plan_worker(&HostRef::Local, "local", &req).await,
+        Err(LaunchError::Reserved { .. })
+    ));
 }

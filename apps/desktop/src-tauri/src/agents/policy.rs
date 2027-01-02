@@ -272,15 +272,17 @@ pub(super) async fn pinned(store: &Arc<dyn StateStore>, cli: AgentCli) -> Option
 pub(super) async fn interactive_mode(
     store: Option<&Arc<dyn StateStore>>,
     request: &StartRequest,
+    worker: bool,
 ) -> AgentMode {
     if request.host != HostRef::Local
         || request.executable.is_some()
-        || request.args.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some("resume" | "--resume" | "-r" | "--continue" | "-c")
-            )
-        })
+        || (!worker
+            && request.args.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some("resume" | "--resume" | "-r" | "--continue" | "-c")
+                )
+            }))
     {
         return AgentMode::Normal;
     }

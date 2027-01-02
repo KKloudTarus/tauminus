@@ -231,27 +231,46 @@ pub fn check_mode(host: &HostRef, cli: AgentCli, mode: AgentMode) -> Result<(), 
 /// flag Tauminus passes, and for an empty executable or one with a control
 /// character.
 pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+    plan_normal(executable, request, false)
+}
+
+/// Builds a worker plan for a pinned executable. Elevated launches need
+/// inventory and grant checks through [`Launcher::plan_worker`].
+///
+/// # Errors
+/// Returns the errors of [`plan`] or a worker argument error.
+pub fn plan_worker(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
+    plan_normal(executable, request, true)
+}
+
+fn plan_normal(
+    executable: &str,
+    request: &LaunchRequest,
+    worker: bool,
+) -> Result<LaunchPlan, LaunchError> {
     if request.mode == AgentMode::Yolo {
         return Err(LaunchError::UnverifiedElevation);
     }
-    direct_plan(executable, request)
+    build_plan(executable, request, worker)
 }
 
+#[cfg(test)]
 fn direct_plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
-    let mode_args = match request.mode {
-        AgentMode::Normal => &[][..],
-        AgentMode::Yolo => yolo_args(request.cli),
-    };
-    build_plan(executable, request, mode_args)
+    build_plan(executable, request, false)
 }
 
 fn build_plan(
     executable: &str,
     request: &LaunchRequest,
-    mode_args: &[&str],
+    worker: bool,
 ) -> Result<LaunchPlan, LaunchError> {
-    check_args(request.cli, &request.args, false)?;
-    if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args) {
+    let mode_args = match request.mode {
+        AgentMode::Normal => &[][..],
+        AgentMode::Yolo => yolo_args(request.cli),
+    };
+    check_args(request.cli, &request.args, worker)?;
+    if request.mode == AgentMode::Yolo && !interactive_yolo_args(request.cli, &request.args, worker)
+    {
         return Err(LaunchError::UnsupportedYoloArguments);
     }
     if let Some(id) = &request.conversation
@@ -285,17 +304,30 @@ fn build_plan(
 }
 
 // A local launch can still be a one-shot command through saved CLI arguments.
-fn interactive_yolo_args(cli: AgentCli, args: &[String]) -> bool {
+fn interactive_yolo_args(cli: AgentCli, args: &[String], worker: bool) -> bool {
     match cli {
         AgentCli::Codex => {
-            !args
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "resume")
-                && tauminus_domain::agent_launch::first_disallowed_codex_arg(
-                    args.iter().map(String::as_str),
-                )
-                .is_none()
+            // Workers already reject bare subcommands. Only a model override
+            // is equivalent to an allowed model option under a local grant.
+            let mut words = args.iter().map(String::as_str).peekable();
+            let checked = std::iter::from_fn(|| {
+                let word = words.next()?;
+                if worker
+                    && matches!(word, "-c" | "--config")
+                    && words
+                        .next_if(|v| v.starts_with("model=") && v.len() > 6)
+                        .is_some()
+                {
+                    return Some("--model=override");
+                }
+                Some(word)
+            });
+            (worker
+                || !args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "resume"))
+                && tauminus_domain::agent_launch::first_disallowed_codex_arg(checked).is_none()
         }
         AgentCli::ClaudeCode | AgentCli::GeminiCli => match args {
             [] => true,
@@ -502,22 +534,98 @@ fn worker_flags(cli: AgentCli) -> Flags {
                 "--add-dir",
             ],
             short: &['C'],
+            takes_value: &['o'],
             config: &["approvals_reviewer", "default_permissions", "permissions"],
+        },
+        AgentCli::GeminiCli => Flags {
+            long: &[
+                "--resume",
+                "--worktree",
+                "--include-directories",
+                "--includeDirectories",
+            ],
+            short: &['r', 'w'],
+            takes_value: &['o'],
             ..NONE
         },
-        AgentCli::GeminiCli | AgentCli::OpenCode | AgentCli::Custom => NONE,
+        AgentCli::OpenCode => Flags {
+            long: &["--session", "--continue", "--fork"],
+            short: &['s', 'c'],
+            takes_value: &['m', 'f', 'p', 'u'],
+            ..NONE
+        },
+        AgentCli::Custom => NONE,
     }
 }
 
-/// The first reserved flag among the arguments, as the user wrote it.
+// Codex 0.180 accepts a subcommand even after a positional prompt.
+fn codex_command(word: &str) -> bool {
+    matches!(
+        word,
+        "agents"
+            | "exec"
+            | "e"
+            | "review"
+            | "login"
+            | "logout"
+            | "mcp"
+            | "plugin"
+            | "app-server"
+            | "remote-control"
+            | "completion"
+            | "update"
+            | "doctor"
+            | "sandbox"
+            | "debug"
+            | "resume"
+            | "queue"
+            | "archive"
+            | "delete"
+            | "migrate-rollouts"
+            | "migrate-nfs-db"
+            | "unarchive"
+            | "fork"
+            | "exec-server"
+            | "features"
+            | "help"
+    )
+}
+
+fn codex_value_option(name: &str) -> bool {
+    matches!(
+        name,
+        "--config"
+            | "--enable"
+            | "--disable"
+            | "--image"
+            | "--model"
+            | "--local-provider"
+            | "--web-search"
+            | "--service-tier"
+            | "--reasoning-summary"
+            | "--verbosity"
+            | "--effort"
+            | "--thread-source"
+            | "--cyber-access-program"
+            | "--output-schema"
+            | "--color"
+            | "--output-last-message"
+    )
+}
+
+/// The first reserved flag or command among the arguments, as the user wrote it.
 fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
     let flags = flags(cli);
     let extra = if worker { worker_flags(cli) } else { NONE };
+    let codex = worker && cli == AgentCli::Codex;
+    let mut value_next = false;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         if word == "--" {
             return None;
         }
+        // An option-looking word must still go through the reserved flag checks.
+        let is_value = std::mem::take(&mut value_next);
         if let Some(long) = word.strip_prefix("--") {
             let (name, value) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
@@ -534,6 +642,7 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                     return Some(name);
                 }
             }
+            value_next = codex && value.is_none() && codex_value_option(&name);
         } else if let Some(cluster) = word.strip_prefix('-') {
             for (at, letter) in cluster.char_indices() {
                 if flags.short.contains(&letter) || extra.short.contains(&letter) {
@@ -550,10 +659,13 @@ fn reserved(cli: AgentCli, args: &[String], worker: bool) -> Option<String> {
                         return Some("-c".to_owned());
                     }
                 }
-                if flags.takes_value.contains(&letter) {
+                if flags.takes_value.contains(&letter) || extra.takes_value.contains(&letter) {
+                    value_next = codex && at + 1 == cluster.len();
                     break;
                 }
             }
+        } else if codex && !is_value && codex_command(word) {
+            return Some(word.clone());
         }
     }
     None
@@ -624,6 +736,7 @@ impl Launcher {
         &self,
         found: &FoundAgent,
         request: &LaunchRequest,
+        worker: bool,
     ) -> Result<LaunchPlan, LaunchError> {
         if request.mode == AgentMode::Yolo
             && (!supports_yolo(request.cli, found)
@@ -631,7 +744,20 @@ impl Launcher {
         {
             return Err(LaunchError::UnverifiedElevation);
         }
-        direct_plan(&found.executable, request)
+        build_plan(&found.executable, request, worker)
+    }
+
+    /// Plans a worker using the same inventory, host and executable checks.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::plan`] or a worker argument error.
+    pub async fn plan_worker(
+        &self,
+        host: &HostRef,
+        host_name: &str,
+        request: &LaunchRequest,
+    ) -> Result<LaunchPlan, LaunchError> {
+        self.plan_for(host, host_name, request, true).await
     }
 
     /// Plans from stored inventory.
@@ -646,16 +772,26 @@ impl Launcher {
         host_name: &str,
         request: &LaunchRequest,
     ) -> Result<LaunchPlan, LaunchError> {
+        self.plan_for(host, host_name, request, false).await
+    }
+
+    async fn plan_for(
+        &self,
+        host: &HostRef,
+        host_name: &str,
+        request: &LaunchRequest,
+        worker: bool,
+    ) -> Result<LaunchPlan, LaunchError> {
         check_mode(host, request.cli, request.mode)?;
         if request.cli == AgentCli::Custom {
             let executable = request.executable.as_deref().unwrap_or_default();
             if !executable.is_empty() && !custom_executable(executable, request.family) {
                 return Err(LaunchError::BadCustomExecutable);
             }
-            return plan(executable, request);
+            return plan_normal(executable, request, worker);
         }
         match self.inventory.find(host, request.cli).await? {
-            Some(found) => self.plan_installed(&found, request).await,
+            Some(found) => self.plan_installed(&found, request, worker).await,
             None => Err(not_installed(request.cli, host_name)),
         }
     }
@@ -679,7 +815,7 @@ impl Launcher {
                 if let Err(error) = check_mode(host, cli, request.mode) {
                     return Recheck::Refused { agent, error };
                 }
-                match self.plan_installed(&agent, request).await {
+                match self.plan_installed(&agent, request, false).await {
                     Ok(plan) => Recheck::Ready {
                         moved: agent.executable != tried
                             && plan.argv.first().is_none_or(|path| path != tried),
