@@ -3447,6 +3447,38 @@ impl Drop for SavedGitFixture {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn saved_git_ignore_checks_literal_file_and_directory_names() {
+    let repo = SavedGitFixture::new("ignored").await;
+    let names = ["folder", "-leading", "two words", "line\nbreak", "café"];
+    std::fs::create_dir(repo.root.join("folder")).unwrap();
+    for file in &names[1..] {
+        std::fs::write(repo.root.join(file), "content").unwrap();
+    }
+    std::fs::write(repo.root.join("visible"), "visible").unwrap();
+    std::fs::write(
+        repo.root.join(".gitignore"),
+        "folder/\n-leading\ntwo words\nline?break\ncafé\n",
+    )
+    .unwrap();
+    let id = tauminus_domain::ProjectId::home();
+    let mut paths = names.map(str::to_owned).to_vec();
+    paths.push("visible".into());
+    let mut ignored = repo.git.ignored(&id, &repo.scope, &paths).await.unwrap();
+    ignored.sort();
+    let mut expected = names.map(str::to_owned);
+    expected.sort();
+    assert_eq!(ignored, expected);
+    assert_eq!(
+        repo.git
+            .ignored(&id, &repo.scope, &["visible".into()])
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn saved_git_counts_new_files_in_private_batches() {
     use tauminus_domain::{ProjectId, git_status::RefreshTrigger};
     let repo = SavedGitFixture::new("counts").await;
