@@ -68,14 +68,21 @@ async fn a_replaced_program_and_a_failed_spawn_never_echo_launch_data() {
     let path = path.to_str().unwrap();
     let pin = program::resolve(AgentCli::Codex, path, path).unwrap();
     let start = super::starter(pin, vec![("CODEX_HOME", "sensitive".into())]);
-    let args = ["app-server".into(), "PRIVATE".into()];
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    let mut parts = settings();
+    let failed = (|| {
+        let _files = runtime.stage(SessionId::new(1), &mut parts)?;
+        assert!(Path::new(&parts.args[2]).is_file());
+        start(&parts.args, "not a valid folder")
+    })();
     assert_eq!(
-        start(&args, "not a valid folder").err().as_deref(),
+        failed.err().as_deref(),
         Some("Could not start Codex app-server")
     );
+    assert!(!Path::new(&parts.args[2]).parent().unwrap().exists());
     fs::write(path, b"other").unwrap();
     assert_eq!(
-        start(&args, path).err().as_deref(),
+        start(&parts.args, path).err().as_deref(),
         Some("Codex program changed")
     );
 }
@@ -269,4 +276,23 @@ fn only_the_holder_acl_is_accepted_at_the_runtime_root() {
     assert!(fs::remove_dir(&path).is_err());
     drop(runtime);
     fs::remove_dir(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_session_or_launch_root_cannot_redirect_settings() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(root.path(), root.path()).unwrap();
+    let folder = tauminus_pty::endpoint::launch_folder(root.path(), root.path()).unwrap();
+    let id = SessionId::new(19);
+    symlink(elsewhere.path(), folder.join(id.hex())).unwrap();
+    assert!(runtime.stage(id, &mut settings()).is_err());
+    fs::remove_file(folder.join(id.hex())).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    symlink(elsewhere.path(), &folder).unwrap();
+    assert!(Runtime::open(root.path(), root.path()).is_err());
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
