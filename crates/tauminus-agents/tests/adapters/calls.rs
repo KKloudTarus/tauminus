@@ -60,8 +60,8 @@ impl WorkerLauncher for Launcher {
             AgentCli::Codex => {
                 let reported = Arc::clone(&self.reported);
                 Ok(Arc::new(Codex::new(
-                    Arc::new(move |event| {
-                        events(event);
+                    Arc::new(move |event, turn| {
+                        events(event, turn);
                         reported.notify_one();
                     }),
                     |args, cwd| Ok(server(args, cwd, trust(args))),
@@ -469,11 +469,16 @@ async fn inbox_message(listener: &UnixListener) -> String {
     })
     .await
     .unwrap();
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    text
+    // Leave the runtime free to finish the sender's asynchronous write.
+    tokio::task::spawn_blocking(move || {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    })
+    .await
+    .unwrap()
 }

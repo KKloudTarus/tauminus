@@ -1839,17 +1839,43 @@ async fn an_idle_headless_worker_ends_without_a_process() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_transcript_error_cannot_stop_the_next_turn() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    let session = world.session(&id);
+    let events = Arc::clone(&lock(&world.adapters.events)[0]);
+    for turn in ["a", "b"] {
+        world
+            .hook(session, "UserPromptSubmit", json!({"turn": turn}))
+            .await;
+    }
+    let error = |turn: &str| {
+        events(
+            AgentEvent::Stopped(Reason::Error(turn.into()), None),
+            Some(turn),
+        );
+    };
+    error("a");
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    error("b");
+    let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
+    assert_eq!(status.state, CallState::Idle);
+    assert_eq!(report(&status), ("error", None, Some("b")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_adapters_own_events_reach_its_node() {
     let world = world();
     let shell = world.shell();
     let id = world.start(shell, "x").await;
     let events = Arc::clone(&lock(&world.adapters.events)[0]);
-    events(AgentEvent::Working);
+    events(AgentEvent::Working, None);
     assert_eq!(world.state(shell, &id).await, CallState::Working);
-    events(AgentEvent::Stopped(
-        Reason::Finished,
-        Some("from a stream".into()),
-    ));
+    events(
+        AgentEvent::Stopped(Reason::Finished, Some("from a stream".into())),
+        None,
+    );
     settle().await;
     assert_eq!(
         world.calls.read(shell, &id).await,
@@ -2463,7 +2489,10 @@ async fn a_late_callback_of_an_earlier_run_is_not_the_next_runs_answer() {
     let sent = world.calls.send(shell, &id, "second").await;
     assert_eq!(sent, Ok(Sent::Delivered));
     settle().await;
-    first(AgentEvent::Stopped(Reason::Finished, Some("FIRST".into())));
+    first(
+        AgentEvent::Stopped(Reason::Finished, Some("FIRST".into())),
+        None,
+    );
     world.prints(&id, "SECOND").await;
     let read = world.calls.read(shell, &id).await;
     assert_eq!(read, Ok(Read::Answer("SECOND".into())));
@@ -2482,7 +2511,7 @@ async fn a_conversation_named_after_the_exit_is_ignored() {
     world
         .hook(session, "SessionStart", json!({"session_id": "other"}))
         .await;
-    events(AgentEvent::Started("another".into()));
+    events(AgentEvent::Started("another".into()), None);
     settle().await;
     assert_eq!(world.links().await[0].2, Some(conversation.clone()));
     let sent = world.calls.send(shell, &id, "second").await;

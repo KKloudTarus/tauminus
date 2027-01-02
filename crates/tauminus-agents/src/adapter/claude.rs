@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::fmt;
+#[cfg(windows)]
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,6 +13,8 @@ use tauminus_app::ports::{
 };
 use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tauminus_domain::agent_launch::AgentCli;
+#[cfg(unix)]
+use tokio::{io::AsyncWriteExt, net::UnixStream};
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
@@ -21,6 +22,7 @@ use crate::runtime::plain_conversation;
 
 const SOCKET: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
+const INBOX_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One Claude Code launch.
 #[derive(Default)]
@@ -61,6 +63,26 @@ fn settings(helper: &str) -> Vec<u8> {
     json!({"permissions": {"allow": allow}, "hooks": hooks})
         .to_string()
         .into_bytes()
+}
+
+fn inbox_content(sender: &str, mut text: &str) -> String {
+    const TAG: &str = "cross-session-message";
+    let mut content = format!("<{TAG} from-name=\"{sender}\">\n");
+    while let Some((before, after)) = text.split_once("</") {
+        content.push_str(before);
+        if let Some((name, rest)) = after.split_at_checked(TAG.len())
+            && name.eq_ignore_ascii_case(TAG)
+            && rest.trim_start().starts_with('>')
+        {
+            content.push_str("<\\/");
+        } else {
+            content.push_str("</");
+        }
+        text = after;
+    }
+    content.push_str(text);
+    content.push_str("\n</cross-session-message>");
+    content
 }
 
 impl AgentAdapter for Claude {
@@ -131,20 +153,32 @@ impl AgentAdapter for Claude {
                 .map(|(name, _)| name)
                 .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()))
                 .ok_or("Missing Tauminus sender")?;
-            let content = format!(
-                "<cross-session-message from-name=\"{sender}\">\n{text}\n</cross-session-message>"
-            );
+            let content = inbox_content(sender, text);
             let auth = json!({"type":"auth","token":token});
             let message = json!({"type":"user","message":{"role":"user","content":content}});
-            tokio::task::spawn_blocking(move || {
-                let mut socket = UnixStream::connect(path)?;
-                socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-                write!(socket, "{auth}\n{message}\n")
-            })
-            .await
-            .map_err(|_| "Claude Code inbox worker stopped")?
-            .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
+            let payload = format!("{auth}\n{message}\n");
+            tokio::time::timeout(INBOX_TIMEOUT, send(path, payload))
+                .await
+                .map_err(|_| "Claude Code inbox timed out")?
+                .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
             Ok(Delivery::Delivered)
         })
     }
+}
+
+#[cfg(unix)]
+async fn send(path: String, payload: String) -> std::io::Result<()> {
+    let mut socket = UnixStream::connect(path).await?;
+    socket.write_all(payload.as_bytes()).await
+}
+
+#[cfg(windows)]
+async fn send(path: String, payload: String) -> std::io::Result<()> {
+    // The caller's deadline frees the session, but a thread blocked in connect may remain.
+    tokio::task::spawn_blocking(move || {
+        let mut socket = UnixStream::connect(path)?;
+        socket.set_write_timeout(Some(INBOX_TIMEOUT))?;
+        socket.write_all(payload.as_bytes())
+    })
+    .await?
 }

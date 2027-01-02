@@ -73,7 +73,10 @@ impl Transcript {
             if let Ok(Some(message)) = follow(&path, &expected, &offset).await
                 && let Some(events) = events.upgrade()
             {
-                events(AgentEvent::Stopped(Reason::Error(message), None));
+                events(
+                    AgentEvent::Stopped(Reason::Error(message), None),
+                    Some(&expected),
+                );
             }
         });
         self.active = Some(Turn {
