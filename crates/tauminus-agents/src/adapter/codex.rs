@@ -122,14 +122,20 @@ fn command(helper: &str, event: &str) -> String {
 
 fn hashes(data: &Value, cwd: &str, commands: &[String]) -> Result<String, String> {
     let mut states = toml::Table::new();
-    for command in commands {
+    let names = ["sessionStart", "userPromptSubmit", "stop", "interrupt"];
+    for (command, event) in commands.iter().zip(names) {
         let mut matches = data["data"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|entry| entry["cwd"] == cwd)
             .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
-            .filter(|h| h["source"] == "sessionFlags" && h["command"] == *command);
+            .filter(|h| {
+                h["source"] == "sessionFlags"
+                    && h["eventName"] == event
+                    && h["handlerType"] == "command"
+                    && h["command"] == *command
+            });
         let hook = matches.next().ok_or("Missing Codex hook hash")?;
         let key = hook["key"]
             .as_str()

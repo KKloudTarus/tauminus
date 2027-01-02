@@ -39,16 +39,24 @@ async fn claude_terminal_uses_a_private_hook_file_and_an_inbox() {
     assert_eq!(parts.files.len(), 1);
     assert_eq!(parts.files[0].0, "claude.json");
     let file: Value = serde_json::from_slice(&parts.files[0].1).unwrap();
-    let mut allow = Vec::new();
-    for shell in if cfg!(windows) {
-        &["Bash", "PowerShell"][..]
-    } else {
-        &["Bash"][..]
-    } {
-        for op in ["ls", "wait", "read", "guide"] {
-            allow.push(format!("{shell}(tauminus {op} *)"));
-        }
-    }
+    #[cfg(unix)]
+    let allow = [
+        "Bash(tauminus ls *)",
+        "Bash(tauminus wait *)",
+        "Bash(tauminus read *)",
+        "Bash(tauminus guide *)",
+    ];
+    #[cfg(windows)]
+    let allow = [
+        "Bash(tauminus ls *)",
+        "Bash(tauminus wait *)",
+        "Bash(tauminus read *)",
+        "Bash(tauminus guide *)",
+        "PowerShell(tauminus ls *)",
+        "PowerShell(tauminus wait *)",
+        "PowerShell(tauminus read *)",
+        "PowerShell(tauminus guide *)",
+    ];
     assert_eq!(file["permissions"], json!({"allow":allow}));
     assert_eq!(file["hooks"].as_object().unwrap().len(), 5);
     for event in [
@@ -295,9 +303,17 @@ fn commands(args: &[String]) -> Vec<String> {
 }
 
 fn trust(args: &[String]) -> Value {
-    let mut hooks:Vec<_> = commands(&args[1..]).into_iter().enumerate().map(|(i,cmd)| {
-        json!({"source":"sessionFlags","key":format!("k.{i}"),"currentHash": format!("hash{i}"),"command":cmd})
-    }).collect();
+    let events = ["sessionStart", "userPromptSubmit", "stop", "interrupt"];
+    let mut hooks: Vec<_> = commands(&args[1..])
+        .into_iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            json!({
+                "source":"sessionFlags", "key":format!("k.{i}"), "currentHash":format!("hash{i}"),
+                "command":cmd, "eventName":events[i], "handlerType":"command"
+            })
+        })
+        .collect();
     hooks.push(
         json!({"source":"sessionFlags","key":"foreign","currentHash":"bad","command":"other"}),
     );
@@ -335,6 +351,14 @@ async fn codex_trusts_only_added_hooks_for_this_folder() {
         Ok(server(args, cwd, result))
     });
     assert!(missing.launch(&ctx).await.unwrap_err().contains("hash"));
+    for (field, value) in [("eventName", "stop"), ("handlerType", "prompt")] {
+        let wrong = Codex::new(Arc::new(|_| {}), move |args, cwd| {
+            let mut result = trust(args);
+            result["data"][1]["hooks"][0][field] = json!(value);
+            Ok(server(args, cwd, result))
+        });
+        assert!(wrong.launch(&ctx).await.is_err());
+    }
 }
 
 #[tokio::test]
