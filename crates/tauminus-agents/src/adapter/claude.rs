@@ -23,6 +23,11 @@ use crate::runtime::plain_conversation;
 const SOCKET: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
 const INBOX_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(windows))]
+const INBOX_WAIT: Duration = INBOX_TIMEOUT;
+// Give the blocking writer time to return its own timeout to the caller.
+#[cfg(windows)]
+const INBOX_WAIT: Duration = INBOX_TIMEOUT.saturating_add(Duration::from_millis(100));
 
 /// One Claude Code launch.
 #[derive(Default)]
@@ -157,7 +162,7 @@ impl AgentAdapter for Claude {
             let auth = json!({"type":"auth","token":token});
             let message = json!({"type":"user","message":{"role":"user","content":content}});
             let payload = format!("{auth}\n{message}\n");
-            tokio::time::timeout(INBOX_TIMEOUT, send(path, payload))
+            tokio::time::timeout(INBOX_WAIT, send(path, payload))
                 .await
                 .map_err(|_| "Claude Code inbox timed out")?
                 .map_err(|error| format!("Could not send to Claude Code inbox: {error}"))?;
@@ -174,11 +179,53 @@ async fn send(path: String, payload: String) -> std::io::Result<()> {
 
 #[cfg(windows)]
 async fn send(path: String, payload: String) -> std::io::Result<()> {
-    // The caller's deadline frees the session, but a thread blocked in connect may remain.
+    use std::time::Instant;
+
+    // A blocking connect can outlive the caller. Never start a late write.
+    let deadline = Instant::now() + INBOX_TIMEOUT;
     tokio::task::spawn_blocking(move || {
         let mut socket = UnixStream::connect(path)?;
-        socket.set_write_timeout(Some(INBOX_TIMEOUT))?;
-        socket.write_all(payload.as_bytes())
+        let mut bytes = payload.as_bytes();
+        while !bytes.is_empty() {
+            socket.set_write_timeout(Some(write_budget(deadline, Instant::now())?))?;
+            match socket.write(bytes) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     })
     .await?
+}
+
+#[cfg(any(windows, test))]
+fn write_budget(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+}
+
+#[cfg(test)]
+#[test]
+fn inbox_writes_share_the_connect_deadline() {
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let deadline = start + INBOX_TIMEOUT;
+    assert_eq!(
+        write_budget(deadline, start + Duration::from_secs(2)).unwrap(),
+        Duration::from_secs(3)
+    );
+    for now in [deadline, deadline + Duration::from_millis(1)] {
+        assert_eq!(
+            write_budget(deadline, now).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
 }
