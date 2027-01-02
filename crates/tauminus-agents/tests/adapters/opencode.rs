@@ -30,7 +30,10 @@ pub(super) fn pipes(
 ) -> impl Fn(&[String], &str, &str) -> Result<ServerIo, String> + Send + Sync {
     let stdin = std::sync::Mutex::new(Some(stdin));
     move |args, cwd, password| {
-        assert_eq!(args, ["serve", "--stdio", "--port", "0"]);
+        assert_eq!(
+            args,
+            ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"]
+        );
         assert_eq!(cwd, context().folder);
         assert!(password.len() >= 32 && !args.iter().any(|arg| arg.contains(password)));
         let greeting = format!("{}\n", json!({"url":url}));
@@ -58,7 +61,8 @@ pub(super) async fn request(listener: &TcpListener, expected: &str) -> (TcpStrea
         if line == "\r\n" {
             break;
         }
-        if line.starts_with("authorization: Basic ") {
+        // Base64 of the complete username and colon, before the password.
+        if line.starts_with("authorization: Basic b3BlbmNvZGU6") {
             auth = true;
         }
         if let Some(size) = line.strip_prefix("content-length: ") {
@@ -377,31 +381,20 @@ async fn interruption_failure_and_lost_server_never_repeat_an_answer() {
         }
         assert!(!message.contains(&parts.env[0].1));
     }
-    drop(stream);
-    server.lost().await;
+    stream.shutdown().await.unwrap();
+    server.lost(&mut stream).await;
 }
 
 impl Server {
-    async fn lost(&self) {
-        timeout(WAIT, async {
-            while !self
-                .adapter
-                .deliver("bad sender")
-                .await
-                .unwrap_err()
-                .contains("connection lost")
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(
-            self.adapter
-                .deliver(&context().task.unwrap())
-                .await
-                .is_err()
-        );
+    async fn lost(&self, stream: &mut TcpStream) {
+        let end = timeout(WAIT, stream.read(&mut [0])).await.unwrap();
+        assert!(matches!(end, Ok(0) | Err(_)));
+        let task = context().task.unwrap();
+        let error = timeout(WAIT, self.adapter.deliver(&task))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("connection lost"));
     }
 }
 
@@ -410,7 +403,7 @@ async fn an_oversized_stream_cannot_deliver_again() {
     let mut server = Server::new().await;
     let (mut stream, _) = server.open().await;
     let _ = stream.write_all(&vec![b'x'; 300_000]).await;
-    server.lost().await;
+    server.lost(&mut stream).await;
 }
 
 #[tokio::test]
@@ -496,4 +489,42 @@ async fn closing_during_handshake_cancels_it_and_releases_stdin() {
     assert!(launch.is_err());
     assert!(server.reports.try_recv().is_err());
     assert!(server.adapter.launch(&ctx).await.is_err());
+}
+
+#[tokio::test]
+async fn a_redirect_or_an_oversized_session_reply_fails_before_open() {
+    for redirect in [true, false] {
+        let mut server = Server::new().await;
+        let ctx = context();
+        let reply = async {
+            let (mut socket, _) = request(&server.http, "POST /api/session").await;
+            if redirect {
+                let location = format!("http://{}/other", server.http.local_addr().unwrap());
+                let redirect = format!(
+                    "HTTP/1.1 307 Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                socket.write_all(redirect.as_bytes()).await.unwrap();
+            } else {
+                respond(socket, 200, &" ".repeat(2 * 1024 * 1024 + 1)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(timeout(WAIT, server.adapter.launch(&ctx)), reply);
+        let error = result.unwrap().unwrap_err();
+        assert!(error.contains(if redirect { "307" } else { "too large" }));
+        assert!(server.reports.try_recv().is_err());
+        assert_eq!(server.stdin.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn slow_partial_frames_have_a_deadline() {
+    let mut server = Server::new().await;
+    let (mut stream, _) = server.open().await;
+    tokio::time::pause();
+    for _ in 0..4 {
+        stream.write_all(b"data: ").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(16)).await;
+    }
+    tokio::time::resume();
+    server.lost(&mut stream).await;
 }

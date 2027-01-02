@@ -8,7 +8,7 @@ use std::time::Duration;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use tauminus_domain::agent_call::{AgentEvent, Reason};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use serde_json::{Value, json};
 use tauminus_app::ports::{
@@ -258,7 +258,6 @@ fn client() -> Result<Client, String> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEADLINE)
-        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|_| "Cannot create OpenCode client".to_owned())
 }
@@ -272,7 +271,8 @@ impl OpenCode {
             .map_err(|_| "Cannot create OpenCode password")?
             .as_str()
             .to_owned();
-        let args = ["serve", "--stdio", "--port", "0"].map(str::to_owned);
+        let args =
+            ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"].map(str::to_owned);
         let (input, output) = (self.start)(&args, &ctx.folder, &password).map_err(|_| REQUIRED)?;
         let mut line = Vec::new();
         BufReader::new(output.take(4097))
@@ -381,7 +381,10 @@ impl Api {
         let mut execution = Execution::default();
         let mut line = Vec::new();
         let mut frame = Vec::new();
-        while let Ok(Some(chunk)) = stream.chunk().await {
+        // The server sends a heartbeat every 15s. Bound a whole frame, even on a slow drip.
+        const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+        let mut deadline = Instant::now() + FRAME_TIMEOUT;
+        while let Ok(Ok(Some(chunk))) = timeout_at(deadline, stream.chunk()).await {
             for part in chunk.split_inclusive(|b| *b == b'\n') {
                 if part.len() > MAX_LINE - line.len() {
                     return;
@@ -394,12 +397,15 @@ impl Api {
                 if line.ends_with(b"\r") {
                     line.pop();
                 }
-                if line.is_empty() && !frame.is_empty() {
-                    let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
-                        return;
-                    };
-                    self.event(&event, &mut execution, &events).await;
-                    frame.clear();
+                if line.is_empty() {
+                    if !frame.is_empty() {
+                        let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
+                            return;
+                        };
+                        self.event(&event, &mut execution, &events).await;
+                        frame.clear();
+                    }
+                    deadline = Instant::now() + FRAME_TIMEOUT;
                 } else if let Some(data) = line.strip_prefix(b"data:") {
                     if frame.len() + data.len() + 1 > MAX_LINE {
                         return;
